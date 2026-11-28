@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { McpVideoServer } from '../types';
 import {
-  Cpu, Terminal, ExternalLink, Copy, Check, Sparkles,
-  Search, Video, Layers, RefreshCw, CheckCircle2,
-  Film, Camera, Eye, Sliders, ArrowLeft, ArrowUpRight, ShieldCheck
+  Cpu, Terminal, Copy, Check, Sparkles,
+  Search, RefreshCw, CheckCircle2,
+  Camera, ArrowLeft, ArrowUpRight
 } from 'lucide-react';
 
 interface McpVideoToolsHubProps {
@@ -15,7 +15,7 @@ interface McpVideoToolsHubProps {
 export const McpVideoToolsHub: React.FC<McpVideoToolsHubProps> = ({
   servers,
   onBack,
-  onApplyPromptToProject,
+  onApplyPromptToProject: _onApplyPromptToProject,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -24,7 +24,7 @@ export const McpVideoToolsHub: React.FC<McpVideoToolsHubProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Cinematography Interactive Director Builder State
-  const [directorSubject, setDirectorSubject] = useState('Một phi thuyền du hành không gian lướt qua vành đai sao Thổ');
+  const [directorSubject] = useState('Một phi thuyền du hành không gian lướt qua vành đai sao Thổ');
   const [directorMovement, setDirectorMovement] = useState('Slow cinematic Dolly In towards cockpit');
   const [directorLens, setDirectorLens] = useState('35mm anamorphic lens, shallow depth of field');
   const [directorLighting, setDirectorLighting] = useState('Volumetric blue rim lighting, subtle starlight glow');

@@ -25,13 +25,30 @@ function makePngDataUrl(seedByte: number): { dataUrl: string; expectedSha256: st
   };
 }
 
+interface StyleCatalogItem {
+  id: string;
+  unlocked?: boolean;
+  badge?: string;
+}
+
+interface HttpJsonPayload {
+  mode?: string;
+  styles?: StyleCatalogItem[];
+  success?: boolean;
+  code?: string;
+  geometryConfidencePct?: number;
+  manifest?: Record<string, unknown>;
+  sourceImageHashes?: string[];
+  [key: string]: unknown;
+}
+
 function localHttpJson(
   port: number,
   method: 'GET' | 'POST',
   urlPath: string,
   payload?: unknown,
   token: string = issueServerAuthToken('VIP-001')
-): Promise<{ status: number; json: any }> {
+): Promise<{ status: number; json: HttpJsonPayload }> {
   return new Promise((resolve, reject) => {
     const bodyStr = payload !== undefined ? JSON.stringify(payload) : '';
     const headers: Record<string, string | number> = {
@@ -168,14 +185,15 @@ describe('Day 1 — Multi-View 3D (1-5 Views), 3 vs 6 Style Tiering & BYOK Execu
     expect(personalRes.status).toBe(200);
     expect(personalRes.json.mode).toBe('LABS');
     expect(personalRes.json.styles).toHaveLength(6);
-    expect(personalRes.json.styles.filter((s: any) => s.unlocked)).toHaveLength(6);
-    expect(personalRes.json.styles.every((s: any) => s.badge === 'LABS')).toBe(true);
+    expect(personalRes.json.styles?.filter((s) => s.unlocked)).toHaveLength(6);
+    expect(personalRes.json.styles?.every((s) => s.badge === 'LABS')).toBe(true);
 
     const entRes = await localHttpJson(port, 'GET', '/api/assets-3d/styles?planTier=enterprise');
     expect(entRes.status).toBe(200);
     expect(entRes.json.mode).toBe('LABS');
-    expect(entRes.json.styles.filter((s: any) => s.unlocked)).toHaveLength(6);
-    expect(entRes.json.styles.every((s: any) => s.badge === 'LABS')).toBe(true);
+    expect(entRes.json.styles).toHaveLength(6);
+    expect(entRes.json.styles?.filter((s) => s.unlocked)).toHaveLength(6);
+    expect(entRes.json.styles?.every((s) => s.badge === 'LABS')).toBe(true);
   });
 
   it('5. Backend POST /api/assets-3d/reconstruct validates bounds & invalid style (400) and allows all 6 LABS styles across tiers', async () => {
@@ -287,8 +305,8 @@ describe('Day 1 — Multi-View 3D (1-5 Views), 3 vs 6 Style Tiering & BYOK Execu
     const v2 = makePngDataUrl(72);
     const v3 = makePngDataUrl(73);
 
-    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '104.21.45.12', family: 4 }] as any);
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '104.21.45.12', family: 4 }] as unknown as dns.LookupAddress);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request) => {
       const target = String(url);
       if (target.includes('generativelanguage.googleapis.com')) {
         return new Response(

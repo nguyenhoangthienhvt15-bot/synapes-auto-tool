@@ -1,8 +1,8 @@
-import glTransitions, { Transition } from 'gl-transitions';
 import gsap from 'gsap';
+import { GL_TRANSITION_SHADERS_16, GlTransitionShaderDef } from './glTransitionShaders16';
 
 /**
- * Thực thi thực tế thư viện GitHub `gl-transitions/gl-transitions` (WebGL GLSL Shaders)
+ * Thực thi thực tế WebGL GLSL Shaders (16 preset chọn lọc từ `gl-transitions`)
  * kết hợp `greensock/GSAP` easing & fallback Canvas2D đa hiệu ứng (`mifi/editly` style)
  * với 16 chuyển cảnh GPU đã xác thực tồn tại trong gói `gl-transitions`.
  */
@@ -51,8 +51,8 @@ export const TRANSITION_PRESET_CATALOG: TransitionPresetMeta[] = [
   { id: 'InvertedPageCurl', label: 'Lật Trang Sách (Page Curl)', category: 'Tranh giấy', fallbackStyle: 'diagonal-wipe' },
 ];
 
-const TRANSITION_MAP = new Map<string, Transition>();
-for (const item of glTransitions) {
+const TRANSITION_MAP = new Map<string, GlTransitionShaderDef>();
+for (const item of GL_TRANSITION_SHADERS_16) {
   if (item && item.name) {
     TRANSITION_MAP.set(item.name, item);
   }
@@ -147,7 +147,7 @@ function getGlRunner(width: number, height: number): GlRunnerState | null {
 
 function getTransitionProgram(
   state: GlRunnerState,
-  transition: Transition
+  transition: GlTransitionShaderDef
 ): WebGLProgram | null {
   const existing = state.programs.get(transition.name);
   if (existing) return existing;

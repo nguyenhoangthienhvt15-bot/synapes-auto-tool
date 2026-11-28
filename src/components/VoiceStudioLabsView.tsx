@@ -5,11 +5,10 @@ import {
   Sliders, Plus, Trash2, Copy, ArrowLeft, Volume2, RefreshCw, ShieldCheck, Activity
 } from 'lucide-react';
 import {
-  AIProviderConfig, Project, UserAccount, VoiceLanguage, VoiceProfile
+  AIProviderConfig, Project, UserAccount, VoiceProfile
 } from '../types';
 import {
   ALL_VOICE_PROFILES,
-  ENGLISH_VOICE_PROFILES,
   VIETNAMESE_VOICE_PROFILES,
   auditionVoice,
   stopVoiceAudition,
@@ -21,6 +20,27 @@ import {
   computeBlobBiometricSimilarity,
   ReferenceVoiceAnalysis,
 } from '../services/voiceStudioService';
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+}
+
+interface BrowserSpeechRecognitionInstance {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror?: (() => void) | null;
+  onend?: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+interface BrowserSpeechRecognitionWindow {
+  SpeechRecognition?: new () => BrowserSpeechRecognitionInstance;
+  webkitSpeechRecognition?: new () => BrowserSpeechRecognitionInstance;
+}
 
 interface VoiceStudioLabsViewProps {
   currentUser?: UserAccount | null;
@@ -259,18 +279,22 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
-  const recognitionRef = useRef<any>(null);
+  const recognitionRef = useRef<{ stop?: () => void } | null>(null);
 
   useEffect(() => {
     try {
       localStorage.setItem('synapes_voicestudio_custom_voices', JSON.stringify(customVoices));
-    } catch { }
+    } catch {
+      /* ignore storage error */
+    }
   }, [customVoices]);
 
   useEffect(() => {
     try {
       localStorage.setItem('synapes_voicestudio_endpoint', localEndpoint);
-    } catch { }
+    } catch {
+      /* ignore storage error */
+    }
   }, [localEndpoint]);
 
   // Verify built-in Studio Neural Engine on mount
@@ -318,13 +342,15 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
             const mData = await mRes.json();
             const arr = Array.isArray(mData?.models) ? mData.models : Array.isArray(mData?.data) ? mData.data : [];
             extraModels = arr
-              .map((item: any) => ({
+              .map((item: { id?: string; name?: string }) => ({
                 id: `plugin::${String(item?.id || item?.name || '').trim()}`,
                 label: `${item?.name || item?.id} (Voice Plugin HTTPS)`,
               }))
-              .filter((x: any) => x.id !== 'plugin::');
+              .filter((x: { id: string; label: string }) => x.id !== 'plugin::');
           }
-        } catch { }
+        } catch {
+          /* ignore models fetch error */
+        }
         setPluginModels(extraModels);
         setServerStatus('connected');
         setActiveEngineBadge(`HTTPS Voice Plugin (${new URL(cleanUrl).hostname})`);
@@ -345,7 +371,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
         );
         return;
       }
-    } catch { }
+    } catch {
+      /* ignore health check error */
+    }
 
     setServerStatus('studio-neural');
     setStatusMessage('Đang sử dụng Studio ULTRA Engine (/api/tts 24kHz VTLN + BYOK Cloud APIs).');
@@ -390,8 +418,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
       };
 
       // Đồng thời nhận diện lời nói thực tế khi thu Micro để tự động điền Reference Transcript
-      const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-      let recInstance: any = null;
+      const winSpeech = window as unknown as BrowserSpeechRecognitionWindow;
+      const SpeechRec = winSpeech.SpeechRecognition || winSpeech.webkitSpeechRecognition;
+      let recInstance: BrowserSpeechRecognitionInstance | null = null;
       if (SpeechRec) {
         try {
           recInstance = new SpeechRec();
@@ -399,7 +428,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
           recInstance.continuous = true;
           recInstance.interimResults = true;
           let finalTranscript = '';
-          recInstance.onresult = (ev: any) => {
+          recInstance.onresult = (ev: BrowserSpeechRecognitionEvent) => {
             let chunk = '';
             for (let i = ev.resultIndex; i < ev.results.length; i++) {
               chunk += ev.results[i][0].transcript;
@@ -413,12 +442,18 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
             }
           };
           recInstance.start();
-        } catch { }
+        } catch {
+          /* ignore speech recognition start error */
+        }
       }
 
       recorder.onstop = () => {
         if (recInstance) {
-          try { recInstance.stop(); } catch { }
+          try {
+            recInstance.stop?.();
+          } catch {
+            /* ignore speech stop error */
+          }
         }
         const blob = new Blob(recordedChunksRef.current, { type: 'audio/webm' });
         const fileName = `Thu_Am_Mau_${new Date().toLocaleTimeString('vi-VN').replace(/:/g, '-')}.webm`;
@@ -496,7 +531,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
               setCloneCepstralMatchScore(sim.cepstralMatchScore);
             }
           }
-        } catch { }
+        } catch {
+          /* ignore external voice plugin failure and fall back */
+        }
       }
 
       // 2. If OpenAI BYOK Voice API is selected and configured
@@ -536,7 +573,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
               setCloneCepstralMatchScore(sim.cepstralMatchScore);
             }
           }
-        } catch { }
+        } catch {
+          /* ignore external voice plugin failure and fall back */
+        }
       }
 
       // 3. If ElevenLabs BYOK is selected and configured
@@ -572,7 +611,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
               setCloneCepstralMatchScore(sim.cepstralMatchScore);
             }
           }
-        } catch { }
+        } catch {
+          /* ignore external voice plugin failure and fall back */
+        }
       }
 
       // 3. Studio Neural Engine v3.0 (Edge Neural v2 + STFT Cepstral 128-Band Vocal Tract Envelope & Formants F1-F4)
@@ -701,7 +742,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
             setDesignBlueprintSummary(parsed.acousticSummary || '');
           }
         }
-      } catch { }
+      } catch {
+        /* ignore design LLM helper error */
+      }
 
       const profile = buildVoiceProfileFromCustom({
         id: 'design-preview',
@@ -765,7 +808,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
           if (res.ok) {
             const data = await res.json();
             const segs: WhisperSegment[] = Array.isArray(data.segments)
-              ? data.segments.map((s: any, idx: number) => ({
+              ? data.segments.map((s: { start?: number; end?: number; text?: string }, idx: number) => ({
                   id: idx + 1,
                   startSec: Number(Number(s.start ?? idx * 4).toFixed(2)),
                   endSec: Number(Number(s.end ?? (idx + 1) * 4).toFixed(2)),
@@ -776,7 +819,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
             setStatusMessage(`Đã tách ${segs.length} phân đoạn phụ đề bằng OpenAI Whisper-1 BYOK.`);
             return;
           }
-        } catch { }
+        } catch {
+          /* ignore OpenAI Whisper error */
+        }
       }
 
       // 2. Groq Whisper Large-v3-Turbo BYOK
@@ -794,7 +839,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
           if (res.ok) {
             const data = await res.json();
             const segs: WhisperSegment[] = Array.isArray(data.segments)
-              ? data.segments.map((s: any, idx: number) => ({
+              ? data.segments.map((s: { start?: number; end?: number; text?: string }, idx: number) => ({
                   id: idx + 1,
                   startSec: Number(Number(s.start ?? idx * 4).toFixed(2)),
                   endSec: Number(Number(s.end ?? (idx + 1) * 4).toFixed(2)),
@@ -805,7 +850,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
             setStatusMessage(`Đã tách ${segs.length} phân đoạn phụ đề bằng Groq Whisper Turbo BYOK.`);
             return;
           }
-        } catch { }
+        } catch {
+          /* ignore Groq Whisper error */
+        }
       }
 
       // 3. External Cloud HTTPS Voice Plugin Whisper (if connected)
@@ -825,7 +872,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
               return;
             }
           }
-        } catch { }
+        } catch {
+          /* ignore remote Whisper error */
+        }
       }
 
       // 4. Real Web Audio VAD (Voice Activity Detection) — NEVER inject unrelated project scripts!
@@ -851,11 +900,12 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
 
   const handleToggleBrowserDictation = () => {
     if (isLiveDictating) {
-      recognitionRef.current?.stop();
+      recognitionRef.current?.stop?.();
       setIsLiveDictating(false);
       return;
     }
-    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const winSpeech = window as unknown as BrowserSpeechRecognitionWindow;
+    const SpeechRec = winSpeech.SpeechRecognition || winSpeech.webkitSpeechRecognition;
     if (!SpeechRec) {
       setStatusMessage('Trình duyệt hiện tại không hỗ trợ Web SpeechRecognition — hãy dùng Chrome/Edge hoặc tải file âm thanh lên.');
       return;
@@ -865,7 +915,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
     rec.continuous = true;
     rec.interimResults = false;
     let startOffset = whisperSegments.length > 0 ? whisperSegments[whisperSegments.length - 1].endSec : 0;
-    rec.onresult = (event: any) => {
+    rec.onresult = (event: BrowserSpeechRecognitionEvent) => {
       const latest = event.results[event.results.length - 1];
       const transcript = latest?.[0]?.transcript?.trim();
       if (transcript) {
@@ -1536,7 +1586,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
               <div className="flex gap-2">
                 <select
                   value={designGender}
-                  onChange={(e) => setDesignGender(e.target.value as any)}
+                  onChange={(e) => setDesignGender(e.target.value as 'Nam' | 'Nữ' | 'Trung tính')}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 text-xs bg-white"
                 >
                   <option value="Nam">Nam</option>
@@ -1545,7 +1595,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
                 </select>
                 <select
                   value={designAge}
-                  onChange={(e) => setDesignAge(e.target.value as any)}
+                  onChange={(e) => setDesignAge(e.target.value as '18-25' | '26-45' | '46+')}
                   className="flex-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 text-xs bg-white"
                 >
                   <option value="18-25">18–25 tuổi</option>
@@ -1706,7 +1756,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={whisperEngine}
-                onChange={(e) => setWhisperEngine(e.target.value as any)}
+                onChange={(e) => setWhisperEngine(e.target.value as 'studio-vad-whisper' | 'groq-whisper' | 'openai-whisper' | 'browser-live')}
                 className="px-2.5 py-1.5 rounded-lg border border-zinc-200 text-xs bg-white"
               >
                 <option value="studio-vad-whisper">Studio Web Audio Energy + Spectral-Flux VAD (24kHz)</option>

@@ -1,17 +1,21 @@
 rules:
   - id: synapes-no-unsplash-fallback-in-backend-or-services
     pattern-regex: "images\\.unsplash\\.com"
-    message: "Anti-Fake Activity Violation: Hardcoded Unsplash fallback image detected in backend/service code. Return empty verified list [] instead."
+    message: "Anti-Fake Activity Violation: Hardcoded Unsplash fallback image detected in backend/service/component code. Return empty verified list [] instead."
     severity: ERROR
     languages: [generic]
     paths:
       include:
         - server/topicResearchService.ts
         - server/studioBackendEngine.mjs
+        - server/routes/
         - src/services/pluginWebhookService.ts
         - src/services/videoDeconstructService.ts
         - src/services/semanticPipelineRouter.ts
         - src/services/multiAgentWritersRoom.ts
+        - src/services/aiScriptGeneratorService.ts
+        - src/components/MultiClipStitcherStudio.tsx
+        - src/components/VideoClonerView.tsx
 
   - id: synapes-no-short-render-timeout
     patterns:
@@ -38,4 +42,8 @@ rules:
       include:
         - server/topicResearchService.ts
         - server/studioBackendEngine.mjs
+        - server/routes/
         - src/services/pluginWebhookService.ts
+        - src/services/aiScriptGeneratorService.ts
+        - src/components/MultiClipStitcherStudio.tsx
+        - src/components/VideoClonerView.tsx

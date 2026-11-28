@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import {
   BookOpen, Search, ArrowRight, CheckCircle2,
-  Sparkles, KeyRound, Clock, Folder, Calendar, Share2, HardDrive,
-  Cpu, FileText, ExternalLink, ShieldCheck, HelpCircle, Eye, EyeOff,
-  ChevronRight, ArrowLeft, Layers, Video, Monitor, AlertCircle, Globe
+  Sparkles, HardDrive,
+  FileText, ExternalLink, ShieldCheck, HelpCircle, Eye, EyeOff,
+  ArrowLeft, Globe
 } from 'lucide-react';
 
 interface UserGuideViewProps {

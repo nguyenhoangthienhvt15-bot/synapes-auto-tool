@@ -7,6 +7,7 @@ import type {
   SocialPlatformFormatId,
   VideoGenre,
   CharacterActor,
+  DialogueLine,
   CameraDialogueAngle,
   TokenTelemetry,
   CoreVideoRepo,
@@ -26,7 +27,9 @@ export function getActiveCoreVideoRepos(): CoreVideoRepo[] {
         return parsed.filter((r: CoreVideoRepo) => r && r.enabled);
       }
     }
-  } catch { }
+  } catch {
+    /* ignore localStorage parse error */
+  }
   return SYSTEM_CORE_VIDEO_REPOS.filter((r) => r.enabled);
 }
 
@@ -857,12 +860,12 @@ async function fetchWithTimeoutAndSignal(
       ...init,
       signal: controller.signal,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (externalSignal?.aborted) {
       throw createUserAbortError();
     }
     if (timedOut) {
-      throw new Error(`Kết nối quá thời gian (${Math.round(timeoutMs / 1000)}s)`);
+      throw new Error(`Kết nối quá thời gian (${Math.round(timeoutMs / 1000)}s)`, { cause: err });
     }
     throw err;
   } finally {
@@ -909,8 +912,8 @@ export async function fetchRealtimeTopicResearch(
       TOPIC_RESEARCH_CACHE.set(cacheKey, payload);
       return payload;
     }
-  } catch (err: any) {
-    if (err?.name === 'AbortError' || externalSignal?.aborted) {
+  } catch (err: unknown) {
+    if ((err instanceof Error && err.name === 'AbortError') || externalSignal?.aborted) {
       throw createUserAbortError();
     }
     // Fallback offline gracefully
@@ -1041,7 +1044,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không kèm giải thí
 /**
  * Trích xuất & làm sạch JSON an toàn từ phản hồi LLM (xử lý cả xuống dòng thô và dấu phẩy thừa)
  */
-function extractJsonFromText(rawText: string): any {
+function extractJsonFromText(rawText: string): Record<string, unknown> {
   let cleaned = (rawText || '').trim();
   cleaned = cleaned.replace(/^```json\s*/i, '').replace(/^```\s*/i, '');
   cleaned = cleaned.replace(/\s*```$/i, '').trim();
@@ -1092,15 +1095,23 @@ function extractJsonFromText(rawText: string): any {
 /**
  * Lọc bỏ phần suy nghĩ nội bộ (`thought: true`) trên các dòng Gemini 2.5 / Gemini 3.x
  */
-function extractGeminiCandidateText(data: any): string {
+interface GeminiCandidatePayload {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ thought?: boolean; text?: string }>;
+    };
+  }>;
+}
+
+function extractGeminiCandidateText(data: GeminiCandidatePayload | null | undefined): string {
   const parts = data?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts) || parts.length === 0) return '';
-  const nonThought = parts.filter((p: any) => !p?.thought && typeof p?.text === 'string');
+  const nonThought = parts.filter((p) => !p?.thought && typeof p?.text === 'string');
   if (nonThought.length > 0) {
-    return nonThought.map((p: any) => p.text).join('\n').trim();
+    return nonThought.map((p) => p.text ?? '').join('\n').trim();
   }
-  const anyText = parts.filter((p: any) => typeof p?.text === 'string');
-  return anyText.length > 0 ? anyText[anyText.length - 1].text.trim() : '';
+  const anyText = parts.filter((p) => typeof p?.text === 'string');
+  return anyText.length > 0 ? (anyText[anyText.length - 1].text ?? '').trim() : '';
 }
 
 /**
@@ -1127,7 +1138,7 @@ async function callServerLlmProxy(
     fallbackProviders?: Array<{ provider: AIProviderId; model: string; apiKey: string; endpointUrl?: string }>;
   }
 ): Promise<{
-  data: any;
+  data: Record<string, unknown>;
   actualModel: string;
   actualProvider?: string;
   isLiveLlm: boolean;
@@ -1193,7 +1204,7 @@ async function callGeminiDirectBrowser(
   endpointUrl?: string,
   imageDataUrl?: string,
   externalSignal?: AbortSignal
-): Promise<{ data: any; actualModel: string }> {
+): Promise<{ data: Record<string, unknown>; actualModel: string }> {
   const base = (endpointUrl || 'https://generativelanguage.googleapis.com/v1beta')
     .trim()
     .replace(/\/+$/, '');
@@ -1213,7 +1224,7 @@ async function callGeminiDirectBrowser(
     ])
   );
 
-  const parts: any[] = [
+  const parts: Array<Record<string, unknown>> = [
     {
       text: `${systemPrompt}\n\n[YÊU CẦU]: Viết kịch bản JSON hoàn chỉnh cho "${userPrompt}".`,
     },
@@ -1288,11 +1299,11 @@ async function callGeminiDirectBrowser(
           return { data: parsed, actualModel: mod };
         }
       }
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || externalSignal?.aborted) {
+    } catch (err: unknown) {
+      if ((err instanceof Error && err.name === 'AbortError') || externalSignal?.aborted) {
         throw err;
       }
-      lastError = err;
+      lastError = err instanceof Error ? err : new Error(String(err));
     }
   }
 
@@ -1306,8 +1317,8 @@ function splitPromptClauses(rawPrompt: string, coreSubject: string): string[] {
     .filter((line) => line.length >= 6);
 
   const numberedSceneLines = nonEmptyLines
-    .filter((line) => /^\s*(?:\d+[\.\):]|Cảnh\s*\d+:|Scene\s*\d+:)/i.test(line))
-    .map((line) => line.replace(/^\s*(?:\d+[\.\):]|[-•*]|Cảnh\s*\d+:|Scene\s*\d+:)\s*/i, '').trim())
+    .filter((line) => /^\s*(?:\d+[.):]|Cảnh\s*\d+:|Scene\s*\d+:)/i.test(line))
+    .map((line) => line.replace(/^\s*(?:\d+[.):]|[-•*]|Cảnh\s*\d+:|Scene\s*\d+:)\s*/i, '').trim())
     .filter((line) => line.length >= 6);
 
   if (numberedSceneLines.length >= 2) {
@@ -1315,7 +1326,7 @@ function splitPromptClauses(rawPrompt: string, coreSubject: string): string[] {
   }
 
   const rawLines = nonEmptyLines
-    .map((line) => line.replace(/^\s*(?:\d+[\.\):]|[-•*]|Cảnh\s*\d+:|Scene\s*\d+:)\s*/i, '').trim())
+    .map((line) => line.replace(/^\s*(?:\d+[.):]|[-•*]|Cảnh\s*\d+:|Scene\s*\d+:)\s*/i, '').trim())
     .filter((line) => line.length >= 6 && !/^chủ đề(?:\s+chính)?:/i.test(line));
 
   if (rawLines.length >= 2) {
@@ -1379,7 +1390,7 @@ function generateBespokeMultiGenreScript(
   platformFormatLabel?: string,
   hasAttachedImage?: boolean,
   targetDurationSec?: number
-): any {
+): Record<string, unknown> {
   const h1 = research.headlines[0]?.title;
   const h2 = research.headlines[1]?.title;
   const h3 = research.headlines[2]?.title;
@@ -2912,7 +2923,7 @@ async function raceGeminiProxyAndDirect(params: {
   attachedImageDataUrl?: string;
   signal?: AbortSignal;
   onHedgeStart?: () => void;
-}): Promise<{ data: any; actualModel: string }> {
+}): Promise<{ data: Record<string, unknown>; actualModel: string }> {
   throwIfAborted(params.signal);
   const proxyCtrl = new AbortController();
   const directCtrl = new AbortController();
@@ -2922,11 +2933,11 @@ async function raceGeminiProxyAndDirect(params: {
   };
   params.signal?.addEventListener('abort', onParentAbort, { once: true });
 
-  return new Promise<{ data: any; actualModel: string }>((resolve, reject) => {
+  return new Promise<{ data: Record<string, unknown>; actualModel: string }>((resolve, reject) => {
     let settled = false;
     let directStarted = false;
     let pendingCount = 1;
-    let lastErr: any = null;
+    let lastErr: unknown = null;
     let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = () => {
@@ -2937,7 +2948,7 @@ async function raceGeminiProxyAndDirect(params: {
       params.signal?.removeEventListener('abort', onParentAbort);
     };
 
-    const finishResolve = (res: { data: any; actualModel: string }, winner: 'proxy' | 'direct') => {
+    const finishResolve = (res: { data: Record<string, unknown>; actualModel: string }, winner: 'proxy' | 'direct') => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -3357,7 +3368,46 @@ export async function generateAiVideoScript(
     writersRoomDirective
   );
 
-  let rawJson: any = null;
+  interface RawGeneratedScene {
+    sceneNumber?: number;
+    headline?: string;
+    durationSec?: number;
+    voiceover?: string;
+    visualPrompt?: string;
+    clipUrl?: string;
+    cameraMotion?: StoryboardScene['cameraMotion'];
+    lightingStyle?: StoryboardScene['lightingStyle'];
+    sfx?: string;
+    transition?: string;
+    sourceCitation?: string;
+    sceneMetrics?: SceneMetricItem[];
+    imageUrl?: string;
+    secondaryImageUrl?: string;
+    subShotMode?: 'broll-split' | 'pip-evidence' | 'data-focus' | 'auto';
+    voiceId?: string;
+    voiceSpeed?: number;
+    voicePitch?: number;
+    explodedView?: boolean;
+    apertureBlades?: boolean;
+    appleMotion3d?: StoryboardScene['appleMotion3d'];
+    speakerId?: string;
+    speakerName?: string;
+    speakerAvatarUrl?: string;
+    cameraAngle?: CameraDialogueAngle;
+    dialogueLines?: DialogueLine[];
+  }
+
+  let rawJson: {
+    scenes?: RawGeneratedScene[];
+    title?: string;
+    description?: string;
+    tags?: string[];
+    newsTicker?: string;
+    productLink?: string;
+    musicGenre?: string;
+    characterActors?: CharacterActor[];
+    dialogueMode?: boolean;
+  } | null = null;
   let isLiveApi = false;
   let actualModelUsed = isTurboMode ? 'SYNAPES Turbo Director Engine' : model;
   let actualProviderUsed: string = provider;
@@ -3443,13 +3493,14 @@ export async function generateAiVideoScript(
           ? `Đã biên kịch trực tiếp bởi ${actualProviderUsed.toUpperCase()} (${actualModelUsed})${capturedTelemetry?.failoverTriggered ? ' [Auto-Failover ✓]' : ''} bám sát yêu cầu.`
           : `Đã tổng hợp từ nguồn tin RSS/Wikipedia thực tế (${actualModelUsed}) — Chưa kết nối API Key LLM.`;
       }
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) {
+    } catch (err: unknown) {
+      if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) {
         throw createUserAbortError();
       }
       console.warn('Live LLM API fallback triggered:', err);
       actualModelUsed = 'SYNAPES Studio Creative Engine';
       engineMessage = `Đã kích hoạt Động cơ Biên kịch Thông minh SYNAPES Studio cho "${coreSubject}".`;
+      const errMessage = err instanceof Error ? err.message : String(err || '');
       capturedTelemetry = {
         provider: 'synapes-studio-core',
         model: actualModelUsed,
@@ -3458,7 +3509,7 @@ export async function generateAiVideoScript(
         totalTokens: Math.max(150, Math.round(prompt.length / 3)) + 540,
         keyStatus: hasRealLlmKey ? 'quota_failover_studio_core' : 'studio_core',
         failoverTriggered: hasRealLlmKey,
-        failoverReason: hasRealLlmKey ? String(err?.message || 'Quota/timeout fallback') : '',
+        failoverReason: hasRealLlmKey ? (errMessage || 'Quota/timeout fallback') : '',
         attemptedProviders: [provider, ...fallbackProviders.map((f) => f.provider), 'studio-core'],
       };
     }
@@ -3513,7 +3564,7 @@ export async function generateAiVideoScript(
   const isHardwareKeynote = videoGenre === 'apple-keynote' && domain === 'hardware';
 
   const buildSceneMetricsForDomain = (
-    sc: any,
+    sc: RawGeneratedScene | null | undefined,
     idx: number
   ): SceneMetricItem[] => {
     if (Array.isArray(sc?.sceneMetrics) && sc.sceneMetrics.length >= 2) {
@@ -3534,20 +3585,26 @@ export async function generateAiVideoScript(
     ];
   };
 
-  let rawScenes: any[] = Array.isArray(rawJson.scenes) ? [...rawJson.scenes] : [];
+  const rawScenes: RawGeneratedScene[] = Array.isArray(rawJson?.scenes) ? [...rawJson.scenes] : [];
   const desiredSceneCount =
     aspectRatio !== '9:16' && resolvedDurationSec >= 105 && rawScenes.length < 8
       ? 8
       : rawScenes.length;
 
+  type HeadlineEntry = TopicResearchPayload['headlines'][number];
   if (desiredSceneCount > rawScenes.length && rawScenes.length >= 2) {
     const closingScene = rawScenes.pop();
-    const extraAngles = [
+    const extraAngles: Array<{
+      headline: string;
+      motion: StoryboardScene['cameraMotion'];
+      lighting: StoryboardScene['lightingStyle'];
+      buildVo: (h: HeadlineEntry | undefined, w: string) => string;
+    }> = [
       {
         headline: 'BỐI CẢNH QUỐC TẾ & DỮ LIỆU ĐỐI CHIẾU',
         motion: 'pan-right',
         lighting: 'volumetric',
-        buildVo: (h: any, w: string) =>
+        buildVo: (h: HeadlineEntry | undefined, w: string) =>
           h?.title
             ? `Theo dữ liệu đối chiếu từ ${h.source || 'truyền thông quốc tế'}, ${h.title}. Chi tiết này giúp làm rõ toàn bộ bức tranh vận động của ${coreSubject} ở quy mô vĩ mô.`
             : w
@@ -3558,7 +3615,7 @@ export async function generateAiVideoScript(
         headline: 'PHÂN TÍCH ĐỘNG LỰC & TÁC ĐỘNG ĐA CHIỀU',
         motion: 'orbit',
         lighting: 'studio-clean',
-        buildVo: (h: any) =>
+        buildVo: (h: HeadlineEntry | undefined) =>
           h?.title
             ? `Đào sâu vào yếu tố cốt lõi, nguồn tin từ ${h.source || 'chuyên trang phân tích'} ghi nhận: ${h.title}. Các chỉ số thực nghiệm cho thấy xu hướng này sẽ tiếp tục gia tăng.`
             : `Đào sâu vào cấu trúc bên trong, sự giao thoa giữa hạ tầng kỹ thuật và nhu cầu thực tiễn đang biến ${coreSubject} thành tâm điểm thu hút nguồn lực đầu tư.`,
@@ -3567,7 +3624,7 @@ export async function generateAiVideoScript(
         headline: 'TRIỂN VỌNG GIAI ĐOẠN MỚI & KỊCH BẢN PHÁT TRIỂN',
         motion: 'crane-up',
         lighting: 'golden-hour',
-        buildVo: (h: any) =>
+        buildVo: (h: HeadlineEntry | undefined) =>
           h?.title
             ? `Hướng về lộ trình sắp tới, ${h.title} được giới chuyên gia đánh giá là chỉ báo quan trọng định hình giai đoạn phát triển tiếp theo của ${coreSubject}.`
             : `Bước sang chu kỳ tiếp theo, bài toán cân bằng giữa tốc độ tăng trưởng và tính bền vững sẽ là thước đo quyết định vị thế dài hạn của ${coreSubject}.`,
@@ -3639,7 +3696,7 @@ export async function generateAiVideoScript(
   }
 
   let accumulatedSec = 0;
-  const storyboard: StoryboardScene[] = rawScenes.map((sc: any, idx: number) => {
+  const storyboard: StoryboardScene[] = rawScenes.map((sc: RawGeneratedScene, idx: number) => {
     const dur = scaledDurations[idx] ?? 6;
     const startSec = accumulatedSec;
     const endSec = startSec + dur;

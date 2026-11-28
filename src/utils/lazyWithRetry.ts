@@ -1,13 +1,11 @@
-import React, { ComponentType, LazyExoticComponent } from 'react';
+import React from 'react';
 
 /**
  * Wraps React.lazy with an automatic single retry + clean error propagation
  * so transient network hiccups or post-deploy chunk hash rotations never
  * freeze the UI on an infinite Suspense skeleton.
  */
-export function lazyWithRetry<T extends ComponentType<any>>(
-  factory: () => Promise<{ default: T }>
-): LazyExoticComponent<T> {
+export const lazyWithRetry: typeof React.lazy = (factory) => {
   return React.lazy(async () => {
     try {
       return await factory();
@@ -21,5 +19,5 @@ export function lazyWithRetry<T extends ComponentType<any>>(
       }
     }
   });
-}
+};
 

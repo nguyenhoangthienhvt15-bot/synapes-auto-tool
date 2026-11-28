@@ -49,5 +49,6 @@ Nghiem_Thu_VoiceStudio/
 __pycache__/
 *.pyc
 
+
 # GitHub Actions workflows (current PAT lacks workflow scope)
 .github/workflows/

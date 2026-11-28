@@ -18,13 +18,22 @@ import {
   writeJsonAtomic,
 } from '../server/atomicFileStore.mjs';
 
+type P1JsonPayload = Record<string, unknown> & {
+  success?: boolean;
+  totals?: { all?: number };
+  dataSource?: string;
+  engagementRate?: Record<string, number>;
+  benchmarkSeries?: Array<{ isBenchmarkOnly?: boolean }>;
+  archive?: { rawToken?: string; project?: { id?: string; title?: string } };
+};
+
 async function callEndpoint(
   port: number,
   method: 'GET' | 'POST',
   urlPath: string,
   payload?: unknown,
   headers: Record<string, string> = {}
-): Promise<{ status: number; headers: http.IncomingHttpHeaders; json: any; text: string }> {
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; json: P1JsonPayload; text: string }> {
   return new Promise((resolve, reject) => {
     const bodyStr = payload !== undefined ? JSON.stringify(payload) : '';
     const reqHeaders: Record<string, string | number> = { ...headers };
@@ -39,10 +48,12 @@ async function callEndpoint(
         res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
-          let json: any = null;
+          let json: P1JsonPayload = {};
           try {
-            json = text ? JSON.parse(text) : null;
-          } catch {}
+            json = text ? (JSON.parse(text) as P1JsonPayload) : {};
+          } catch {
+            // ignore non-JSON body
+          }
           resolve({ status: res.statusCode || 500, headers: res.headers, json, text });
         });
       }
@@ -112,7 +123,9 @@ describe('P1 Core Stability, Security & Authenticity Remediation Suite', () => {
     for (const filePath of createdFiles) {
       try {
         if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      } catch {}
+      } catch {
+        // ignore test cleanup error
+      }
     }
     try {
       await withFileLock(channelsFile, () => {
@@ -127,7 +140,9 @@ describe('P1 Core Stability, Security & Authenticity Remediation Suite', () => {
           writeJsonAtomic(channelsFile, reg);
         }
       });
-    } catch {}
+    } catch {
+      // ignore registry cleanup error
+    }
   });
 
   it('SEC-08: Blocks IPv4/IPv6 transition SSRF addresses & strips sensitive headers cross-origin on manual redirects', async () => {
@@ -145,8 +160,8 @@ describe('P1 Core Stability, Security & Authenticity Remediation Suite', () => {
     expect(isPrivateOrReservedIp('104.21.45.12')).toBe(false);
     expect(isPrivateOrReservedIp('2606:4700:4700::1111')).toBe(false);
 
-    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as any);
-    const seenHeaders: Record<string, any>[] = [];
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as dns.LookupAddress);
+    const seenHeaders: Array<Record<string, unknown>> = [];
     const res = await safeOutboundFetch('https://origin-a.example/start', {
       headers: {
         Authorization: 'Bearer super-secret-token',
@@ -310,11 +325,11 @@ describe('P1 Core Stability, Security & Authenticity Remediation Suite', () => {
     expect(zeroAnalytics.json.totals.all).toBe(0);
     expect(zeroAnalytics.json.dataSource).toBe('none');
     expect(zeroAnalytics.json.engagementRate).toEqual({ tiktok: 0, facebook: 0, youtube: 0 });
-    expect(zeroAnalytics.json.benchmarkSeries.every((b: any) => b.isBenchmarkOnly === true)).toBe(true);
+    expect(zeroAnalytics.json.benchmarkSeries?.every((b) => b.isBenchmarkOnly === true)).toBe(true);
 
     // Connect YouTube via mocked tokeninfo + test resumable upload
-    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '142.250.190.46', family: 4 }] as any);
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init: any) => {
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '142.250.190.46', family: 4 }] as unknown as dns.LookupAddress);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
       const target = String(url);
       if (target.includes('oauth2.googleapis.com/tokeninfo')) {
         return new Response(

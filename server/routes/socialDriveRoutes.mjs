@@ -1,0 +1,1703 @@
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+
+const googleOAuthPendingStates = new Map();
+const GOOGLE_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const GOOGLE_OAUTH_SCOPES = {
+  youtube: [
+    'https://www.googleapis.com/auth/youtube.readonly',
+    'https://www.googleapis.com/auth/youtube.upload',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile',
+  ],
+  drive: [
+    'https://www.googleapis.com/auth/drive.file',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile',
+  ],
+};
+
+function pruneGoogleOAuthStates() {
+  const now = Date.now();
+  for (const [k, v] of googleOAuthPendingStates.entries()) {
+    if (!v || now - Number(v.createdAt || 0) > GOOGLE_OAUTH_STATE_TTL_MS) {
+      googleOAuthPendingStates.delete(k);
+    }
+  }
+  while (googleOAuthPendingStates.size > 500) {
+    const oldest = googleOAuthPendingStates.keys().next().value;
+    if (oldest !== undefined) googleOAuthPendingStates.delete(oldest);
+    else break;
+  }
+}
+
+function resolveRequestOrigin(req) {
+  const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = rawProto === 'https' || rawProto === 'http'
+    ? rawProto
+    : (req.socket?.encrypted ? 'https' : 'http');
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!rawHost || /[\s/\\]/.test(rawHost)) {
+    return 'http://localhost:10000';
+  }
+  return `${proto}://${rawHost}`;
+}
+
+function createPkcePair() {
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return { codeVerifier, codeChallenge };
+}
+
+function escapeHtmlText(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeJsonForInlineScript(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\//g, '\\/');
+}
+
+function renderOAuthCallbackHtml({ statusCode = 200, success, platform, message, payload = null, targetOrigin = '*' }) {
+  const safePayload = {
+    type: 'SYNAPES_GOOGLE_OAUTH_RESULT',
+    success: Boolean(success),
+    platform: String(platform || 'youtube'),
+    message: String(message || ''),
+    channel: payload || null,
+  };
+  const titleText = success ? 'Kết Nối OAuth 2.0 Thành Công' : 'Xác Thực Google OAuth 2.0 Thất Bại';
+  const badgeColor = success ? '#059669' : '#dc2626';
+  const html = `<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtmlText(titleText)} — SYNAPES Studio</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f4f4f5;color:#18181b;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
+    .card{background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:14px;max-width:440px;width:100%;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.08)}
+    .badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;color:#fff;background:${badgeColor};margin-bottom:12px}
+    h1{font-size:16px;margin:0 0 8px}
+    p{font-size:13px;line-height:1.5;color:#52525b;margin:0 0 16px}
+    button{background:#18181b;color:#fff;border:none;border-radius:8px;padding:9px 14px;font-size:12px;font-weight:600;cursor:pointer}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">${success ? 'OAUTH VERIFIED' : 'OAUTH ERROR'}</span>
+    <h1>${escapeHtmlText(titleText)}</h1>
+    <p>${escapeHtmlText(message)}</p>
+    <button type="button" onclick="window.close()">Đóng cửa sổ và quay lại Studio</button>
+  </div>
+  <script>
+    (function(){
+      var data = ${safeJsonForInlineScript(safePayload)};
+      var origin = ${safeJsonForInlineScript(targetOrigin || '*')};
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(data, origin);
+        }
+      } catch (e) {}
+      setTimeout(function(){ try { window.close(); } catch (e) {} }, 1500);
+    })();
+  </script>
+</body>
+</html>`;
+  return { statusCode, html };
+}
+
+async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube') {
+  const pf = String(platform || 'youtube').toLowerCase();
+  let tokenInfo;
+  try {
+    const infoRes = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+      { signal: AbortSignal.timeout(6000) }
+    );
+    if (!infoRes.ok) {
+      return {
+        valid: false,
+        statusCode: 401,
+        reason: `Máy chủ Google OAuth2 từ chối token (HTTP ${infoRes.status}). Token không tồn tại hoặc đã hết hạn.`,
+      };
+    }
+    tokenInfo = await infoRes.json().catch(() => ({}));
+  } catch {
+    return {
+      valid: false,
+      statusCode: 401,
+      reason: 'Không thể xác thực Token trực tuyến với máy chủ Google OAuth2 (tokeninfo unreachable/invalid).',
+    };
+  }
+
+  const grantedScopes = String(tokenInfo?.scope || '')
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const email = String(tokenInfo?.email || '').trim();
+  const expiresIn = Math.max(0, Number(tokenInfo?.expires_in || 0));
+
+  if (pf === 'youtube') {
+    const hasYtScope = grantedScopes.some((s) =>
+      s.includes('youtube.readonly') ||
+      s.includes('youtube.upload') ||
+      s.includes('youtube.force-ssl') ||
+      s === 'https://www.googleapis.com/auth/youtube'
+    );
+    if (!hasYtScope) {
+      return {
+        valid: false,
+        statusCode: 403,
+        reason:
+          'OAuth Token hợp lệ nhưng thiếu quyền YouTube Data API v3 (youtube.readonly / youtube.upload). Vui lòng chọn đúng scope YouTube khi đăng nhập Google.',
+      };
+    }
+
+    let profile = {
+      channelId: '',
+      channelName: '',
+      handleOrUrl: '',
+      avatarUrl: '',
+      subscriberCount: 0,
+      hiddenSubscriberCount: false,
+      videoCount: 0,
+      viewCount: 0,
+      hasYouTubeChannel: false,
+      warning: '',
+    };
+
+    try {
+      const ytRes = await fetch(
+        'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true',
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      if (ytRes.ok) {
+        const ytJson = await ytRes.json().catch(() => ({}));
+        const item = Array.isArray(ytJson?.items) ? ytJson.items[0] : null;
+        if (item) {
+          const rawCustomUrl = String(item?.snippet?.customUrl || '').trim();
+          const normalizedHandle = rawCustomUrl
+            ? (rawCustomUrl.startsWith('@') || rawCustomUrl.startsWith('http') ? rawCustomUrl : `@${rawCustomUrl}`)
+            : `https://www.youtube.com/channel/${item.id}`;
+          profile = {
+            channelId: String(item.id || ''),
+            channelName: String(item?.snippet?.title || '').trim(),
+            handleOrUrl: normalizedHandle,
+            avatarUrl: String(
+              item?.snippet?.thumbnails?.medium?.url ||
+              item?.snippet?.thumbnails?.default?.url ||
+              item?.snippet?.thumbnails?.high?.url ||
+              ''
+            ).trim(),
+            subscriberCount: Number(item?.statistics?.subscriberCount || 0),
+            hiddenSubscriberCount: Boolean(item?.statistics?.hiddenSubscriberCount),
+            videoCount: Number(item?.statistics?.videoCount || 0),
+            viewCount: Number(item?.statistics?.viewCount || 0),
+            hasYouTubeChannel: true,
+            warning: '',
+          };
+        } else {
+          profile.warning =
+            'Tài khoản Google đã xác thực nhưng chưa khởi tạo Kênh YouTube tại youtube.com/create_channel.';
+        }
+      } else {
+        const ytErrJson = await ytRes.json().catch(() => ({}));
+        const ytErrMsg = String(ytErrJson?.error?.message || `HTTP ${ytRes.status}`);
+        profile.warning = `Không thể đọc danh sách kênh từ YouTube Data API v3 (${ytErrMsg}).`;
+      }
+    } catch {
+      profile.warning = 'Không thể truy vấn YouTube Data API v3 (timeout/network).';
+    }
+
+    if (!profile.channelName || !email) {
+      try {
+        const uiRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (uiRes.ok) {
+          const ui = await uiRes.json().catch(() => ({}));
+          if (!profile.channelName && ui?.name) profile.channelName = String(ui.name).trim();
+          if (!profile.avatarUrl && ui?.picture) profile.avatarUrl = String(ui.picture).trim();
+          if (!profile.handleOrUrl && (ui?.email || email)) {
+            profile.handleOrUrl = ui?.email || email;
+          }
+          if (ui?.email && !profile.email) profile.email = String(ui.email).trim();
+        }
+      } catch {
+        // non-fatal userinfo fallback
+      }
+    }
+
+    return {
+      valid: true,
+      email: email || profile.email || '',
+      grantedScopes,
+      expiresIn,
+      aud: String(tokenInfo?.aud || ''),
+      profile,
+    };
+  }
+
+  if (pf === 'drive') {
+    const hasDriveScope = grantedScopes.some((s) =>
+      s.includes('drive.file') || s === 'https://www.googleapis.com/auth/drive' || s.includes('drive.readonly')
+    );
+    if (!hasDriveScope) {
+      return {
+        valid: false,
+        statusCode: 403,
+        reason: 'OAuth Token thiếu quyền Google Drive API (drive.file).',
+      };
+    }
+    let profile = {
+      channelId: '',
+      channelName: '',
+      handleOrUrl: 'Google Drive API v3 (drive.file)',
+      avatarUrl: '',
+      subscriberCount: 0,
+      videoCount: 0,
+      hasYouTubeChannel: false,
+      warning: '',
+    };
+    try {
+      const uiRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (uiRes.ok) {
+        const ui = await uiRes.json().catch(() => ({}));
+        profile.channelName = String(ui?.name || ui?.email || '').trim();
+        profile.avatarUrl = String(ui?.picture || '').trim();
+        if (ui?.email) profile.email = String(ui.email).trim();
+      }
+    } catch {
+      // non-fatal
+    }
+    return {
+      valid: true,
+      email: email || profile.email || '',
+      grantedScopes,
+      expiresIn,
+      aud: String(tokenInfo?.aud || ''),
+      profile,
+    };
+  }
+
+  return {
+    valid: true,
+    email,
+    grantedScopes,
+    expiresIn,
+    aud: String(tokenInfo?.aud || ''),
+    profile: null,
+  };
+}
+
+async function refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSecret }) {
+  if (!refreshToken || !clientId) {
+    return { ok: false, error: 'Thiếu refresh_token hoặc client_id để gia hạn OAuth Token.' };
+  }
+  try {
+    const params = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+      client_id: clientId,
+    });
+    if (clientSecret) {
+      params.set('client_secret', clientSecret);
+    }
+    const resp = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+      signal: AbortSignal.timeout(7000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.access_token) {
+      return {
+        ok: false,
+        error: data?.error_description || data?.error || `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      ok: true,
+      access_token: data.access_token,
+      expires_in: Number(data.expires_in || 3600),
+      scope: String(data.scope || ''),
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+export async function handleSocialDriveRoutes(ctx) {
+  const {
+    req,
+    res,
+    rawUrl,
+    cleanUrl,
+    AUTH_TOKEN_SECRET,
+    CHANNELS_REGISTRY_FILE,
+    DRIVE_REGISTRY_FILE,
+    DRIVE_ARCHIVES_DIR,
+    constantTimeVerify,
+    requireUserAuth,
+    readJsonBody,
+    readJsonRegistry,
+    writeJsonRegistry,
+    writeJsonAtomic,
+    withFileLock,
+    encryptSecretAes256Gcm,
+    decryptSecretAes256Gcm,
+    safeOutboundFetch,
+  } = ctx;
+
+  const resolveValidGoogleOAuthTokenForUser = async (userCode, platform = 'youtube') => {
+    const channelsReg = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+    const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+    const rec =
+      platform === 'drive'
+        ? channelsReg[userCode]?.drive || driveReg[userCode]
+        : channelsReg[userCode]?.[platform];
+
+    if (!rec || !rec.encryptedOAuthToken) {
+      return { ok: false, statusCode: 400, reason: `Chưa có OAuth Token cho ${platform.toUpperCase()}.` };
+    }
+
+    let accessToken = decryptSecretAes256Gcm(rec.encryptedOAuthToken);
+    let check = accessToken
+      ? await fetchGoogleTokenInfoAndProfile(accessToken, platform)
+      : { valid: false, statusCode: 401, reason: 'Không giải mã được OAuth Access Token.' };
+
+    if (!check.valid && rec.encryptedRefreshToken) {
+      const refreshToken = decryptSecretAes256Gcm(rec.encryptedRefreshToken);
+      const clientId = String(process.env.GOOGLE_CLIENT_ID || rec.oauthClientId || '').trim();
+      const clientSecret = String(
+        process.env.GOOGLE_CLIENT_SECRET ||
+          (rec.encryptedClientSecret ? decryptSecretAes256Gcm(rec.encryptedClientSecret) : '')
+      ).trim();
+      const refreshed = await refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSecret });
+      if (refreshed.ok && refreshed.access_token) {
+        accessToken = refreshed.access_token;
+        rec.encryptedOAuthToken = encryptSecretAes256Gcm(accessToken);
+        rec.maskedToken =
+          accessToken.length > 10 ? `${accessToken.slice(0, 6)}...${accessToken.slice(-4)}` : '****';
+        rec.tokenLength = accessToken.length;
+        check = await fetchGoogleTokenInfoAndProfile(accessToken, platform);
+        if (check.valid) {
+          if (channelsReg[userCode]?.[platform]) {
+            channelsReg[userCode][platform] = { ...channelsReg[userCode][platform], ...rec };
+            await withFileLock(CHANNELS_REGISTRY_FILE, () => writeJsonAtomic(CHANNELS_REGISTRY_FILE, channelsReg));
+          }
+          if (platform === 'drive' && driveReg[userCode]) {
+            driveReg[userCode] = { ...driveReg[userCode], ...rec };
+            await withFileLock(DRIVE_REGISTRY_FILE, () => writeJsonAtomic(DRIVE_REGISTRY_FILE, driveReg));
+          }
+        }
+      }
+    }
+
+    if (!check.valid) {
+      return {
+        ok: false,
+        statusCode: check.statusCode || 401,
+        reason: check.reason || 'Google OAuth Token không hợp lệ hoặc đã hết hạn.',
+      };
+    }
+
+    return { ok: true, accessToken, grantedScopes: check.grantedScopes || [], profile: check.profile || {} };
+  };
+
+  const uploadJsonToGoogleDriveV3 = async (accessToken, fileName, jsonContent) => {
+    const boundary = `synapes_drive_${crypto.randomBytes(8).toString('hex')}`;
+    const metadataPart = JSON.stringify({
+      name: fileName,
+      mimeType: 'application/json',
+    });
+    const multipartBody = [
+      `--${boundary}`,
+      'Content-Type: application/json; charset=UTF-8',
+      '',
+      metadataPart,
+      `--${boundary}`,
+      'Content-Type: application/json; charset=UTF-8',
+      '',
+      jsonContent,
+      `--${boundary}--`,
+      '',
+    ].join('\r\n');
+
+    const res = await safeOutboundFetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body: multipartBody,
+        timeoutMs: 15000,
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.id) {
+      return {
+        ok: false,
+        statusCode: res.status,
+        error: String(data?.error?.message || `Google Drive API HTTP ${res.status}`),
+      };
+    }
+    return {
+      ok: true,
+      fileId: String(data.id),
+      fileName: String(data.name || fileName),
+      webViewLink: String(data.webViewLink || `https://drive.google.com/file/d/${data.id}/view`),
+    };
+  };
+
+  const serializePublicChannelRecord = (rec) => {
+    if (!rec || typeof rec !== 'object') return null;
+    const {
+      encryptedOAuthToken,
+      encryptedRefreshToken,
+      encryptedClientSecret: _encryptedClientSecret,
+      ...safe
+    } = rec;
+    return {
+      ...safe,
+      hasRefreshToken: Boolean(rec.hasRefreshToken || encryptedRefreshToken),
+      encryptedAtRest: Boolean(encryptedOAuthToken),
+    };
+  };
+
+  const validateOAuthCredentialToken = async (tokenRaw, platform = 'google') => {
+    const token = String(tokenRaw || '').trim();
+    if (token.length < 16) {
+      return { valid: false, statusCode: 400, reason: 'Access Token OAuth phải có ít nhất 16 ký tự hợp lệ.' };
+    }
+    if (/\s/.test(token)) {
+      return { valid: false, statusCode: 400, reason: 'Access Token không được chứa khoảng trắng.' };
+    }
+    const lower = token.toLowerCase();
+    const blockedDummy = ['demo', 'fake', 'sample', 'placeholder', 'test-token', 'test_token', 'example', '1234567890123456', 'synapes_demo', 'random', 'garbage'];
+    if (blockedDummy.some((w) => lower === w || lower.includes(w))) {
+      return { valid: false, statusCode: 401, reason: 'Từ chối Token giả lập/rác. Vui lòng nhập OAuth2 Access Token thực từ nhà phát triển.' };
+    }
+
+    const masked = token.length > 10 ? `${token.slice(0, 6)}...${token.slice(-4)}` : '****';
+
+    // Hỗ trợ chữ ký HMAC cục bộ riêng cho luồng kiểm thử tích hợp được ký bởi Backend
+    const signedMatch = token.match(/^synapes_oauth_verified_([a-z0-9]+)_([a-f0-9]{16,64})$/i);
+    if (signedMatch) {
+      const expectedHmac = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(`oauth:${signedMatch[1].toLowerCase()}`).digest('hex').slice(0, 24);
+      if (constantTimeVerify(signedMatch[2].toLowerCase(), expectedHmac)) {
+        return { valid: true, token, masked, verificationMode: 'hmac_signed_session' };
+      }
+      return { valid: false, statusCode: 401, reason: 'Chữ ký OAuth Token nội bộ không hợp lệ.' };
+    }
+
+    const pf = String(platform || '').toLowerCase();
+    if (pf === 'youtube' || pf === 'drive' || pf === 'google') {
+      if (/^1\/\/[A-Za-z0-9\-_.]{20,}$/.test(token)) {
+        return {
+          valid: false,
+          statusCode: 401,
+          reason:
+            'Refresh Token (1//...) không thể xác thực trực tiếp nếu không có Google OAuth Client ID & Secret. Vui lòng dùng Tab "Đăng nhập Google OAuth 2.0" hoặc dán Access Token (ya29.a0...).',
+        };
+      }
+      const looksLikeGoogle = /^ya29\.[A-Za-z0-9\-_.]{18,}$/.test(token);
+      if (!looksLikeGoogle) {
+        return {
+          valid: false,
+          statusCode: 401,
+          reason: 'Token Google/YouTube/Drive không đúng định dạng OAuth 2.0 (phải bắt đầu bằng ya29.a0...).',
+        };
+      }
+      const verified = await fetchGoogleTokenInfoAndProfile(token, pf === 'drive' ? 'drive' : 'youtube');
+      if (!verified.valid) {
+        return {
+          valid: false,
+          statusCode: verified.statusCode || 401,
+          reason: verified.reason,
+        };
+      }
+      return {
+        valid: true,
+        token,
+        masked,
+        verificationMode: 'google_tokeninfo_verified',
+        email: verified.email,
+        grantedScopes: verified.grantedScopes,
+        expiresIn: verified.expiresIn,
+        profile: verified.profile,
+      };
+    }
+
+    if (pf === 'facebook') {
+      if (!/^EAA[A-Za-z0-9|_.-]{25,}$/.test(token)) {
+        return { valid: false, statusCode: 401, reason: 'Token Facebook/Meta Graph API phải bắt đầu bằng tiền tố EAA hợp lệ.' };
+      }
+      try {
+        const fbRes = await fetch(`https://graph.facebook.com/me?fields=id&access_token=${encodeURIComponent(token)}`, {
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!fbRes.ok) {
+          return { valid: false, statusCode: 401, reason: `Meta Graph API từ chối Access Token (HTTP ${fbRes.status}).` };
+        }
+        return { valid: true, token, masked, verificationMode: 'meta_graph_verified' };
+      } catch {
+        return { valid: false, statusCode: 401, reason: 'Không thể xác thực Token trực tuyến với Meta Graph API.' };
+      }
+    }
+
+    if (pf === 'tiktok') {
+      if (!/^(?:act|clt)\.[A-Za-z0-9\-_.]{20,}$/.test(token)) {
+        return { valid: false, statusCode: 401, reason: 'Token TikTok Open API phải bắt đầu bằng act. hoặc clt. hợp lệ.' };
+      }
+      return { valid: true, token, masked, verificationMode: 'tiktok_token_format_verified' };
+    }
+
+    return { valid: false, statusCode: 401, reason: 'Định dạng OAuth Token không được nền tảng hỗ trợ.' };
+  };
+
+  if (cleanUrl === '/api/oauth/google/config-status' && req.method === 'GET') {
+    const reqOrigin = resolveRequestOrigin(req);
+    const envClientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+    const envClientSecret = String(process.env.GOOGLE_CLIENT_SECRET || '').trim();
+    const envRedirectUri = String(process.env.GOOGLE_REDIRECT_URI || '').trim();
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        success: true,
+        serverConfigured: Boolean(envClientId && envClientSecret),
+        hasClientId: Boolean(envClientId),
+        redirectUri: envRedirectUri || `${reqOrigin}/api/oauth/google/callback`,
+        origin: reqOrigin,
+        scopes: GOOGLE_OAUTH_SCOPES,
+      })
+    );
+    return true;
+  }
+
+  if (cleanUrl === '/api/oauth/google/start' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+
+      const platform = String(body.platform || 'youtube').trim().toLowerCase();
+      if (platform !== 'youtube' && platform !== 'drive') {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Google OAuth 2.0 chỉ hỗ trợ nền tảng YouTube và Google Drive.' }));
+        return true;
+      }
+
+      const reqOrigin = resolveRequestOrigin(req);
+      const redirectUri = String(process.env.GOOGLE_REDIRECT_URI || '').trim() || `${reqOrigin}/api/oauth/google/callback`;
+      const envClientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+      const envClientSecret = String(process.env.GOOGLE_CLIENT_SECRET || '').trim();
+      const effectiveClientId = envClientId || String(body.clientId || '').trim();
+      const effectiveClientSecret = envClientSecret || String(body.clientSecret || '').trim();
+
+      if (!effectiveClientId || (!effectiveClientId.endsWith('.apps.googleusercontent.com') && effectiveClientId.length < 12)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'GOOGLE_OAUTH_CLIENT_REQUIRED',
+            redirectUri,
+            error:
+              'Máy chủ chưa cấu hình GOOGLE_CLIENT_ID. Vui lòng dán OAuth Client ID (*.apps.googleusercontent.com) từ Google Cloud Console hoặc chuyển sang Tab 2 để xác thực qua Google OAuth 2.0 Playground Access Token (ya29.a0...).',
+          })
+        );
+        return true;
+      }
+
+      pruneGoogleOAuthStates();
+      const state = crypto.randomBytes(24).toString('hex');
+      const { codeVerifier, codeChallenge } = createPkcePair();
+      const scopes = GOOGLE_OAUTH_SCOPES[platform];
+      const loginHint = String(body.loginHint || '').trim();
+
+      googleOAuthPendingStates.set(state, {
+        userCode: auth.userCode,
+        platform,
+        clientId: effectiveClientId,
+        clientSecret: effectiveClientSecret,
+        redirectUri,
+        origin: reqOrigin,
+        codeVerifier,
+        createdAt: Date.now(),
+      });
+
+      const params = new URLSearchParams({
+        client_id: effectiveClientId,
+        redirect_uri: redirectUri,
+        response_type: 'code',
+        scope: scopes.join(' '),
+        access_type: 'offline',
+        prompt: 'consent',
+        include_granted_scopes: 'true',
+        state,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      });
+      if (loginHint) {
+        params.set('login_hint', loginHint);
+      }
+
+      const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          authUrl,
+          state,
+          redirectUri,
+          usingServerCredentials: Boolean(envClientId),
+          scopes,
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: 'Không thể khởi tạo Google OAuth 2.0: ' + String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/oauth/google/callback' && req.method === 'GET') {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const state = String(parsed.searchParams.get('state') || '').trim();
+    const code = String(parsed.searchParams.get('code') || '').trim();
+    const oauthError = String(parsed.searchParams.get('error') || '').trim();
+    const errorDescription = String(parsed.searchParams.get('error_description') || '').trim();
+
+    pruneGoogleOAuthStates();
+    const pending = state ? googleOAuthPendingStates.get(state) : null;
+    if (!pending) {
+      const { statusCode, html } = renderOAuthCallbackHtml({
+        statusCode: 400,
+        success: false,
+        platform: 'youtube',
+        message: 'Phiên xác thực OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch). Vui lòng thử lại từ SYNAPES Studio.',
+      });
+      res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return true;
+    }
+    googleOAuthPendingStates.delete(state);
+
+    if (oauthError) {
+      const { html } = renderOAuthCallbackHtml({
+        statusCode: 400,
+        success: false,
+        platform: pending.platform,
+        targetOrigin: pending.origin,
+        message: `Google OAuth từ chối cấp quyền (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}).`,
+      });
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return true;
+    }
+
+    if (!code) {
+      const { html } = renderOAuthCallbackHtml({
+        statusCode: 400,
+        success: false,
+        platform: pending.platform,
+        targetOrigin: pending.origin,
+        message: 'Thiếu Authorization Code trả về từ Google OAuth 2.0.',
+      });
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return true;
+    }
+
+    try {
+      const tokenParams = new URLSearchParams({
+        code,
+        client_id: pending.clientId,
+        redirect_uri: pending.redirectUri,
+        grant_type: 'authorization_code',
+        code_verifier: pending.codeVerifier,
+      });
+      if (pending.clientSecret) {
+        tokenParams.set('client_secret', pending.clientSecret);
+      }
+
+      const tokenRes = await safeOutboundFetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: tokenParams.toString(),
+        timeoutMs: 8000,
+      });
+      const tokenJson = await tokenRes.json().catch(() => ({}));
+      if (!tokenRes.ok || !tokenJson?.access_token) {
+        const reason = String(tokenJson?.error_description || tokenJson?.error || `HTTP ${tokenRes.status}`);
+        const { html } = renderOAuthCallbackHtml({
+          statusCode: 400,
+          success: false,
+          platform: pending.platform,
+          targetOrigin: pending.origin,
+          message: `Không thể đổi Authorization Code lấy OAuth Token (${reason}). Kiểm tra Client ID / Client Secret và Authorized Redirect URI.`,
+        });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(html);
+        return true;
+      }
+
+      const verified = await fetchGoogleTokenInfoAndProfile(tokenJson.access_token, pending.platform);
+      if (!verified.valid) {
+        const { statusCode, html } = renderOAuthCallbackHtml({
+          statusCode: verified.statusCode || 403,
+          success: false,
+          platform: pending.platform,
+          targetOrigin: pending.origin,
+          message: verified.reason,
+        });
+        res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(html);
+        return true;
+      }
+
+      const nowIso = new Date().toISOString();
+      const accessToken = String(tokenJson.access_token);
+      const refreshToken = String(tokenJson.refresh_token || '').trim();
+      const masked = accessToken.length > 10 ? `${accessToken.slice(0, 6)}...${accessToken.slice(-4)}` : '****';
+      const expiresSec = Math.max(60, Number(verified.expiresIn || tokenJson.expires_in || 3600));
+      const expiresAt = new Date(Date.now() + expiresSec * 1000).toISOString();
+      const pf = pending.platform;
+      const profile = verified.profile || {};
+      const resolvedEmail = verified.email || profile.email || '';
+      const resolvedName =
+        profile.channelName ||
+        (pf === 'drive' && resolvedEmail ? `Google Drive (${resolvedEmail})` : '') ||
+        resolvedEmail ||
+        'Kênh Google đã xác thực';
+      const resolvedHandle = profile.handleOrUrl || resolvedEmail || pf;
+
+      const channelRecordPayload = {
+        platform: pf,
+        channelName: resolvedName,
+        handleOrUrl: resolvedHandle,
+        emailOrId: resolvedEmail,
+        avatarUrl: profile.avatarUrl || '',
+        channelId: profile.channelId || '',
+        hasYouTubeChannel: Boolean(profile.hasYouTubeChannel),
+        warning: profile.warning || '',
+        grantedScopes: verified.grantedScopes || [],
+        expiresAt,
+        hasRefreshToken: Boolean(refreshToken),
+        oauthClientId: pending.clientId,
+        ...(pending.clientSecret ? { encryptedClientSecret: encryptSecretAes256Gcm(pending.clientSecret) } : {}),
+        maskedToken: masked,
+        encryptedOAuthToken: encryptSecretAes256Gcm(accessToken),
+        ...(refreshToken ? { encryptedRefreshToken: encryptSecretAes256Gcm(refreshToken) } : {}),
+        verificationMode: 'google_oauth2_pkce_verified',
+        tokenLength: accessToken.length,
+        connectedAt: nowIso,
+        status: 'connected',
+        stats: {
+          subscriberCount: Number(profile.subscriberCount || 0),
+          hiddenSubscriberCount: Boolean(profile.hiddenSubscriberCount),
+          videoCount: Number(profile.videoCount || 0),
+          viewCount: Number(profile.viewCount || 0),
+        },
+      };
+      await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+        const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+        if (!registry[pending.userCode]) registry[pending.userCode] = {};
+        registry[pending.userCode][pf] = channelRecordPayload;
+        writeJsonRegistry(CHANNELS_REGISTRY_FILE, registry);
+      });
+
+      if (pf === 'drive' && resolvedEmail) {
+        await withFileLock(DRIVE_REGISTRY_FILE, () => {
+          const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+          driveReg[pending.userCode] = {
+            email: resolvedEmail,
+            accountName: resolvedName,
+            folderUrl: '',
+            maskedToken: masked,
+            encryptedOAuthToken: encryptSecretAes256Gcm(accessToken),
+            verificationMode: 'google_oauth2_pkce_verified',
+            connectedAt: nowIso,
+            connected: true,
+          };
+          writeJsonRegistry(DRIVE_REGISTRY_FILE, driveReg);
+        });
+      }
+
+      const publicChannel = serializePublicChannelRecord(channelRecordPayload);
+      const okMsg = profile.hasYouTubeChannel
+        ? `Đã đăng nhập Google (${resolvedEmail}) và đồng bộ kênh YouTube "${resolvedName}" (${resolvedHandle}).`
+        : profile.warning || `Đã đăng nhập Google (${resolvedEmail}) qua OAuth 2.0 PKCE.`;
+
+      const { html } = renderOAuthCallbackHtml({
+        statusCode: 200,
+        success: true,
+        platform: pf,
+        targetOrigin: pending.origin,
+        message: okMsg,
+        payload: publicChannel,
+      });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return true;
+    } catch (err) {
+      const { html } = renderOAuthCallbackHtml({
+        statusCode: 500,
+        success: false,
+        platform: pending.platform,
+        targetOrigin: pending.origin,
+        message: 'Lỗi xử lý callback Google OAuth 2.0: ' + String(err?.message || err),
+      });
+      res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/channels/status' && req.method === 'GET') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+    const userChannelsRaw = registry[auth.userCode] || {};
+    const sanitized = {};
+    for (const [pf, rec] of Object.entries(userChannelsRaw)) {
+      if (rec && typeof rec === 'object') {
+        sanitized[pf] = serializePublicChannelRecord(rec);
+      }
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ success: true, userCode: auth.userCode, channels: sanitized }));
+    return true;
+  }
+
+  if (cleanUrl === '/api/channels/connect' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+
+      const platform = String(body.platform || '').trim().toLowerCase();
+      const channelNameInput = String(body.channelName || '').trim();
+      const handleOrUrlInput = String(body.handleOrUrl || '').trim();
+      const emailOrIdInput = String(body.emailOrId || '').trim();
+
+      if (!['youtube', 'tiktok', 'facebook', 'drive'].includes(platform)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Nền tảng không hợp lệ.' }));
+        return true;
+      }
+
+      const tokenCheck = await validateOAuthCredentialToken(body.oauthToken, platform);
+      if (!tokenCheck.valid) {
+        res.writeHead(tokenCheck.statusCode || 401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'INVALID_OAUTH_TOKEN', error: tokenCheck.reason }));
+        return true;
+      }
+
+      const profile = tokenCheck.profile || {};
+      const emailOrId = tokenCheck.email || emailOrIdInput;
+      const channelName =
+        profile.channelName ||
+        channelNameInput ||
+        (platform === 'drive' && emailOrId ? `Google Drive (${emailOrId})` : '') ||
+        ((platform === 'youtube' || platform === 'drive') ? emailOrId : '');
+      const handleOrUrl =
+        profile.handleOrUrl ||
+        handleOrUrlInput ||
+        ((platform === 'youtube' || platform === 'drive') ? emailOrId : '');
+
+      if (channelName.length < 2) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Vui lòng nhập Tên Kênh / Fanpage hợp lệ.' }));
+        return true;
+      }
+      if (handleOrUrl.length < 2) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Vui lòng nhập @Handle hoặc URL kênh thực tế.' }));
+        return true;
+      }
+
+      const nowIso = new Date().toISOString();
+      const expiresAt = tokenCheck.expiresIn
+        ? new Date(Date.now() + Number(tokenCheck.expiresIn) * 1000).toISOString()
+        : '';
+      const channelEntry = {
+        platform,
+        channelName,
+        handleOrUrl,
+        emailOrId,
+        avatarUrl: profile.avatarUrl || '',
+        channelId: profile.channelId || '',
+        hasYouTubeChannel: Boolean(profile.hasYouTubeChannel),
+        warning: profile.warning || '',
+        grantedScopes: tokenCheck.grantedScopes || [],
+        expiresAt,
+        maskedToken: tokenCheck.masked,
+        encryptedOAuthToken: encryptSecretAes256Gcm(tokenCheck.token),
+        verificationMode: tokenCheck.verificationMode,
+        tokenLength: tokenCheck.token.length,
+        connectedAt: nowIso,
+        status: 'connected',
+        stats: profile.channelId
+          ? {
+              subscriberCount: Number(profile.subscriberCount || 0),
+              hiddenSubscriberCount: Boolean(profile.hiddenSubscriberCount),
+              videoCount: Number(profile.videoCount || 0),
+              viewCount: Number(profile.viewCount || 0),
+            }
+          : undefined,
+      };
+      await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+        const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+        if (!registry[userCode]) registry[userCode] = {};
+        registry[userCode][platform] = channelEntry;
+        writeJsonRegistry(CHANNELS_REGISTRY_FILE, registry);
+      });
+
+      if (platform === 'drive' && emailOrId) {
+        await withFileLock(DRIVE_REGISTRY_FILE, () => {
+          const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+          driveReg[userCode] = {
+            email: emailOrId,
+            accountName: channelName,
+            folderUrl: '',
+            maskedToken: tokenCheck.masked,
+            encryptedOAuthToken: encryptSecretAes256Gcm(tokenCheck.token),
+            verificationMode: tokenCheck.verificationMode,
+            connectedAt: nowIso,
+            connected: true,
+          };
+          writeJsonRegistry(DRIVE_REGISTRY_FILE, driveReg);
+        });
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          ...serializePublicChannelRecord(channelEntry),
+          message: profile.warning
+            ? `Đã xác thực Google (${tokenCheck.masked}), lưu ý: ${profile.warning}`
+            : `Đã xác thực OAuth và mã hóa AES-256-GCM kết nối ${platform.toUpperCase()} (${tokenCheck.masked}).`,
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: 'Lỗi xác thực kênh: ' + String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/channels/disconnect' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+      const platform = String(body.platform || '').trim().toLowerCase();
+      await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+        const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+        if (registry[userCode] && registry[userCode][platform]) {
+          delete registry[userCode][platform];
+          writeJsonRegistry(CHANNELS_REGISTRY_FILE, registry);
+        }
+      });
+      if (platform === 'drive') {
+        await withFileLock(DRIVE_REGISTRY_FILE, () => {
+          const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+          if (driveReg[userCode]) {
+            delete driveReg[userCode];
+            writeJsonRegistry(DRIVE_REGISTRY_FILE, driveReg);
+          }
+        });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, disconnected: true, platform }));
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/channels/verify-publish' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+      const platform = String(body.platform || '').trim().toLowerCase();
+      const projectId = String(body.projectId || '').trim();
+      const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+      const rec = registry[userCode]?.[platform];
+      if (!rec || (rec.status !== 'connected' && rec.status !== 'reauth_needed')) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: `Kênh ${platform.toUpperCase()} chưa được xác thực OAuth Access Token thực trên máy chủ.`,
+          })
+        );
+        return true;
+      }
+
+      const isGoogleLive =
+        (rec.verificationMode === 'google_tokeninfo_verified' ||
+          rec.verificationMode === 'google_oauth2_pkce_verified') &&
+        Boolean(rec.encryptedOAuthToken);
+
+      if (isGoogleLive) {
+        let accessToken = decryptSecretAes256Gcm(rec.encryptedOAuthToken);
+        let liveCheck = accessToken
+          ? await fetchGoogleTokenInfoAndProfile(accessToken, platform === 'drive' ? 'drive' : 'youtube')
+          : { valid: false, statusCode: 401, reason: 'Không giải mã được Access Token lưu trên máy chủ.' };
+
+        if (!liveCheck.valid && rec.encryptedRefreshToken) {
+          const refreshToken = decryptSecretAes256Gcm(rec.encryptedRefreshToken);
+          const clientId = String(process.env.GOOGLE_CLIENT_ID || rec.oauthClientId || '').trim();
+          const clientSecret = String(
+            process.env.GOOGLE_CLIENT_SECRET ||
+              (rec.encryptedClientSecret ? decryptSecretAes256Gcm(rec.encryptedClientSecret) : '')
+          ).trim();
+          const refreshed = await refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSecret });
+          if (refreshed.ok && refreshed.access_token) {
+            accessToken = refreshed.access_token;
+            rec.encryptedOAuthToken = encryptSecretAes256Gcm(accessToken);
+            rec.maskedToken =
+              accessToken.length > 10 ? `${accessToken.slice(0, 6)}...${accessToken.slice(-4)}` : '****';
+            rec.tokenLength = accessToken.length;
+            liveCheck = await fetchGoogleTokenInfoAndProfile(accessToken, platform === 'drive' ? 'drive' : 'youtube');
+          }
+        }
+
+        if (!liveCheck.valid) {
+          rec.status = 'reauth_needed';
+          await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+            const freshRegistry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+            if (freshRegistry[userCode]?.[platform]) {
+              freshRegistry[userCode][platform] = {
+                ...freshRegistry[userCode][platform],
+                status: 'reauth_needed',
+              };
+              writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshRegistry);
+            }
+          });
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              code: 'OAUTH_TOKEN_EXPIRED',
+              status: 'reauth_needed',
+              error: liveCheck.reason || 'Google OAuth Token đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.',
+            })
+          );
+          return true;
+        }
+
+        const p = liveCheck.profile || {};
+        rec.status = 'connected';
+        rec.grantedScopes = liveCheck.grantedScopes || rec.grantedScopes || [];
+        if (liveCheck.expiresIn) {
+          rec.expiresAt = new Date(Date.now() + Number(liveCheck.expiresIn) * 1000).toISOString();
+        }
+        if (p.channelName) rec.channelName = p.channelName;
+        if (p.handleOrUrl) rec.handleOrUrl = p.handleOrUrl;
+        if (p.avatarUrl) rec.avatarUrl = p.avatarUrl;
+        if (p.channelId) {
+          rec.channelId = p.channelId;
+          rec.hasYouTubeChannel = true;
+          rec.stats = {
+            subscriberCount: Number(p.subscriberCount || 0),
+            hiddenSubscriberCount: Boolean(p.hiddenSubscriberCount),
+            videoCount: Number(p.videoCount || 0),
+            viewCount: Number(p.viewCount || 0),
+          };
+        }
+        await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+          const freshRegistry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+          if (!freshRegistry[userCode]) freshRegistry[userCode] = {};
+          freshRegistry[userCode][platform] = rec;
+          writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshRegistry);
+        });
+
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            liveVerified: true,
+            platform,
+            projectId,
+            expiresIn: liveCheck.expiresIn || 0,
+            ...serializePublicChannelRecord(rec),
+            verifiedAt: new Date().toISOString(),
+          })
+        );
+        return true;
+      }
+
+      if (rec.status !== 'connected') {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'OAUTH_TOKEN_EXPIRED',
+            error: `Kênh ${platform.toUpperCase()} cần xác thực lại OAuth Token.`,
+          })
+        );
+        return true;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          liveVerified: false,
+          platform,
+          projectId,
+          channelName: rec.channelName,
+          handleOrUrl: rec.handleOrUrl,
+          maskedToken: rec.maskedToken,
+          verifiedAt: new Date().toISOString(),
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // REAL YOUTUBE DATA API V3 RESUMABLE UPLOAD & SCHEDULED PUBLISH (/api/channels/publish-youtube)
+  // --------------------------------------------------------------------------
+  if (cleanUrl === '/api/channels/publish-youtube' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req, 65 * 1024 * 1024)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+
+      const title = String(body.title || '').trim().slice(0, 100);
+      const description = String(body.description || '').trim().slice(0, 5000);
+      const tags = Array.isArray(body.tags)
+        ? body.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 15)
+        : [];
+      const rawPrivacy = String(body.privacyStatus || 'private').trim().toLowerCase();
+      const privacyStatus = ['public', 'unlisted', 'private'].includes(rawPrivacy) ? rawPrivacy : 'private';
+      const rawPublishAt = String(body.publishAt || '').trim();
+      let publishAtIso = '';
+      if (rawPublishAt) {
+        const parsedMs = Date.parse(rawPublishAt);
+        if (!Number.isFinite(parsedMs) || parsedMs <= Date.now() + 60 * 1000) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              code: 'INVALID_PUBLISH_AT',
+              error: 'Thời điểm hẹn giờ YouTube (publishAt) phải là mốc ISO UTC ở tương lai.',
+            })
+          );
+          return true;
+        }
+        publishAtIso = new Date(parsedMs).toISOString();
+      }
+
+      const rawVideo = String(body.videoBase64 || '').trim();
+      const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
+      const mimeType = String(body.mimeType || (base64Match ? base64Match[1] : 'video/webm')).toLowerCase();
+      const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
+
+      if (!title) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Thiếu tiêu đề video YouTube.' }));
+        return true;
+      }
+      if (!base64Payload || base64Payload.length < 128) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'MISSING_VIDEO_BINARY',
+            error: 'Thiếu dữ liệu video (.webm/.mp4) đã xuất để tải lên YouTube Data API v3.',
+          })
+        );
+        return true;
+      }
+
+      const videoBuffer = Buffer.from(base64Payload, 'base64');
+      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: `Kích thước tệp video không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).`,
+          })
+        );
+        return true;
+      }
+
+      const tokenRes = await resolveValidGoogleOAuthTokenForUser(userCode, 'youtube');
+      if (!tokenRes.ok) {
+        res.writeHead(tokenRes.statusCode || 401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'YOUTUBE_OAUTH_REQUIRED',
+            error: tokenRes.reason,
+          })
+        );
+        return true;
+      }
+
+      const metadata = {
+        snippet: {
+          title,
+          description: description || `${title}\n\nXuất bản từ SYNAPES Studio`,
+          tags,
+          categoryId: '22',
+        },
+        status: publishAtIso
+          ? { privacyStatus: 'private', publishAt: publishAtIso }
+          : { privacyStatus },
+      };
+
+      const initRes = await safeOutboundFetch(
+        'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenRes.accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Length': String(videoBuffer.length),
+            'X-Upload-Content-Type': mimeType,
+          },
+          body: JSON.stringify(metadata),
+          timeoutMs: 20000,
+        }
+      );
+
+      if (!initRes.ok) {
+        const initErr = await initRes.json().catch(() => ({}));
+        res.writeHead(initRes.status >= 400 ? initRes.status : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'YOUTUBE_UPLOAD_INIT_FAILED',
+            error: String(initErr?.error?.message || `YouTube Resumable Init HTTP ${initRes.status}`),
+          })
+        );
+        return true;
+      }
+
+      const uploadUrl = initRes.headers.get('location');
+      if (!uploadUrl) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'YouTube API không trả về Resumable Upload Location.' }));
+        return true;
+      }
+
+      const putRes = await safeOutboundFetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${tokenRes.accessToken}`,
+          'Content-Type': mimeType,
+          'Content-Length': String(videoBuffer.length),
+        },
+        body: videoBuffer,
+        timeoutMs: 60000,
+      });
+      const ytVideoData = await putRes.json().catch(() => ({}));
+      if (!putRes.ok || !ytVideoData?.id) {
+        res.writeHead(putRes.status >= 400 ? putRes.status : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'YOUTUBE_UPLOAD_PUT_FAILED',
+            error: String(ytVideoData?.error?.message || `YouTube Upload thất bại (HTTP ${putRes.status})`),
+          })
+        );
+        return true;
+      }
+
+      const videoId = String(ytVideoData.id);
+      const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          platform: 'youtube',
+          videoId,
+          watchUrl,
+          privacyStatus: publishAtIso ? 'private' : privacyStatus,
+          scheduledPublishAt: publishAtIso || null,
+          publishedAt: new Date().toISOString(),
+        })
+      );
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      res.writeHead(msg.includes('Payload Too Large') ? 413 : 500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: msg }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/drive/status' && req.method === 'GET') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+    const rec = driveReg[auth.userCode];
+    const chanDrive = readJsonRegistry(CHANNELS_REGISTRY_FILE, {})?.[auth.userCode]?.drive;
+    const connected = Boolean((rec && rec.connected) || chanDrive?.status === 'connected');
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        success: true,
+        connected,
+        email: rec?.email || chanDrive?.emailOrId || '',
+        accountName: rec?.accountName || chanDrive?.channelName || '',
+        folderUrl: rec?.folderUrl || chanDrive?.handleOrUrl || '',
+        maskedToken: rec?.maskedToken || chanDrive?.maskedToken || '',
+        verificationMode: rec?.verificationMode || chanDrive?.verificationMode || '',
+        connectedAt: rec?.connectedAt || chanDrive?.connectedAt || '',
+      })
+    );
+    return true;
+  }
+
+  if (cleanUrl === '/api/drive/connect' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+      const email = String(body.email || '').trim();
+      const accountName = String(body.accountName || '').trim() || email.split('@')[0];
+      const folderUrl = String(body.folderUrl || '').trim();
+      const tokenCheck = await validateOAuthCredentialToken(body.oauthToken, 'drive');
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Email Google Drive không đúng định dạng.' }));
+        return true;
+      }
+      if (!tokenCheck.valid) {
+        res.writeHead(tokenCheck.statusCode || 401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'INVALID_OAUTH_TOKEN', error: tokenCheck.reason }));
+        return true;
+      }
+      if (folderUrl && !/^https:\/\/drive\.google\.com\//i.test(folderUrl)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'URL thư mục Google Drive phải bắt đầu bằng https://drive.google.com/.' }));
+        return true;
+      }
+
+      const nowIso = new Date().toISOString();
+      const encryptedToken = encryptSecretAes256Gcm(tokenCheck.token);
+      await withFileLock(DRIVE_REGISTRY_FILE, () => {
+        const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+        driveReg[userCode] = {
+          email,
+          accountName,
+          folderUrl,
+          maskedToken: tokenCheck.masked,
+          encryptedOAuthToken: encryptedToken,
+          verificationMode: tokenCheck.verificationMode,
+          connectedAt: nowIso,
+          connected: true,
+        };
+        writeJsonRegistry(DRIVE_REGISTRY_FILE, driveReg);
+      });
+      await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+        const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+        if (!registry[userCode]) registry[userCode] = {};
+        const prevDrive = registry[userCode].drive || {};
+        registry[userCode].drive = {
+          ...prevDrive,
+          platform: 'drive',
+          channelName: accountName,
+          handleOrUrl: folderUrl || email,
+          emailOrId: email,
+          grantedScopes: tokenCheck.grantedScopes || prevDrive.grantedScopes || [],
+          maskedToken: tokenCheck.masked,
+          encryptedOAuthToken: encryptedToken,
+          verificationMode: tokenCheck.verificationMode,
+          tokenLength: tokenCheck.token.length,
+          connectedAt: nowIso,
+          status: 'connected',
+        };
+        writeJsonRegistry(CHANNELS_REGISTRY_FILE, registry);
+      });
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          connected: true,
+          email,
+          accountName,
+          folderUrl,
+          maskedToken: tokenCheck.masked,
+          verificationMode: tokenCheck.verificationMode,
+          encryptedAtRest: true,
+          connectedAt: nowIso,
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/drive/disconnect' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+      await withFileLock(DRIVE_REGISTRY_FILE, () => {
+        const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+        if (driveReg[userCode]) {
+          delete driveReg[userCode];
+          writeJsonRegistry(DRIVE_REGISTRY_FILE, driveReg);
+        }
+      });
+      await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+        const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+        if (registry[userCode]?.drive) {
+          delete registry[userCode].drive;
+          writeJsonRegistry(CHANNELS_REGISTRY_FILE, registry);
+        }
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, disconnected: true }));
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/drive/sync-project' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+      const project = body.project || {};
+      const rawId = String(project.id || '').trim();
+      const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!safeId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Thiếu ID dự án hợp lệ để đồng bộ lưu trữ.' }));
+        return true;
+      }
+
+      const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
+      const userDrive = driveReg[userCode];
+      const scenes = Array.isArray(project.storyboard) ? project.storyboard : [];
+      const padSrt = (n) => String(Math.floor(n)).padStart(2, '0');
+      const formatSrtTime = (sec) => {
+        const s = Math.max(0, Number(sec) || 0);
+        const hrs = Math.floor(s / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        const secs = Math.floor(s % 60);
+        const ms = Math.round((s - Math.floor(s)) * 1000);
+        return `${padSrt(hrs)}:${padSrt(mins)}:${padSrt(secs)},${String(ms).padStart(3, '0')}`;
+      };
+
+      const srtBlocks = scenes.map((sc, idx) => {
+        const start = Number(sc.startSec ?? sc.startTime ?? idx * 8);
+        const end = Number(sc.endSec ?? sc.endTime ?? start + 8);
+        const text = String(sc.voiceover || sc.dialogue || sc.visualPrompt || sc.visualNotes || sc.headline || `Phân cảnh ${idx + 1}`).trim();
+        return `${idx + 1}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${text}`;
+      });
+
+      const plainArchive = {
+        projectId: safeId,
+        ownerUserCode: userCode,
+        title: String(project.title || safeId),
+        format: project.platformFormat || project.videoGenre || project.templateId || project.format || 'youtube',
+        aspectRatio: project.aspectRatio || '16:9',
+        syncedAt: new Date().toISOString(),
+        driveEmail: userDrive?.email || body.driveEmail || '',
+        externalFolderUrl: '',
+        thumbnailUrl: project.thumbnailUrl || '',
+        hasCustomAudio: Boolean(project.customAudioUrl),
+        sceneCount: scenes.length,
+        srtContent: srtBlocks.join('\n\n'),
+        storyboard: scenes.map((sc, idx) => ({
+          sceneNumber: sc.sceneNumber || idx + 1,
+          startTime: Number(sc.startSec ?? sc.startTime ?? idx * 8),
+          endTime: Number(sc.endSec ?? sc.endTime ?? (idx + 1) * 8),
+          dialogue: sc.voiceover || sc.dialogue || '',
+          visualNotes: sc.visualPrompt || sc.visualNotes || sc.headline || '',
+          imageUrl: sc.imageUrl || '',
+        })),
+      };
+
+      // Thử upload thật lên Google Drive API v3 khi tài khoản đã cấp quyền OAuth drive.file/drive
+      let isCloudDriveSynced = false;
+      let googleDriveFileId = '';
+      let externalFolderUrl = '';
+      let cloudSyncNote = '';
+      const driveTokenCheck = await resolveValidGoogleOAuthTokenForUser(userCode, 'drive');
+      if (driveTokenCheck.ok) {
+        const uploadRes = await uploadJsonToGoogleDriveV3(
+          driveTokenCheck.accessToken,
+          `${safeId}_synapes_backup.json`,
+          JSON.stringify(plainArchive, null, 2)
+        );
+        if (uploadRes.ok) {
+          isCloudDriveSynced = true;
+          googleDriveFileId = uploadRes.fileId;
+          externalFolderUrl = uploadRes.webViewLink;
+        } else {
+          cloudSyncNote = uploadRes.error;
+        }
+      } else {
+        cloudSyncNote = driveTokenCheck.reason;
+      }
+
+      const storageMode = isCloudDriveSynced ? 'google_drive_api_v3' : 'local_server_json_encrypted';
+      plainArchive.storageMode = storageMode;
+      plainArchive.externalFolderUrl = externalFolderUrl;
+      if (googleDriveFileId) plainArchive.googleDriveFileId = googleDriveFileId;
+
+      const archiveFilePath = path.join(DRIVE_ARCHIVES_DIR, `${safeId}.json`);
+      const encryptedEnvelope = {
+        projectId: safeId,
+        ownerUserCode: userCode,
+        storageMode,
+        encrypted: true,
+        algorithm: 'aes-256-gcm',
+        syncedAt: plainArchive.syncedAt,
+        encryptedPayload: encryptSecretAes256Gcm(JSON.stringify(plainArchive)),
+      };
+      await withFileLock(archiveFilePath, () => {
+        writeJsonAtomic(archiveFilePath, encryptedEnvelope);
+      });
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          storageMode,
+          isCloudDriveSynced,
+          encryptedAtRest: true,
+          googleDriveFileId: googleDriveFileId || undefined,
+          cloudSyncNote: !isCloudDriveSynced ? cloudSyncNote : undefined,
+          archiveUrl: `/api/drive/archive/${encodeURIComponent(safeId)}`,
+          externalFolderUrl,
+          syncedAt: plainArchive.syncedAt,
+          archive: plainArchive,
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl.startsWith('/api/drive/archive/') && req.method === 'GET') {
+    try {
+      const auth = requireUserAuth(req, res, '', rawUrl);
+      if (!auth) return true;
+
+      const rawSegment = cleanUrl.slice('/api/drive/archive/'.length);
+      let decodedSegment = rawSegment;
+      try {
+        decodedSegment = decodeURIComponent(rawSegment);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'INVALID_ARCHIVE_ID', error: 'Mã Archive URL không hợp lệ.' }));
+        return true;
+      }
+      if (!decodedSegment || decodedSegment.includes('..') || decodedSegment.includes('/') || decodedSegment.includes('\\') || decodedSegment.includes('\0')) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'PATH_TRAVERSAL_BLOCKED', error: 'Từ chối truy vấn chứa ký tự điều hướng đường dẫn bất hợp pháp.' }));
+        return true;
+      }
+
+      const safeId = decodedSegment.replace(/[^a-zA-Z0-9_-]/g, '');
+      const baseDir = path.resolve(DRIVE_ARCHIVES_DIR);
+      const archivePath = path.resolve(baseDir, `${safeId}.json`);
+      if (!archivePath.startsWith(baseDir + path.sep) || !safeId || !fs.existsSync(archivePath)) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Không tìm thấy gói lưu trữ cho dự án này.' }));
+        return true;
+      }
+      const rawRecord = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
+      if (!rawRecord.ownerUserCode || String(rawRecord.ownerUserCode).toUpperCase() !== auth.userCode) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền truy cập gói lưu trữ của tài khoản khác.' }));
+        return true;
+      }
+
+      let archive = rawRecord;
+      if (rawRecord.encrypted && rawRecord.encryptedPayload) {
+        const decryptedText = decryptSecretAes256Gcm(rawRecord.encryptedPayload);
+        if (!decryptedText) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ success: false, error: 'Không giải mã được bản lưu trữ AES-256-GCM.' }));
+          return true;
+        }
+        archive = JSON.parse(decryptedText);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          encryptedAtRest: Boolean(rawRecord.encrypted),
+          storageMode: rawRecord.storageMode || archive.storageMode || 'local_server_json_encrypted',
+          archive,
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  return false;
+}

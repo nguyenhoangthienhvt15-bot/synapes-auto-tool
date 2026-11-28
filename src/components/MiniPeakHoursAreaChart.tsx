@@ -87,7 +87,10 @@ function computeLocalTrafficSnapshot(
   const ytCount = ytConn ? projects.filter((p) => (p.targetChannels || []).includes('youtube')).length : 0;
 
   const curHour = new Date().getHours();
-  const ytStatsViewCount = ytConn ? Math.max(0, Number((channels.find((c) => c.platform === 'youtube') as any)?.stats?.viewCount || 0)) : 0;
+  const ytRawChannel = channels.find((c) => c.platform === 'youtube') as
+    | (ConnectedChannelAccount & { stats?: { viewCount?: number } })
+    | undefined;
+  const ytStatsViewCount = ytConn ? Math.max(0, Number(ytRawChannel?.stats?.viewCount || 0)) : 0;
 
   // Trung thực tuyệt đối (FAKE-04): Chỉ hiển thị số liệu thật (YouTube stats API hoặc sự kiện đã ghi nhận), 0 khi chưa có.
   const series: TrafficTimePoint[] = DEFAULT_SLOTS.map((slot, h) => {
@@ -153,9 +156,10 @@ export const MiniPeakHoursAreaChart: React.FC<MiniPeakHoursAreaChartProps> = ({
 }) => {
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformKey>('all');
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const [traffic, setTraffic] = useState<PlatformTrafficResponse>(() =>
-    computeLocalTrafficSnapshot(projects, channels)
-  );
+  const [serverTrafficState, setServerTrafficState] = useState<{
+    key: string;
+    data: PlatformTrafficResponse;
+  } | null>(null);
 
   const projectCountByPlatform = useMemo(
     () => ({
@@ -171,10 +175,16 @@ export const MiniPeakHoursAreaChart: React.FC<MiniPeakHoursAreaChartProps> = ({
     [channels]
   );
 
+  const localFallback = useMemo(
+    () => computeLocalTrafficSnapshot(projects, channels),
+    [projects, channels]
+  );
+  const trafficKey = `${userCode}:${connectedCount}:${projectCountByPlatform.tt}:${projectCountByPlatform.fb}:${projectCountByPlatform.yt}`;
+  const traffic =
+    serverTrafficState && serverTrafficState.key === trafficKey ? serverTrafficState.data : localFallback;
+
   useEffect(() => {
     let cancelled = false;
-    const localFallback = computeLocalTrafficSnapshot(projects, channels);
-    setTraffic(localFallback);
 
     const fetchTraffic = () => {
       const authHeaders = userCode ? getAuthHeaders(userCode) : {};
@@ -184,7 +194,7 @@ export const MiniPeakHoursAreaChart: React.FC<MiniPeakHoursAreaChartProps> = ({
         .then((r) => (r.ok ? r.json() : null))
         .then((json: PlatformTrafficResponse | null) => {
           if (!cancelled && json && json.success && Array.isArray(json.series) && json.series.length > 0) {
-            setTraffic(json);
+            setServerTrafficState({ key: trafficKey, data: json });
           }
         })
         .catch(() => {
@@ -200,7 +210,7 @@ export const MiniPeakHoursAreaChart: React.FC<MiniPeakHoursAreaChartProps> = ({
       cancelled = true;
       if (scanTimer !== null) window.clearInterval(scanTimer);
     };
-  }, [userCode, projectCountByPlatform, projects, channels, connectedCount]);
+  }, [userCode, projectCountByPlatform, connectedCount, trafficKey]);
 
   const width = 248;
   const height = 108;

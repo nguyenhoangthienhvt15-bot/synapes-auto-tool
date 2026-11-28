@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  KeyRound, BookOpen, Lock, ArrowRight, Video,
+  KeyRound, BookOpen, ArrowRight, Video,
   Cpu, Share2, ShieldCheck, CheckCircle2, FileText
 } from 'lucide-react';
 

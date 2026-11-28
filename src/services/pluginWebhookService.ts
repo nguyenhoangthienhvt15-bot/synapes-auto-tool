@@ -126,7 +126,7 @@ export async function triggerVideoRender(options: {
       throw new Error(`Không thể khởi tạo tác vụ render (HTTP ${response.status})${detail ? `: ${detail.slice(0, 140)}` : ''}`);
     }
 
-    const json = (await response.json()) as any;
+    const json = (await response.json()) as Record<string, unknown>;
     const jobId = String(json?.jobId || json?.task_id || json?.prompt_id || `job_${Date.now()}`);
     const rawStatus = String(json?.status || 'queued').toLowerCase();
     const status: 'queued' | 'processing' | 'completed' =
@@ -136,7 +136,7 @@ export async function triggerVideoRender(options: {
       jobId,
       status,
       provider: String(json?.provider || options.provider || 'async-queue'),
-      videoUrl: json?.videoUrl || json?.url || '',
+      videoUrl: String(json?.videoUrl || json?.url || ''),
     };
   } finally {
     clearTimeout(timeoutId);

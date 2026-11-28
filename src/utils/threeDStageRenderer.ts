@@ -1324,8 +1324,8 @@ export function renderPixarCountrysideStageToCanvas(
   a.pollenPoints.rotation.y = clockSec * 0.04;
 
   // Camera framing matching shot grammar
-  let camPos: [number, number, number] = [0.2, 2.55, 8.6];
-  let lookTarget: [number, number, number] = [0.0, 0.95, 0.0];
+  let camPos: [number, number, number];
+  let lookTarget: [number, number, number];
 
   if (cameraAngle === 'close-up-speaker') {
     if (speakerId === 'dan-ga-con') {
@@ -3019,11 +3019,11 @@ export function renderZodiac12Pixar3dStageToCanvas(
 
   // Tailored 3D cinematic camera choreography per scene matching lyric flow (Left character -> Right character!)
   const pEase = progress * progress * (3 - 2 * progress);
-  let camX = 0;
-  let camY = 0;
-  let camZ = 11.4;
-  let lookX = 0;
-  let lookY = -0.08;
+  let camX: number;
+  let camY: number;
+  let camZ: number;
+  let lookX: number;
+  let lookY: number;
 
   if (idx === 0) {
     // Scene 1: Grand Spring Courtyard Dolly-In & gentle upward reveal

@@ -426,7 +426,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Safe file path resolution
-  let decodedPath = '';
+  let decodedPath;
   try {
     decodedPath = decodeURIComponent(cleanUrl);
   } catch {
@@ -448,7 +448,7 @@ const server = http.createServer(async (req, res) => {
     cleanUrl.startsWith('/assets/') ||
     (reqExt !== '' && reqExt !== '.html' && reqExt !== '.htm');
 
-  let stat = null;
+  let stat;
   try {
     stat = fs.statSync(filePath);
     if (stat.isDirectory()) {

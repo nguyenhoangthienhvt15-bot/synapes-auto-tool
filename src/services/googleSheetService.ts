@@ -134,7 +134,7 @@ export function formatDobToDDMMYYYY(dob: string): string {
   if (!dob) return '';
   const clean = dob.trim();
   // Nếu dạng YYYY-MM-DD
-  const ymdMatch = clean.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})$/);
+  const ymdMatch = clean.match(/^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})$/);
   if (ymdMatch) {
     const yyyy = ymdMatch[1];
     const mm = ymdMatch[2].padStart(2, '0');
@@ -142,7 +142,7 @@ export function formatDobToDDMMYYYY(dob: string): string {
     return `${dd}/${mm}/${yyyy}`;
   }
   // Nếu dạng DD/MM/YYYY
-  const dmyMatch = clean.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})$/);
+  const dmyMatch = clean.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$/);
   if (dmyMatch) {
     const dd = dmyMatch[1].padStart(2, '0');
     const mm = dmyMatch[2].padStart(2, '0');
@@ -166,14 +166,14 @@ export function generateUserCode(dob: string): string {
   const cleanDob = (dob || '').trim();
 
   // Kiểm tra YYYY-MM-DD trước
-  const ymdMatch = cleanDob.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
+  const ymdMatch = cleanDob.match(/^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})/);
   if (ymdMatch) {
     const d = ymdMatch[3].padStart(2, '0');
     const m = ymdMatch[2].padStart(2, '0');
     ddmm = `${d}${m}`;
   } else {
     // Kiểm tra DD/MM/YYYY
-    const dmyMatch = cleanDob.match(/^(\d{1,2})[\/\-\.](\d{1,2})/);
+    const dmyMatch = cleanDob.match(/^(\d{1,2})[/\-.](\d{1,2})/);
     if (dmyMatch) {
       const d = dmyMatch[1].padStart(2, '0');
       const m = dmyMatch[2].padStart(2, '0');
@@ -189,9 +189,11 @@ export function generateUserCode(dob: string): string {
  */
 export function generateUserPassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-  let randomDigits = 100;
+  let randomDigits: number;
   let letters = '';
-  const cryptoApi = typeof globalThis !== 'undefined' ? (globalThis as any).crypto : undefined;
+  const cryptoApi = typeof globalThis !== 'undefined'
+    ? (globalThis as { crypto?: Crypto }).crypto
+    : undefined;
   if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
     const arr = new Uint32Array(4);
     cryptoApi.getRandomValues(arr);
@@ -213,7 +215,7 @@ export function generateUserPassword(): string {
  */
 export function getAppsScriptWebhookUrl(): string {
   try {
-    const envUrl = (import.meta as any).env?.VITE_APPS_SCRIPT_WEBHOOK_URL;
+    const envUrl = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_APPS_SCRIPT_WEBHOOK_URL;
     if (envUrl && typeof envUrl === 'string' && isValidWebhookUrl(envUrl)) {
       return envUrl.trim();
     }
@@ -303,10 +305,31 @@ let lastDiscoveryTimestamp = 0;
  * 1. Cầu nối Google Form Auto-Bridge (POST application/x-www-form-urlencoded no-cors — hoạt động 100% không cần Deploy Web App)
  * 2. Google Apps Script Web App (POST text/plain + JSONP GET)
  */
-export async function callAppsScriptWebhook(payload: Record<string, any>): Promise<{
+type WebhookPayload = {
+  action?: string;
+  requestId?: string;
+  email?: string;
+  fullName?: string;
+  idCardNumber?: string;
+  dob?: string;
+  gender?: string;
+  phone?: string;
+  address?: string;
+  contractCategory?: string;
+  contractPackageName?: string;
+  depositAmount?: number;
+  totalAmount?: number;
+  deliveryDays?: number;
+  notes?: string;
+  signatureImage?: string;
+  buyerSignature?: string;
+  [key: string]: unknown;
+};
+
+export async function callAppsScriptWebhook(payload: WebhookPayload): Promise<{
   sent: boolean;
   webhookUrl: string;
-  response?: any;
+  response?: unknown;
 }> {
   let webhookUrl = getAppsScriptWebhookUrl();
 
@@ -332,7 +355,7 @@ export async function callAppsScriptWebhook(payload: Record<string, any>): Promi
     webhookUrl = DEFAULT_FORM_BRIDGE_URL;
   }
 
-  const enrichedPayload: Record<string, any> = {
+  const enrichedPayload: WebhookPayload = {
     ...payload,
     requestId: payload.requestId || `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
   };
@@ -367,10 +390,10 @@ export async function callAppsScriptWebhook(payload: Record<string, any>): Promi
         formParams.append('entry.117592632', enrichedPayload.contractPackageName || '');
         formParams.append('entry.1122926950', enrichedPayload.depositAmount ? `${Number(enrichedPayload.depositAmount).toLocaleString('vi-VN')} VNĐ` : '0 VNĐ');
         formParams.append('entry.1728904839', enrichedPayload.totalAmount ? `${Number(enrichedPayload.totalAmount).toLocaleString('vi-VN')} VNĐ` : '0 VNĐ');
-        formParams.append('entry.102692895', enrichedPayload.deliveryDays ? `${enrichedPayload.deliveryDays} ngày` : (enrichedPayload.depositAmount > 0 ? '5 ngày' : 'Bàn giao ngay'));
+        formParams.append('entry.102692895', enrichedPayload.deliveryDays ? `${enrichedPayload.deliveryDays} ngày` : ((enrichedPayload.depositAmount ?? 0) > 0 ? '5 ngày' : 'Bàn giao ngay'));
         formParams.append('entry.770343613', notesWithSig);
       } else {
-        const actionPayloadForForm: Record<string, any> = { ...enrichedPayload };
+        const actionPayloadForForm: Record<string, unknown> = { ...enrichedPayload };
         delete actionPayloadForForm.signatureImage;
         delete actionPayloadForForm.buyerSignature;
         formParams.append('entry.1151079902', enrichedPayload.fullName || 'SYNAPES System');
@@ -437,8 +460,10 @@ export async function callAppsScriptWebhook(payload: Record<string, any>): Promi
       keepalive: true,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...enrichedPayload, webhookUrl, skipFormRelay: true }),
-    }).catch(() => { });
-  } catch { }
+    }).catch(() => { /* ignore keepalive failure */ });
+  } catch {
+    /* ignore */
+  }
 
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
@@ -448,12 +473,13 @@ export async function callAppsScriptWebhook(payload: Record<string, any>): Promi
 
     const cbName = `__synapes_gas_cb_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const script = document.createElement('script');
+    const winRecord = window as unknown as Record<string, unknown>;
 
     const cleanup = () => {
       clearTimeout(timer);
       try {
         if (script.parentNode) script.parentNode.removeChild(script);
-        delete (window as any)[cbName];
+        delete winRecord[cbName];
       } catch {
         // ignore
       }
@@ -464,7 +490,7 @@ export async function callAppsScriptWebhook(payload: Record<string, any>): Promi
       resolve({ sent: true, webhookUrl });
     }, 800);
 
-    (window as any)[cbName] = (resp: any) => {
+    winRecord[cbName] = (resp: unknown) => {
       cleanup();
       resolve({ sent: true, webhookUrl, response: resp });
     };
@@ -475,7 +501,7 @@ export async function callAppsScriptWebhook(payload: Record<string, any>): Promi
     };
 
     // BẢN PAYLOAD RÚT GỌN CHO JSONP GET: LOẠI BỎ CHUỖI ẢNH BASE64 LỚN ĐỂ KHÔNG BỊ LỖI 414 URI TOO LONG
-    const jsonpPayload: Record<string, any> = { ...enrichedPayload };
+    const jsonpPayload: Record<string, unknown> = { ...enrichedPayload };
     delete jsonpPayload.signatureImage;
     delete jsonpPayload.buyerSignature;
 
@@ -486,10 +512,10 @@ export async function callAppsScriptWebhook(payload: Record<string, any>): Promi
   });
 }
 
-function enqueuePendingWebhookPayload(payload: Record<string, any>): void {
+function enqueuePendingWebhookPayload(payload: WebhookPayload): void {
   try {
     const raw = localStorage.getItem(PENDING_WEBHOOK_QUEUE_KEY);
-    const list: Record<string, any>[] = raw ? JSON.parse(raw) : [];
+    const list: WebhookPayload[] = raw ? JSON.parse(raw) : [];
     // Tránh trùng lặp cùng email + action
     const idx = list.findIndex(
       (item) => item.email && payload.email && item.email === payload.email && item.action === payload.action
@@ -512,7 +538,7 @@ export async function flushPendingWebhookQueue(webhookUrlOverride?: string): Pro
   try {
     const raw = localStorage.getItem(PENDING_WEBHOOK_QUEUE_KEY);
     if (!raw) return;
-    const list: Record<string, any>[] = JSON.parse(raw);
+    const list: WebhookPayload[] = JSON.parse(raw);
     if (!Array.isArray(list) || list.length === 0) return;
 
     localStorage.removeItem(PENDING_WEBHOOK_QUEUE_KEY);
@@ -627,7 +653,9 @@ export async function saveUserRegistration(
       try {
         localStorage.setItem(`synapes_user_signature_${normalizedData.email.toLowerCase()}`, normalizedData.signatureImage);
         localStorage.removeItem('synapes_user_signature_latest');
-      } catch { }
+      } catch {
+        /* ignore storage error */
+      }
     }
 
     localStorage.setItem(REGISTRATION_STORAGE_KEY, JSON.stringify(current));
@@ -669,11 +697,12 @@ export async function saveUserRegistration(
       syncedToSheet: webhookRes.sent,
       message: 'Hồ sơ đã được lưu và đồng bộ thành công',
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
     return {
       success: false,
       syncedToSheet: false,
-      message: err?.message || 'Lỗi khi lưu hồ sơ',
+      message: msg || 'Lỗi khi lưu hồ sơ',
     };
   }
 }
@@ -982,11 +1011,13 @@ export async function verifyLoginViaAppsScriptWebhook(
     const cbName = `__synapes_verify_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const script = document.createElement('script');
 
+    const winRecord = window as unknown as Record<string, unknown>;
+
     const cleanup = () => {
       clearTimeout(timer);
       try {
         if (script.parentNode) script.parentNode.removeChild(script);
-        delete (window as any)[cbName];
+        delete winRecord[cbName];
       } catch {
         // ignore
       }
@@ -997,10 +1028,20 @@ export async function verifyLoginViaAppsScriptWebhook(
       resolve(null);
     }, 4500);
 
-    (window as any)[cbName] = (resp: any) => {
+    winRecord[cbName] = (resp: unknown) => {
       cleanup();
-      if (resp && typeof resp.valid === 'boolean') {
-        resolve({ valid: resp.valid, user: resp.user });
+      const parsed = resp as {
+        valid?: boolean;
+        user?: {
+          code: string;
+          name: string;
+          email: string;
+          isDefaultPassword: boolean;
+          planTier?: ContractCategory;
+        };
+      } | null;
+      if (parsed && typeof parsed.valid === 'boolean') {
+        resolve({ valid: parsed.valid, user: parsed.user });
       } else {
         resolve(null);
       }
@@ -1058,7 +1099,9 @@ export function incrementLocalPasswordDailyQuota(code: string, serverRemaining?:
         : Math.min(limit, prevUsed + 1);
     parsed[codeClean] = { dateKey, used: nextUsed };
     localStorage.setItem(PASSWORD_CHANGE_QUOTA_KEY, JSON.stringify(parsed));
-  } catch { }
+  } catch {
+    /* ignore storage error */
+  }
 }
 
 /**
@@ -1119,7 +1162,9 @@ export async function changePasswordSecureWithQuota(params: {
       if (data.authToken && typeof sessionStorage !== 'undefined') {
         try {
           sessionStorage.setItem(`synapes_auth_token_${codeClean}`, data.authToken);
-        } catch { }
+        } catch {
+          /* ignore storage error */
+        }
       }
       const rem = typeof data.remainingChangesToday === 'number' ? data.remainingChangesToday : Math.max(0, quota.remaining - 1);
       incrementLocalPasswordDailyQuota(codeClean, rem);
@@ -1235,14 +1280,18 @@ export function saveCustomPassword(
           if (data?.authToken && typeof sessionStorage !== 'undefined') {
             try {
               sessionStorage.setItem(`synapes_auth_token_${codeClean}`, data.authToken);
-            } catch { }
+            } catch {
+              /* ignore storage error */
+            }
           }
           if (typeof data?.remainingChangesToday === 'number') {
             incrementLocalPasswordDailyQuota(codeClean, data.remainingChangesToday);
           }
         })
         .catch(() => { });
-    } catch { }
+    } catch {
+      /* ignore keepalive sync error */
+    }
   }
 
   // Đẩy trạng thái "Đã tạo mật khẩu mới" + mã băm 1 chiều lên Google Sheet
@@ -1393,7 +1442,18 @@ export function cacheSheetRows(rows: EngineerSheetRow[]): void {
  * Phân tích dữ liệu từ tab "THÔNG TIN NGƯỜI DÙNG" (gid=2096171544)
  * Đồng bộ danh sách đăng ký về WebApp và trích xuất các tài khoản đã được Kỹ sư tích duyệt
  */
-export function parseUsersSheetGvizResponse(response: any): {
+export interface GvizCell {
+  v?: unknown;
+  f?: unknown;
+}
+
+export interface GvizResponse {
+  table?: {
+    rows?: Array<{ c?: Array<GvizCell | null> }>;
+  };
+}
+
+export function parseUsersSheetGvizResponse(response: GvizResponse | null | undefined): {
   registrations: UserRegistrationData[];
   approvedRows: EngineerSheetRow[];
 } {
@@ -1409,7 +1469,7 @@ export function parseUsersSheetGvizResponse(response: any): {
     if (!r || !Array.isArray(r.c)) continue;
 
     // Ưu tiên lấy giá trị hiển thị (f) nếu có để giữ đúng định dạng DD/MM/YYYY và số 0 ở đầu SĐT
-    const cellVals: string[] = r.c.map((cell: any) => {
+    const cellVals: string[] = r.c.map((cell) => {
       if (!cell) return '';
       if (cell.f !== undefined && cell.f !== null && String(cell.f).trim() !== '') {
         return String(cell.f).trim();
@@ -1440,24 +1500,24 @@ export function parseUsersSheetGvizResponse(response: any): {
       (cellVals[3] && /^\d{9,12}$/.test(cellVals[3].replace(/\s+/g, ''))) ||
       (cellVals[9] && (cellVals[9].toLowerCase().includes('cá nhân') || cellVals[9].toLowerCase().includes('toàn hệ')));
 
-    let fullName = '';
+    let fullName: string;
     let idCardNumber = '';
-    let dob = '';
-    let gender = 'Nam';
-    let email = '';
-    let phone = '';
-    let address = '';
+    let dob: string;
+    let gender: string;
+    let email: string;
+    let phone: string;
+    let address: string;
     let contractCategory: 'personal' | 'enterprise' = 'personal';
     let contractPackageName = '';
     let depositAmount = 0;
     let totalAmount = 0;
     let deliveryDays = 0;
-    let isApproved = false;
-    let assignedCode = '';
-    let assignedPassword = '';
+    let isApproved: boolean;
+    let assignedCode: string;
+    let assignedPassword: string;
     let isFinalDelivered = false;
-    let emailStatus = '';
-    let notes = '';
+    let emailStatus: string;
+    let notes: string;
 
     const registeredAt = cellVals[1] || '';
 
@@ -1600,7 +1660,7 @@ export function parseUsersSheetGvizResponse(response: any): {
 /**
  * Phân tích dữ liệu phản hồi từ Google Visualization API (Tab "Quản Lý Mật Khẩu")
  */
-export function parseGvizResponse(response: any): EngineerSheetRow[] {
+export function parseGvizResponse(response: GvizResponse | null | undefined): EngineerSheetRow[] {
   if (!response || !response.table || !response.table.rows) {
     return [];
   }
@@ -1611,7 +1671,7 @@ export function parseGvizResponse(response: any): EngineerSheetRow[] {
   for (const r of gvizRows) {
     if (!r || !r.c || !Array.isArray(r.c)) continue;
 
-    const cellVals: string[] = r.c.map((cell: any) => {
+    const cellVals: string[] = r.c.map((cell) => {
       if (!cell) return '';
       if (cell.f !== undefined && cell.f !== null && String(cell.f).trim() !== '') {
         return String(cell.f).trim();
@@ -1751,12 +1811,12 @@ export function parseGvizResponse(response: any): EngineerSheetRow[] {
 /**
  * Trích xuất JSON từ chuỗi phản hồi Google Visualization
  */
-function extractGvizJson(rawText: string): any {
+function extractGvizJson(rawText: string): GvizResponse | null {
   const start = rawText.indexOf('{');
   const end = rawText.lastIndexOf('}');
   if (start !== -1 && end !== -1 && end > start) {
     const jsonStr = rawText.substring(start, end + 1);
-    return JSON.parse(jsonStr);
+    return JSON.parse(jsonStr) as GvizResponse;
   }
   return null;
 }
@@ -1764,7 +1824,7 @@ function extractGvizJson(rawText: string): any {
 /**
  * Tải dữ liệu GViz của một tab cụ thể (hỗ trợ cả Fetch trực tiếp và JSONP Fallback)
  */
-async function fetchGvizByGid(sheetId: string, gid: string): Promise<any | null> {
+async function fetchGvizByGid(sheetId: string, gid: string): Promise<GvizResponse | null> {
   const timestamp = Date.now();
   try {
     const url = `/api/sheet-gviz?sheetId=${encodeURIComponent(sheetId)}&gid=${encodeURIComponent(gid)}&_t=${timestamp}`;

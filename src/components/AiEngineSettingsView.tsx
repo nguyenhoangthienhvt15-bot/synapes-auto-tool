@@ -10,10 +10,8 @@ import {
   dedupeModelsById,
   DiscoveredModel,
   PROVIDERS,
-  ProviderMeta,
   detectPluginBrand,
   PLUGIN_PRESETS,
-  PluginPreset,
   BYOK_3D_ENGINE_PRESETS,
 } from '../services/aiModelDiscoveryService';
 import { ProviderBrandLogo, AiModelDropdown } from './AiProviderDropdown';
@@ -49,17 +47,6 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     plugin: config.plugin?.apiToken || '',
   });
 
-  useEffect(() => {
-    setKeys({
-      gemini: config.gemini?.apiKey || '',
-      openai: config.openai?.apiKey || '',
-      claude: config.claude?.apiKey || '',
-      deepseek: config.deepseek?.apiKey || '',
-      grok: config.grok?.apiKey || '',
-      plugin: config.plugin?.apiToken || '',
-    });
-  }, [config]);
-
   const [models, setModels] = useState<Record<string, string>>({
     gemini: config.gemini?.model || 'gemini-2.5-flash',
     openai: config.openai?.model || 'gpt-4o',
@@ -92,20 +79,32 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     config.threeDEngine?.modelId || 'tencent/Hunyuan3D-2mv'
   );
 
-  useEffect(() => {
+  const [prevConfig, setPrevConfig] = useState(config);
+  if (config !== prevConfig) {
+    setPrevConfig(config);
+    setKeys({
+      gemini: config.gemini?.apiKey || '',
+      openai: config.openai?.apiKey || '',
+      claude: config.claude?.apiKey || '',
+      deepseek: config.deepseek?.apiKey || '',
+      grok: config.grok?.apiKey || '',
+      plugin: config.plugin?.apiToken || '',
+    });
     if (config.threeDEngine) {
       setThreeDProvider(config.threeDEngine.provider || 'huggingface-zerogpu');
       setThreeDApiKey(config.threeDEngine.apiKey || '');
       setThreeDWorkerUrl(config.threeDEngine.workerUrl || '');
       setThreeDModelId(config.threeDEngine.modelId || 'tencent/Hunyuan3D-2mv');
     }
-  }, [config.threeDEngine]);
+  }
 
-  useEffect(() => {
+  const [prevInitialProvider, setPrevInitialProvider] = useState(initialProvider);
+  if (initialProvider !== prevInitialProvider) {
+    setPrevInitialProvider(initialProvider);
     if (initialProvider && PROVIDERS.some((p) => p.id === initialProvider)) {
       setActiveProvider(initialProvider as AIProviderId);
     }
-  }, [initialProvider]);
+  }
 
   const toggleShowKey = (provId: string) => {
     setShowKey((prev) => ({
@@ -118,7 +117,10 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
   const [discoveredModels, setDiscoveredModels] = useState<Record<string, DiscoveredModel[]>>(() => {
     const initial: Record<string, DiscoveredModel[]> = {};
     for (const p of PROVIDERS) {
-      const provKey = p.id === 'plugin' ? config.plugin?.apiToken : (config[p.id as keyof AIProviderConfig] as any)?.apiKey;
+      const cfgEntry = p.id !== 'plugin'
+        ? (config[p.id as 'gemini' | 'openai' | 'claude' | 'deepseek' | 'grok'] as { apiKey?: string } | undefined)
+        : undefined;
+      const provKey = p.id === 'plugin' ? config.plugin?.apiToken : cfgEntry?.apiKey;
       const cached = provKey && provKey.trim().length > 5 ? getCachedDiscoveredModels(p.id, provKey) : null;
       if (cached && cached.length > 0) {
         initial[p.id] = dedupeModelsById(cached);
@@ -242,8 +244,9 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
         }));
         return { success: false, message: res.message };
       }
-    } catch (err: any) {
-      const errMsg = `Lỗi kết nối khi quét models: ${err?.message || 'Không xác định'}`;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Không xác định';
+      const errMsg = `Lỗi kết nối khi quét models: ${msg || 'Không xác định'}`;
       setDiscoveryStatus((prev) => ({
         ...prev,
         [provId]: {
@@ -272,30 +275,38 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
 
   // Nạp lại cache nếu chuyển tab provider (khử trùng lặp và reset về mặc định nếu ô Key trống)
   useEffect(() => {
-    const currentKey = keys[activeProvider]?.trim();
-    const meta = PROVIDERS.find((p) => p.id === activeProvider);
-    if (currentKey && currentKey.length > 5) {
-      const cached = getCachedDiscoveredModels(activeProvider, currentKey);
-      if (cached && cached.length > 0) {
+    let cancelled = false;
+    const rafId = requestAnimationFrame(() => {
+      if (cancelled) return;
+      const currentKey = keys[activeProvider]?.trim();
+      const meta = PROVIDERS.find((p) => p.id === activeProvider);
+      if (currentKey && currentKey.length > 5) {
+        const cached = getCachedDiscoveredModels(activeProvider, currentKey);
+        if (cached && cached.length > 0) {
+          setDiscoveredModels((prev) => ({
+            ...prev,
+            [activeProvider]: dedupeModelsById(cached),
+          }));
+        }
+      } else if (meta) {
         setDiscoveredModels((prev) => ({
           ...prev,
-          [activeProvider]: dedupeModelsById(cached),
+          [activeProvider]: dedupeModelsById(
+            meta.models.map((m) => ({
+              id: m.id,
+              name: m.name,
+              tag: m.tag,
+              isLiveFromKey: false,
+              isRecommended: m.id === meta.defaultModel,
+            }))
+          ),
         }));
       }
-    } else if (meta) {
-      setDiscoveredModels((prev) => ({
-        ...prev,
-        [activeProvider]: dedupeModelsById(
-          meta.models.map((m) => ({
-            id: m.id,
-            name: m.name,
-            tag: m.tag,
-            isLiveFromKey: false,
-            isRecommended: m.id === meta.defaultModel,
-          }))
-        ),
-      }));
-    }
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
   }, [activeProvider, keys[activeProvider]]);
 
   const currentMeta = PROVIDERS.find((p) => p.id === activeProvider) || PROVIDERS[0];
@@ -1093,7 +1104,7 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                     name: 'OpenAI GPT & Audio',
                     url: 'https://platform.openai.com/api-keys',
                     prefix: 'sk-proj-...',
-                    steps: 'Vào OpenAI Platform -> API Keys -> Create new secret key -> Nạp tối thiểu \$5 để mở khóa GPT-4o, TTS-1-HD & Whisper.',
+                    steps: 'Vào OpenAI Platform -> API Keys -> Create new secret key -> Nạp tối thiểu $5 để mở khóa GPT-4o, TTS-1-HD & Whisper.',
                   },
                   {
                     name: 'Anthropic Claude',

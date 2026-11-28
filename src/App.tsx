@@ -1,18 +1,18 @@
 import React, { useState, useEffect, useRef, Suspense } from 'react';
 import {
-  Project, UserAccount, EngineerSheetRow, Skill, AIProviderConfig, ConnectedChannelAccount
+  Project, UserAccount, EngineerSheetRow, Skill, AIProviderConfig, AIProviderId, ConnectedChannelAccount
 } from './types';
 import {
   INITIAL_SHEET_ROWS, INITIAL_SKILLS
 } from './data/mockData';
 import {
-  fetchGoogleSheetLive, getCachedSheetRows, cacheSheetRows, getLastSyncTime,
-  saveCustomPassword, changePasswordSecureWithQuota, getStoredRegistrations, verifyAccountLogin,
+  fetchGoogleSheetLive, getCachedSheetRows, cacheSheetRows,
+  changePasswordSecureWithQuota, getStoredRegistrations, verifyAccountLogin,
   verifyLoginViaAppsScriptWebhook, resolveUserPlanTier
 } from './services/googleSheetService';
 import {
   getActiveSession, setActiveSession, clearActiveSession,
-  getUserProfile, saveUserProfile, EMPTY_AI_CONFIG, getDisconnectedChannels, getAuthHeaders,
+  getUserProfile, saveUserProfile, EMPTY_AI_CONFIG, getDisconnectedChannels,
   syncUserProfileToServer, restoreUserProfileFromServer, exportUserProfileBackupFile
 } from './services/userProfileService';
 
@@ -128,7 +128,9 @@ export function App() {
       const next = !prev;
       try {
         localStorage.setItem('synapes_sidebar_collapsed', String(next));
-      } catch { }
+      } catch {
+      /* ignore */
+    }
       return next;
     });
   };
@@ -138,8 +140,7 @@ export function App() {
     const cached = getCachedSheetRows();
     return cached && cached.length > 0 ? cached : INITIAL_SHEET_ROWS;
   });
-  const [isSyncingSheet, setIsSyncingSheet] = useState(false);
-  const [lastSyncTime, setLastSyncTime] = useState<string | null>(getLastSyncTime());
+  // Syncing state removed (unused in UI)
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isChangePasswordModalOpen, setIsChangePasswordModalOpen] = useState(false);
   const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
@@ -189,9 +190,8 @@ export function App() {
   useEffect(() => {
     try {
       sessionStorage.setItem('synapes_active_view', activeView);
-    } catch { }
-    if (activeView === 'video-cloner') {
-      setHasMountedCloner(true);
+    } catch {
+      /* ignore */
     }
   }, [activeView]);
 
@@ -222,6 +222,9 @@ export function App() {
       return;
     }
     const normalized = normalizeViewTarget(cleanTarget);
+    if (normalized === 'video-cloner') {
+      setHasMountedCloner(true);
+    }
     setActiveView(normalized);
     if (normalized === 'pending-approval') {
       setSelectedProject(pickPendingProject(projects));
@@ -230,23 +233,31 @@ export function App() {
 
   // Nạp nhanh hồ sơ từ bộ nhớ cục bộ ngay lập tức (0ms), trì hoãn đồng bộ máy chủ tới sau hiệu ứng mở đầu
   useEffect(() => {
-    if (currentUser && currentUser.isLoggedIn && currentUser.code) {
-      const profile = getUserProfile(currentUser.code, currentUser.name, currentUser.email);
-      setAiConfig(profile.aiConfig);
-      setSelectedAiProvider(profile.aiConfig.activeProvider || profile.aiConfig.mode || 'gemini');
-      setProjects(profile.projects);
-      setChannels(profile.channels);
-      setDriveEmail(profile.driveEmail);
-      setIsDriveConnected(profile.driveConnected);
-      setSelectedProject(pickPendingProject(profile.projects));
-    } else {
-      setAiConfig(EMPTY_AI_CONFIG);
-      setProjects([]);
-      setChannels(getDisconnectedChannels());
-      setDriveEmail('');
-      setIsDriveConnected(false);
-      setSelectedProject(null);
-    }
+    let cancelled = false;
+    const rafId = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (currentUser && currentUser.isLoggedIn && currentUser.code) {
+        const profile = getUserProfile(currentUser.code, currentUser.name, currentUser.email);
+        setAiConfig(profile.aiConfig);
+        setSelectedAiProvider(profile.aiConfig.activeProvider || profile.aiConfig.mode || 'gemini');
+        setProjects(profile.projects);
+        setChannels(profile.channels);
+        setDriveEmail(profile.driveEmail);
+        setIsDriveConnected(profile.driveConnected);
+        setSelectedProject(pickPendingProject(profile.projects));
+      } else {
+        setAiConfig(EMPTY_AI_CONFIG);
+        setProjects([]);
+        setChannels(getDisconnectedChannels());
+        setDriveEmail('');
+        setIsDriveConnected(false);
+        setSelectedProject(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
   }, [currentUser?.code, currentUser?.isLoggedIn]);
 
   // Đồng bộ hồ sơ từ máy chủ chỉ sau khi intro kết thúc để tránh nghẽn luồng chính lúc chạy hiệu ứng
@@ -282,12 +293,10 @@ export function App() {
 
   // Đồng bộ thời gian thực từ Google Sheet
   const handleSyncSheet = async (silent: boolean = false) => {
-    setIsSyncingSheet(true);
     try {
       const rows = await fetchGoogleSheetLive();
       if (rows && rows.length > 0) {
         setSheetRows(rows);
-        setLastSyncTime(getLastSyncTime());
         if (!silent) {
           showToast(`Đã đồng bộ ${rows.length} tài khoản từ Google Sheet thành công!`);
         }
@@ -299,8 +308,6 @@ export function App() {
       if (!silent) {
         showToast('Lỗi khi đồng bộ Google Sheet.');
       }
-    } finally {
-      setIsSyncingSheet(false);
     }
   };
 
@@ -377,7 +384,9 @@ export function App() {
               sessionStorage.setItem(`synapes_auth_token_${userAccount.code.toUpperCase()}`, authData.authToken);
               sessionStorage.setItem('synapes_auth_token', authData.authToken);
             }
-          } catch { }
+          } catch {
+      /* ignore */
+    }
 
           setCurrentUser(userAccount);
           setActiveSession(userAccount);
@@ -405,7 +414,6 @@ export function App() {
       const liveRows = await fetchGoogleSheetLive();
       if (liveRows && liveRows.length > 0) {
         setSheetRows(liveRows);
-        setLastSyncTime(getLastSyncTime());
         currentRows = liveRows;
       }
     } catch (err) {
@@ -483,7 +491,9 @@ export function App() {
 
     try {
       localStorage.setItem(`synapes_explicit_login_${userAccount.code}`, 'true');
-    } catch { }
+    } catch {
+      /* ignore */
+    }
 
     setCurrentUser(userAccount);
     setActiveSession(userAccount);
@@ -507,7 +517,9 @@ export function App() {
         sessionStorage.removeItem(`synapes_auth_token_${currentUser.code.toUpperCase()}`);
       }
       sessionStorage.removeItem('synapes_auth_token');
-    } catch { }
+    } catch {
+      /* ignore */
+    }
     clearActiveSession();
     setIsChangePasswordModalOpen(false);
     setCurrentUser(null);
@@ -531,7 +543,9 @@ export function App() {
     let sessionAuthToken = '';
     try {
       sessionAuthToken = sessionStorage.getItem(`synapes_auth_token_${currentUser.code.toUpperCase()}`) || '';
-    } catch { }
+    } catch {
+      /* ignore */
+    }
 
     const res = await changePasswordSecureWithQuota({
       code: currentUser.code,
@@ -709,11 +723,17 @@ export function App() {
     showToast(`Đã mở giao diện gửi Gmail mật khẩu tạm đến ${email}`);
   };
 
-  const handleFinishStitching = (finalDurationSec: number, newClipCount: number) => {
+  const handleFinishStitching = (
+    finalDurationSec: number,
+    newClipCount: number,
+    updatedPatch?: { videoUrl?: string; storyboard?: Project['storyboard'] }
+  ) => {
     if (!stitcherProject) return;
     const updated: Project = {
       ...stitcherProject,
       duration: finalDurationSec,
+      ...(updatedPatch?.videoUrl ? { videoUrl: updatedPatch.videoUrl } : {}),
+      ...(updatedPatch?.storyboard ? { storyboard: updatedPatch.storyboard } : {}),
     };
     handleUpdateProject(updated);
     setStitcherProject(null);
@@ -845,7 +865,7 @@ export function App() {
                 isCollapsed={false}
                 onSelectAiProvider={(prov) => {
                   setSelectedAiProvider(prov);
-                  handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as any });
+                  handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as AIProviderId });
                 }}
                 onSelectView={handleNavigateView}
                 onOpenCreateModal={() => {
@@ -875,7 +895,7 @@ export function App() {
           onToggleCollapse={handleToggleSidebar}
           onSelectAiProvider={(prov) => {
             setSelectedAiProvider(prov);
-            handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as any });
+            handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as AIProviderId });
           }}
           onSelectView={handleNavigateView}
           onOpenCreateModal={() => {

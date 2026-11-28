@@ -3,23 +3,15 @@ import { Project, UserAccount } from '../types';
 import {
   Plus,
   Search,
-  Filter,
   Clock,
-  Sparkles,
   ChevronDown,
   ChevronUp,
   LayoutGrid,
   List,
-  Calendar,
-  ExternalLink,
-  Tag,
   Film,
-  Mic,
-  Share2,
-  CheckCircle2,
-  AlertCircle,
   Eye,
   Trash2,
+  Calendar,
 } from 'lucide-react';
 
 const YoutubeIcon: React.FC<{ className?: string }> = ({ className = "w-3.5 h-3.5" }) => (
@@ -309,7 +301,7 @@ export const ProjectsListView: React.FC<ProjectsListViewProps> = ({
             {/* Aspect Ratio Filter */}
             <select
               value={aspectFilter}
-              onChange={(e) => setAspectFilter(e.target.value as any)}
+              onChange={(e) => setAspectFilter(e.target.value as 'all' | '16:9' | '9:16')}
               className="bg-white border border-black/10 rounded-xl px-2.5 py-1.5 text-xs text-zinc-700 focus:outline-none"
             >
               <option value="all">Tất cả khung hình</option>

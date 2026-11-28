@@ -59,16 +59,13 @@ export default defineConfig({
             return 'vendor-media';
           }
           if (
-            id.includes('node_modules/lottie-web') ||
             id.includes('node_modules/gsap') ||
             id.includes('node_modules/roughjs') ||
-            id.includes('node_modules/gl-transitions') ||
             id.includes('node_modules/wawa-lipsync')
           ) {
             return 'vendor-motion';
           }
           if (
-            id.includes('node_modules/html2pdf') ||
             id.includes('node_modules/jspdf') ||
             id.includes('node_modules/html2canvas')
           ) {

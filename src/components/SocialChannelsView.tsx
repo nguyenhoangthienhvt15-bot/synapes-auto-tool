@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Share2, ShieldCheck, CheckCircle2, ExternalLink, RefreshCw, Key, ArrowLeft,
   LogIn, LogOut, UploadCloud, Check, AlertCircle, X, Copy, HardDrive
@@ -231,8 +231,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   onBack,
   initialPlatform = 'all',
 }) => {
-  const [channels, setChannels] = useState<ConnectedChannelAccount[]>(() => {
-    if (propsChannels && propsChannels.length > 0) return sanitizeDisconnectedChannels(propsChannels);
+  const [storedChannelsFallback] = useState<ConnectedChannelAccount[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -245,7 +244,30 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     return DEFAULT_CHANNELS;
   });
 
-  const [activeFilter, setActiveFilter] = useState<'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive'>(initialPlatform);
+  const [channelOverride, setChannelOverride] = useState<{
+    baseRef: ConnectedChannelAccount[] | undefined;
+    list: ConnectedChannelAccount[];
+  } | null>(null);
+  const channels =
+    channelOverride && channelOverride.baseRef === propsChannels
+      ? channelOverride.list
+      : propsChannels && propsChannels.length > 0
+        ? sanitizeDisconnectedChannels(propsChannels)
+        : storedChannelsFallback;
+  const setChannels = (next: ConnectedChannelAccount[]) => {
+    setChannelOverride({ baseRef: propsChannels, list: next });
+  };
+
+  const [filterOverride, setFilterOverride] = useState<{
+    base: 'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive';
+    val: 'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive';
+  } | null>(null);
+  const activeFilter =
+    filterOverride && filterOverride.base === initialPlatform ? filterOverride.val : initialPlatform;
+  const setActiveFilter = (val: 'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive') => {
+    setFilterOverride({ base: initialPlatform, val });
+  };
+
   const [activeGuide, setActiveGuide] = useState<'google' | 'tiktok' | 'meta'>('google');
   const [loginModalPlatform, setLoginModalPlatform] = useState<'youtube' | 'tiktok' | 'facebook' | 'drive' | null>(null);
   const [loginTab, setLoginTab] = useState<'oauth_popup' | 'manual_token'>('oauth_popup');
@@ -267,10 +289,18 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [avatarBrokenIds, setAvatarBrokenIds] = useState<Record<string, boolean>>({});
 
   const channelsRef = useRef<ConnectedChannelAccount[]>(channels);
-  channelsRef.current = channels;
   const onUpdateChannelsRef = useRef(onUpdateChannels);
-  onUpdateChannelsRef.current = onUpdateChannels;
   const oauthPollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    channelsRef.current = channels;
+    onUpdateChannelsRef.current = onUpdateChannels;
+  });
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(null), 4500);
+  }, []);
 
   const stopOAuthPoll = () => {
     if (oauthPollTimerRef.current !== null) {
@@ -280,19 +310,6 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   };
 
   useEffect(() => () => stopOAuthPoll(), []);
-
-  // Đồng bộ khi propsChannels thay đổi từ App (theo phiên người dùng đăng nhập)
-  useEffect(() => {
-    if (propsChannels) {
-      setChannels(sanitizeDisconnectedChannels(propsChannels));
-    }
-  }, [propsChannels]);
-
-  useEffect(() => {
-    if (initialPlatform) {
-      setActiveFilter(initialPlatform);
-    }
-  }, [initialPlatform]);
 
   // Tải cấu hình Google OAuth 2.0 & đồng bộ trạng thái kênh xác thực thực trên máy chủ
   useEffect(() => {
@@ -390,12 +407,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     };
     window.addEventListener('message', handleOAuthMessage);
     return () => window.removeEventListener('message', handleOAuthMessage);
-  }, []);
-
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 4500);
-  };
+  }, [showToast]);
 
   const handleCopyText = async (key: 'redirect' | 'scopes', text: string) => {
     try {
@@ -682,10 +694,6 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     } finally {
       setIsTestingUpload(null);
     }
-  };
-
-  const handleRefreshToken = (channel: ConnectedChannelAccount) => {
-    handleOpenLoginModal(channel.platform);
   };
 
   const filteredChannels = channels.filter((c) => {

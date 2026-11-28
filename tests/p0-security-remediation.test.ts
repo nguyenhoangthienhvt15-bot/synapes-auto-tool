@@ -21,13 +21,17 @@ import { PROVIDERS, dedupeModelsById, getProviderModels } from '../src/services/
 import { generateAiVideoScript } from '../src/services/aiScriptGeneratorService';
 import { INITIAL_SKILLS } from '../src/data/mockData';
 
+type P0JsonPayload = Record<string, unknown> & {
+  banned?: boolean;
+};
+
 async function callEndpoint(
   port: number,
   method: 'GET' | 'POST' | 'OPTIONS',
   urlPath: string,
   payload?: unknown,
   headers: Record<string, string> = {}
-): Promise<{ status: number; headers: http.IncomingHttpHeaders; json: any; text: string }> {
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; json: P0JsonPayload | null; text: string }> {
   return new Promise((resolve, reject) => {
     const bodyStr = payload !== undefined ? JSON.stringify(payload) : '';
     const reqHeaders: Record<string, string | number> = { ...headers };
@@ -42,10 +46,12 @@ async function callEndpoint(
         res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
-          let json: any = null;
+          let json: P0JsonPayload | null = null;
           try {
-            json = text ? JSON.parse(text) : null;
-          } catch {}
+            json = text ? (JSON.parse(text) as P0JsonPayload) : null;
+          } catch {
+            // ignore non-JSON body
+          }
           resolve({ status: res.statusCode || 500, headers: res.headers, json, text });
         });
       }
@@ -300,7 +306,7 @@ describe('P0 Security & Integrity Remediation Suite', () => {
     const spoofedIp = getTrustedClientIp({
       headers: { 'x-forwarded-for': '8.8.8.8, 1.1.1.1' },
       socket: { remoteAddress: '::ffff:192.0.2.55' },
-    } as any);
+    } as unknown as Parameters<typeof getTrustedClientIp>[0]);
     expect(spoofedIp).toBe('192.0.2.55');
     if (prevTrust === undefined) delete process.env.TRUST_PROXY;
     else process.env.TRUST_PROXY = prevTrust;
@@ -370,7 +376,7 @@ describe('P0 Security & Integrity Remediation Suite', () => {
     }
 
     // Honest isLiveApi === false when generating without an API key (studio-research mode)
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: string | URL | Request) => {
       const urlStr = String(input || '');
       if (urlStr.includes('/api/llm-generate')) {
         return new Response(

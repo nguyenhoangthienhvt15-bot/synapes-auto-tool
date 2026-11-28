@@ -659,8 +659,17 @@ export async function discoverModelsFromKey(
         };
       }
 
-      const json = await resp.json();
-      const rawList: any[] = Array.isArray(json?.models) ? json.models : [];
+      const json = (await resp.json()) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          description?: string;
+          inputTokenLimit?: number;
+          outputTokenLimit?: number;
+          supportedGenerationMethods?: string[];
+        }>;
+      };
+      const rawList = Array.isArray(json?.models) ? json.models : [];
 
       // Lọc các model sinh văn bản / kịch bản JSON hợp lệ
       const filtered: DiscoveredModel[] = [];
@@ -752,8 +761,8 @@ export async function discoverModelsFromKey(
         };
       }
 
-      const json = await resp.json();
-      const rawList: any[] = Array.isArray(json?.data) ? json.data : [];
+      const json = (await resp.json()) as { data?: Array<{ id?: string }> };
+      const rawList = Array.isArray(json?.data) ? json.data : [];
 
       const filtered: DiscoveredModel[] = [];
       for (const m of rawList) {
@@ -827,8 +836,8 @@ export async function discoverModelsFromKey(
       clearTimeout(timeoutId);
 
       if (resp && resp.ok) {
-        const json = await resp.json();
-        const rawList: any[] = Array.isArray(json?.data) ? json.data : [];
+        const json = (await resp.json()) as { data?: Array<{ id?: string; display_name?: string }> };
+        const rawList = Array.isArray(json?.data) ? json.data : [];
         const filtered: DiscoveredModel[] = [];
 
         for (const m of rawList) {
@@ -887,13 +896,15 @@ export async function discoverModelsFromKey(
           },
           signal: controller.signal,
         });
-      } catch { }
+      } catch {
+        /* ignore network/CORS error */
+      }
 
       clearTimeout(timeoutId);
 
       if (resp && resp.ok) {
-        const json = await resp.json();
-        const rawList: any[] = Array.isArray(json?.data) ? json.data : [];
+        const json = (await resp.json()) as { data?: Array<{ id?: string; display_name?: string }> };
+        const rawList = Array.isArray(json?.data) ? json.data : [];
         const filtered: DiscoveredModel[] = [];
 
         for (const m of rawList) {
@@ -947,13 +958,15 @@ export async function discoverModelsFromKey(
           },
           signal: controller.signal,
         });
-      } catch { }
+      } catch {
+        /* ignore network/CORS error */
+      }
 
       clearTimeout(timeoutId);
 
       if (resp && resp.ok) {
-        const json = await resp.json();
-        const rawList: any[] = Array.isArray(json?.data) ? json.data : [];
+        const json = (await resp.json()) as { data?: Array<{ id?: string; display_name?: string }> };
+        const rawList = Array.isArray(json?.data) ? json.data : [];
         const filtered: DiscoveredModel[] = [];
 
         for (const m of rawList) {
@@ -1003,13 +1016,28 @@ export async function discoverModelsFromKey(
           endpoint: cleanEndpoint,
         }),
       });
-      const pluginData = await pluginRes.json().catch(() => ({} as any));
+      const pluginData = (await pluginRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        vendor?: string;
+        endpoint?: string;
+        message?: string;
+        httpStatus?: number;
+        models?: Array<{
+          id?: string;
+          name?: string;
+          tag?: string;
+          description?: string;
+          isLiveFromKey?: boolean;
+          isRecommended?: boolean;
+          brand?: string;
+        }>;
+      };
       const detectedVendor = pluginData?.vendor ? String(pluginData.vendor) : undefined;
       const detectedEndpoint = pluginData?.endpoint ? String(pluginData.endpoint) : undefined;
       const vendorTag = detectedVendor ? detectedVendor.toLowerCase().replace(/\s+/g, '') : 'custom';
 
       const realModels: DiscoveredModel[] = Array.isArray(pluginData?.models)
-        ? pluginData.models.map((m: any, idx: number) => ({
+        ? pluginData.models.map((m, idx: number) => ({
             id: String(m.id || `model-${idx}`),
             name: String(m.name || m.id || `Model ${idx + 1}`),
             tag: String(m.tag || detectedVendor || 'Plugin Model'),
@@ -1042,22 +1070,24 @@ export async function discoverModelsFromKey(
           pluginData?.message ||
           `Nhận diện nhà phát triển: ${detectedVendor || 'Chưa xác định'} — API từ chối liệt kê model (HTTP ${pluginData?.httpStatus || pluginRes.status}).`,
       };
-    } catch (pluginErr: any) {
+    } catch (pluginErr: unknown) {
+      const msg = pluginErr instanceof Error ? pluginErr.message : 'Lỗi mạng';
       return {
         success: false,
         models: [],
-        message: `Không thể kiểm tra API Key Plugin Webhook qua máy chủ: ${pluginErr?.message || 'Lỗi mạng'}.`,
+        message: `Không thể kiểm tra API Key Plugin Webhook qua máy chủ: ${msg}.`,
       };
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     clearTimeout(timeoutId);
-    const isAbort = err?.name === 'AbortError';
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const msg = err instanceof Error ? err.message : 'Không xác định';
     return {
       success: false,
       models: [],
       message: isAbort
         ? 'Quá thời gian kết nối (Timeout). Vui lòng kiểm tra lại mạng hoặc Proxy.'
-        : `Lỗi kết nối khi đọc Models: ${err?.message || 'Không xác định'}`,
+        : `Lỗi kết nối khi đọc Models: ${msg}`,
     };
   }
 }

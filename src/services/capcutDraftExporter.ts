@@ -81,10 +81,11 @@ export function exportToCapCutDraft(project: Project): CapCutDraftContent {
         },
       ];
 
+  type CapCutTrackSegment = CapCutDraftContent['tracks'][number]['segments'][number];
   const videoMaterials: CapCutDraftContent['materials']['videos'] = [];
   const textMaterials: CapCutDraftContent['materials']['texts'] = [];
-  const videoSegments: any[] = [];
-  const textSegments: any[] = [];
+  const videoSegments: CapCutTrackSegment[] = [];
+  const textSegments: CapCutTrackSegment[] = [];
 
   let currentMicrosec = 0;
 
@@ -143,11 +144,12 @@ export function exportToCapCutDraft(project: Project): CapCutDraftContent {
 
   // Audio track (voiceover or background music)
   const audioMaterials: CapCutDraftContent['materials']['audios'] = [];
-  const audioSegments: any[] = [];
+  const audioSegments: CapCutTrackSegment[] = [];
+  const musicAudioUrl = (project.musicTrack as { audioUrl?: string } | undefined)?.audioUrl;
 
-  if (project.voiceoverTrack?.audioUrl || (project.musicTrack as any)?.audioUrl) {
+  if (project.voiceoverTrack?.audioUrl || musicAudioUrl) {
     const audioMatId = 'mat_audio_main';
-    const rawAudio = project.voiceoverTrack?.audioUrl || (project.musicTrack as any)?.audioUrl || '';
+    const rawAudio = project.voiceoverTrack?.audioUrl || musicAudioUrl || '';
     audioMaterials.push({
       id: audioMatId,
       path: rawAudio.startsWith('http') || rawAudio.startsWith('data:') || rawAudio.startsWith('blob:')

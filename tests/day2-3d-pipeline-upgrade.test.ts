@@ -22,13 +22,23 @@ function makePngDataUrlSized(byteLen: number, fillByte: number): { dataUrl: stri
   };
 }
 
+type JsonRecord = Record<string, unknown> & {
+  code?: string;
+  success?: boolean;
+  sourceImageHashes?: string[];
+  manifest?: Record<string, unknown> & {
+    jobId?: string;
+    remoteTaskId?: string;
+  };
+};
+
 function rawHttp(
   port: number,
   method: 'GET' | 'POST',
   urlPath: string,
   payload?: unknown,
   headers: Record<string, string> = {}
-): Promise<{ status: number; contentType: string; buf: Buffer; json: any }> {
+): Promise<{ status: number; contentType: string; buf: Buffer; json: JsonRecord }> {
   return new Promise((resolve, reject) => {
     const bodyStr = payload !== undefined ? JSON.stringify(payload) : '';
     const reqHeaders: Record<string, string | number> = { ...headers };
@@ -44,11 +54,13 @@ function rawHttp(
         res.on('end', () => {
           const buf = Buffer.concat(chunks);
           const contentType = String(res.headers['content-type'] || '');
-          let json: any = null;
+          let json: JsonRecord = {};
           if (contentType.includes('application/json')) {
             try {
-              json = JSON.parse(buf.toString('utf8'));
-            } catch {}
+              json = JSON.parse(buf.toString('utf8')) as JsonRecord;
+            } catch {
+              // ignore non-JSON payload
+            }
           }
           resolve({ status: res.statusCode || 500, contentType, buf, json });
         });
@@ -142,7 +154,7 @@ describe('Day 2 — P0/P1 Remediation, Real HF Gradio Dispatch, DNS Rebinding De
     expect(isPrivateOrReservedIp('fc00::1234')).toBe(true);
     expect(isPrivateOrReservedIp('104.21.45.12')).toBe(false);
 
-    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '169.254.169.254', family: 4 }] as any);
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '169.254.169.254', family: 4 }] as unknown as dns.LookupAddress);
     const resolved = await resolveAndValidateSafeUrl('https://evil-rebind.trycloudflare.com/health');
     expect(resolved.ok).toBe(false);
     expect(resolved.reason).toBe('DNS_REBINDING_PRIVATE_IP');
@@ -164,19 +176,19 @@ describe('Day 2 — P0/P1 Remediation, Real HF Gradio Dispatch, DNS Rebinding De
     const front = makePngDataUrlSized(128, 0x11);
     const back = makePngDataUrlSized(128, 0x22);
 
-    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '18.205.40.88', family: 4 }] as any);
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '18.205.40.88', family: 4 }] as unknown as dns.LookupAddress);
 
     let capturedGeminiUrl = '';
     let capturedGeminiHeaderKey = '';
     const fetchCalls: string[] = [];
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init: any) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
       const target = String(url);
       fetchCalls.push(target);
 
       if (target.includes('generativelanguage.googleapis.com')) {
         capturedGeminiUrl = target;
-        capturedGeminiHeaderKey = String(init?.headers?.['x-goog-api-key'] || '');
+        capturedGeminiHeaderKey = String((init?.headers as Record<string, string> | undefined)?.['x-goog-api-key'] || '');
         return new Response(
           JSON.stringify({
             candidates: [{ content: { parts: [{ text: 'Hai góc ảnh chuồn chuồn đồng nhất hoàn toàn.' }] } }],
@@ -271,14 +283,14 @@ describe('Day 2 — P0/P1 Remediation, Real HF Gradio Dispatch, DNS Rebinding De
     const tokenB = issueServerAuthToken('VIP-002');
     const front = makePngDataUrlSized(128, 0x33);
 
-    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '104.21.45.12', family: 4 }] as any);
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([{ address: '104.21.45.12', family: 4 }] as unknown as dns.LookupAddress);
 
     const validGlbBuf = Buffer.alloc(32);
     Buffer.from('glTF', 'ascii').copy(validGlbBuf, 0);
     validGlbBuf.writeUInt32LE(2, 4);
     validGlbBuf.writeUInt32LE(32, 8);
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request) => {
       const u = String(url);
       if (u === 'https://t4.trycloudflare.com/health') {
         return new Response(
@@ -357,9 +369,9 @@ describe('Day 2 — P0/P1 Remediation, Real HF Gradio Dispatch, DNS Rebinding De
   it('6. Validates Client Gemini Discovery x-goog-api-key header + Day 2 Kaggle .ipynb & ComfyUI v2.0.0 workflow', async () => {
     let seenUrl = '';
     let seenHeaderKey = '';
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init: any) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
       seenUrl = String(url);
-      seenHeaderKey = String(init?.headers?.['x-goog-api-key'] || '');
+      seenHeaderKey = String((init?.headers as Record<string, string> | undefined)?.['x-goog-api-key'] || '');
       return new Response(JSON.stringify({ models: [] }), { status: 200 });
     });
 

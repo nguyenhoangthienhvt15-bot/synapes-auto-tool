@@ -22,17 +22,16 @@ import {
   RotateCcw,
   Eye,
   Columns,
-  Maximize2,
   VolumeX,
 } from 'lucide-react';
 import {
   AIProviderConfig,
-  AIProviderId,
   VideoDnaBlueprint,
   ClonedVideoProject,
   Project,
   UserAccount,
   ContractCategory,
+  AspectRatio,
 } from '../types';
 import {
   deconstructVideoDna,
@@ -74,18 +73,15 @@ function loadSavedClonerState(): {
 
 export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
   config,
-  onOpenSettings,
+  onOpenSettings: _onOpenSettings,
   onProjectCreated,
   onNavigateToReview,
 }) => {
-  const savedInit = useRef(loadSavedClonerState()).current;
+  const [savedInit] = useState(() => loadSavedClonerState());
   const sanitizedInitUrl =
     savedInit.videoUrl && !savedInit.videoUrl.includes('sample-hook-viral') ? savedInit.videoUrl : '';
   const [inputMode, setInputMode] = useState<'url' | 'upload'>(savedInit.inputMode || 'url');
   const [videoUrl, setVideoUrl] = useState<string>(sanitizedInitUrl);
-  const [detectedVideo, setDetectedVideo] = useState<ExtractedVideoInfo | null>(() =>
-    sanitizedInitUrl ? extractVideoInfo(sanitizedInitUrl) : null
-  );
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [fileBase64, setFileBase64] = useState<string>('');
   const [filePreviewUrl, setFilePreviewUrl] = useState<string>('');
@@ -120,7 +116,9 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
           clonedProject,
         })
       );
-    } catch { }
+    } catch {
+      /* ignore storage error */
+    }
   }, [inputMode, videoUrl, manualTranscript, showTranscriptBox, dnaBlueprint, newTopic, targetAudience, clonedProject]);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -133,24 +131,13 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
   const playTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Nhận diện video tức thì khi người dùng gõ hoặc dán link
-  useEffect(() => {
-    if (inputMode === 'url' && videoUrl.trim()) {
-      const info = extractVideoInfo(videoUrl);
-      setDetectedVideo(info);
-    } else {
-      setDetectedVideo(null);
-    }
-  }, [videoUrl, inputMode]);
+  const detectedVideo: ExtractedVideoInfo | null =
+    inputMode === 'url' && videoUrl.trim() ? extractVideoInfo(videoUrl) : null;
 
   // Quản lý Khóa API BYOK trực tiếp tại màn hình (đồng bộ với Settings nếu config cập nhật)
-  const [customGeminiKey, setCustomGeminiKey] = useState<string>(() => localStorage.getItem('synapes_custom_gemini_key') || config.gemini?.apiKey || '');
+  const [customGeminiKeyOverride, setCustomGeminiKeyOverride] = useState<string>(() => localStorage.getItem('synapes_custom_gemini_key') || '');
   const [showKeyInput, setShowKeyInput] = useState<boolean>(false);
-
-  useEffect(() => {
-    if (!customGeminiKey && config.gemini?.apiKey) {
-      setCustomGeminiKey(config.gemini.apiKey);
-    }
-  }, [config.gemini?.apiKey]);
+  const customGeminiKey = customGeminiKeyOverride || config.gemini?.apiKey || '';
 
   // Kiểm tra trạng thái BYOK Key
   const effectiveGeminiKey = customGeminiKey || config.gemini?.apiKey || '';
@@ -171,7 +158,7 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
 
   const handleSaveQuickKey = (key: string) => {
     const trimmed = key.trim();
-    setCustomGeminiKey(trimmed);
+    setCustomGeminiKeyOverride(trimmed);
     localStorage.setItem('synapes_custom_gemini_key', trimmed);
     setShowKeyInput(false);
   };
@@ -245,8 +232,6 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
   const handleSelectSample = (sampleUrl: string) => {
     setVideoUrl(sampleUrl);
     setInputMode('url');
-    const info = extractVideoInfo(sampleUrl);
-    setDetectedVideo(info);
     handleStartDeconstruct(sampleUrl);
   };
 
@@ -341,13 +326,13 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
       code: 'CLONE-' + Math.floor(1000 + Math.random() * 9000),
       title: clonedProject.newScript.title,
       status: 'pending_approval',
-      aspectRatio: (dnaBlueprint?.visualStyle.recommendedAspectRatio as any) || '9:16',
+      aspectRatio: (dnaBlueprint?.visualStyle.recommendedAspectRatio as AspectRatio | undefined) || '9:16',
       videoGenre: 'viral-social',
       newsTickerText: clonedProject.newScript.headline,
       duration: dnaBlueprint?.durationSec || 60,
       targetChannels: ['tiktok', 'youtube'],
       videoUrl: '',
-      thumbnailUrl: 'https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?auto=format&fit=crop&w=1200&q=80',
+      thumbnailUrl: '',
       musicTrack: {
         name: dnaBlueprint?.audioAnalysis.bgmGenre || 'Energetic Cyber Beats',
         license: 'Free Commercial License',
@@ -363,7 +348,7 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
         visualPrompt: s.visualPrompt,
         headline: s.spokenText.slice(0, 30),
         sfx: s.sfx,
-        imageUrl: s.generatedMediaUrl || 'https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?auto=format&fit=crop&w=1200&q=80',
+        imageUrl: s.generatedMediaUrl || '',
         transition: 'cut',
       })),
       metadata: {

@@ -31,7 +31,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onCloseChangePass,
   onClose,
   onUpdateSheetRow,
-  onSendTempPasswordEmail,
 }) => {
   const [internalVisible, setInternalVisible] = useState(true);
   const [loginCode, setLoginCode] = useState('');
@@ -49,14 +48,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [showConfirmPass, setShowConfirmPass] = useState(false);
   const [changePassError, setChangePassError] = useState<string | null>(null);
   const [isChangingPass, setIsChangingPass] = useState(false);
-  const [dailyQuota, setDailyQuota] = useState<{ used: number; remaining: number; limit: number }>(() =>
-    getLocalPasswordDailyQuota(currentUser?.code || '')
-  );
+  const [serverQuota, setServerQuota] = useState<{
+    code: string;
+    used: number;
+    remaining: number;
+    limit: number;
+  } | null>(null);
+  const currentCode = (currentUser?.code || '').trim().toUpperCase();
+  const localQuota = getLocalPasswordDailyQuota(currentCode);
+  const dailyQuota =
+    serverQuota && serverQuota.code === currentCode ? serverQuota : localQuota;
 
   useEffect(() => {
     const code = (currentUser?.code || '').trim().toUpperCase();
     if (!code) return;
-    setDailyQuota(getLocalPasswordDailyQuota(code));
     const authHdrs = getAuthHeaders(code);
     if (!authHdrs.Authorization) return;
     fetch(`/api/auth/password-quota?code=${encodeURIComponent(code)}`, {
@@ -66,7 +71,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.success && typeof d.remainingChangesToday === 'number') {
-          setDailyQuota({
+          setServerQuota({
+            code,
             used: Number(d.usedToday || 0),
             remaining: Number(d.remainingChangesToday),
             limit: Number(d.dailyLimit || 3),
@@ -115,27 +121,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (isChangePasswordOpen) {
-      setInternalVisible(true);
-    }
-  }, [isChangePasswordOpen]);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (currentUser?.isLoggedIn && isChangePasswordOpen) {
-          if (onCloseChangePass) onCloseChangePass();
-        } else {
-          setInternalVisible(false);
-          if (onClose) onClose();
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentUser?.isLoggedIn, isChangePasswordOpen, onClose, onCloseChangePass]);
-
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
@@ -176,12 +161,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (res && res.ok === false) {
         setChangePassError(res.error || 'Không thể đổi mật khẩu lúc này.');
         if (typeof res.remaining === 'number') {
-          setDailyQuota((prev) => ({ ...prev, remaining: res.remaining!, used: prev.limit - res.remaining! }));
+          setServerQuota({
+            code: currentCode,
+            remaining: res.remaining,
+            limit: dailyQuota.limit,
+            used: dailyQuota.limit - res.remaining,
+          });
         }
         return;
       }
       if (res && typeof res.remaining === 'number') {
-        setDailyQuota((prev) => ({ ...prev, remaining: res.remaining!, used: prev.limit - res.remaining! }));
+        setServerQuota({
+          code: currentCode,
+          remaining: res.remaining,
+          limit: dailyQuota.limit,
+          used: dailyQuota.limit - res.remaining,
+        });
       }
       setNewPassword('');
       setConfirmPassword('');
@@ -224,7 +219,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           setForgotAttempts(newAttempts);
           try {
             localStorage.setItem('synapes_forgot_attempts', String(newAttempts));
-          } catch {}
+          } catch {
+            // ignore storage error
+          }
 
           if (newAttempts >= 5) {
             setIsForgotLocked(true);
@@ -238,7 +235,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         setForgotAttempts(0);
         try {
           localStorage.removeItem('synapes_forgot_attempts');
-        } catch {}
+        } catch {
+          // ignore storage error
+        }
         setForgotMaskedEmail(otpReqRes.maskedEmail || emailClean);
         setForgotOtp('');
         setForgotNewPassword('');
@@ -310,9 +309,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (currentUser?.isLoggedIn && isChangePasswordOpen) {
+          if (onCloseChangePass) onCloseChangePass();
+        } else {
+          setInternalVisible(false);
+          if (onClose) onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [currentUser?.isLoggedIn, isChangePasswordOpen, onClose, onCloseChangePass]);
+
   const isForcedReset = Boolean(currentUser?.isLoggedIn && isChangePasswordOpen);
 
-  if (!internalVisible) {
+  if (!internalVisible && !isForcedReset) {
     return null;
   }
 

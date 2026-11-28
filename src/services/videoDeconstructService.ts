@@ -1,4 +1,4 @@
-import { VideoDnaBlueprint, DeconstructedScene, ClonedVideoProject, AIProviderConfig } from '../types';
+import { VideoDnaBlueprint, ClonedVideoProject, AIProviderConfig } from '../types';
 
 /**
  * ==============================================================================
@@ -229,7 +229,9 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT ĐỐI TƯỢNG JSON (KHÔNG KÈM TEXT GIẢI
     onProgress?.('Đang gửi dữ liệu video tới Gemini qua Khóa API cá nhân của bạn...', 75);
 
     try {
-      let contentsPayload: any[] = [];
+      let contentsPayload: Array<{
+        parts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }>;
+      }> = [];
 
       if (videoData) {
         contentsPayload = [
@@ -730,9 +732,9 @@ function generateSynthesizedCloneFallback(
   const isSports = dna.pacingStyle === 'sports-high-intensity' || (dna.visualStyle?.aestheticTag || '').toLowerCase().includes('sports');
 
   const scenes = dna.scenes.map((s, idx) => {
-    let spoken = '';
-    let visual = '';
-    let onScreen = '';
+    let spoken: string;
+    let visual: string;
+    let onScreen: string;
 
     if (isSports) {
       if (idx === 0) {

@@ -26,13 +26,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
-      - run: node scripts/verify-integrity.cjs
-      - run: npx vitest run tests/anti-fake-activity.test.ts
-      - run: npm run build
-      - name: Install Playwright & Run Anti-Fake E2E
+      - run: npx tsc -b --force
+      - run: npm run lint
+      - run: npm test
+      - run: NODE_ENV=production npm run build
+      - name: Install Playwright & Run E2E Suite
         run: |
           npx playwright install --with-deps chromium
-          npx playwright test tests/e2e/anti-fake-activity.spec.ts
+          npx playwright test

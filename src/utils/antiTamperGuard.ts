@@ -4,11 +4,15 @@
  * Chủ trì dự án: KS. Nguyễn Hoàng Thiện (nguyenhoangthien.hvt.15@gmail.com)
  */
 
+interface DevModeWindow extends Window {
+  __SYNAPES_DEV_MODE__?: boolean;
+}
+
 export function initAntiTamperGuard(): void {
   if (typeof window === 'undefined') return;
 
   // Chỉ cho phép bỏ qua đồng bộ trong test harness nội bộ (__SYNAPES_DEV_MODE__)
-  if ((window as any).__SYNAPES_DEV_MODE__ === true) {
+  if ((window as DevModeWindow).__SYNAPES_DEV_MODE__ === true) {
     return;
   }
 
@@ -57,7 +61,7 @@ export function initAntiTamperGuard(): void {
 
   // Hàm xử lý khi phát hiện hành vi vi phạm
   async function triggerViolation(reason: string): Promise<void> {
-    if (isUnlockedOnServer || (window as any).__SYNAPES_DEV_MODE__ === true) return;
+    if (isUnlockedOnServer || (window as DevModeWindow).__SYNAPES_DEV_MODE__ === true) return;
     violationCount++;
     if (violationCount >= 2 && !devtoolsDetected) {
       try {

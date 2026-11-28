@@ -1,8 +1,21 @@
 import { UserRegistrationData } from '../types';
 import { STAMP_BASE64 } from '../data/stampBase64';
-import { QR_CODE_BASE64 } from '../data/qrCodeBase64';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
+
+function resolvePublicAssetUrl(assetPath: string): string {
+  const clean = String(assetPath || '').trim();
+  if (!clean) return '';
+  if (/^(?:data:|blob:|https?:)/i.test(clean)) return clean;
+  if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+    try {
+      return new URL(clean, window.location.origin).href;
+    } catch {
+      // Fallback to relative path when URL construction fails
+    }
+  }
+  return clean;
+}
 
 /**
  * Trình tạo văn bản Hợp Đồng Điện Tử Tổng Quát SYNAPES Studio
@@ -27,7 +40,7 @@ function sanitizeSignatureDataUrl(raw: string | undefined | null): string {
 }
 
 const PARTY_A_ID_DISPLAY = escapeHtml(
-  String((import.meta as any).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()
+  String((import.meta as unknown as { env?: { VITE_PARTY_A_ID_NUMBER?: string } }).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()
 );
 
 export function generateContractDocHtml(data: UserRegistrationData): string {
@@ -516,7 +529,7 @@ export function generateContractDocHtml(data: UserRegistrationData): string {
             <div class="signature-sub"><i>(Ký, đóng dấu xác thực điện tử)</i></div>
 
             <div class="stamp-container">
-              <img class="stamp-img" src="${STAMP_BASE64}" alt="Con dấu Trưởng ban" />
+              <img class="stamp-img" src="${resolvePublicAssetUrl(STAMP_BASE64)}" alt="Con dấu Trưởng ban" />
             </div>
 
             <div class="signature-name">KS. NGUYỄN HOÀNG THIỆN</div>

@@ -28,12 +28,18 @@ export interface WebCodecsExportResult {
   filename: string;
 }
 
+interface WebCodecsWindow extends Window {
+  VideoEncoder?: unknown;
+  AudioEncoder?: unknown;
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string;
+    types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+  }) => Promise<{ createWritable: () => Promise<FileSystemWritableFileStream> }>;
+}
+
 export function isWebCodecsExportSupported(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof (window as any).VideoEncoder !== 'undefined' &&
-    typeof (window as any).AudioEncoder !== 'undefined'
-  );
+  const w = typeof window !== 'undefined' ? (window as WebCodecsWindow) : undefined;
+  return Boolean(w && typeof w.VideoEncoder !== 'undefined' && typeof w.AudioEncoder !== 'undefined');
 }
 
 /**
@@ -66,9 +72,10 @@ export async function exportCanvasWithMediabunnyMp4(
   let writableStream: FileSystemWritableFileStream | null = null;
   let streamTargetBytes = 0;
 
-  if (preferFileSystemPicker && typeof (window as any).showSaveFilePicker === 'function') {
+  const win = typeof window !== 'undefined' ? (window as WebCodecsWindow) : undefined;
+  if (preferFileSystemPicker && typeof win?.showSaveFilePicker === 'function') {
     try {
-      const handle = await (window as any).showSaveFilePicker({
+      const handle = await win.showSaveFilePicker({
         suggestedName: filename,
         types: [
           {

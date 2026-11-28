@@ -158,8 +158,12 @@ export async function researchTopic(query: string): Promise<TopicResearchResult>
     if (!wikiRes.ok) {
       throw new Error(`Truy vấn Wikipedia that bai (HTTP ${wikiRes.status} ${wikiRes.statusText})`);
     }
-    const wikiJson = (await wikiRes.json()) as any;
-    const wikiPages = Object.values(wikiJson?.query?.pages || {}) as any[];
+    const wikiJson = (await wikiRes.json()) as {
+      query?: {
+        pages?: Record<string, { pageid?: number; title?: string; extract?: string; thumbnail?: { source?: string }; original?: { source?: string } }>;
+      };
+    };
+    const wikiPages = Object.values(wikiJson?.query?.pages || {});
     const wikiParts: string[] = [];
     const visuals: Array<z.infer<typeof VerifiedMediaItemSchema>> = [];
 
@@ -199,8 +203,12 @@ export async function researchTopic(query: string): Promise<TopicResearchResult>
     if (!commonsRes.ok) {
       throw new Error(`Truy vấn Wikimedia Commons that bai (HTTP ${commonsRes.status} ${commonsRes.statusText})`);
     }
-    const commonsJson = (await commonsRes.json()) as any;
-    const commonsPages = Object.values(commonsJson?.query?.pages || {}) as any[];
+    const commonsJson = (await commonsRes.json()) as {
+      query?: {
+        pages?: Record<string, { title?: string; imageinfo?: Array<{ thumburl?: string; url?: string; mime?: string }> }>;
+      };
+    };
+    const commonsPages = Object.values(commonsJson?.query?.pages || {});
     for (const cp of commonsPages) {
       const cpTitle = String(cp.title || '').replace(/^File:/i, '').replace(/\.[^.]+$/, '');
       if (!queryHasBlockedTerm) {

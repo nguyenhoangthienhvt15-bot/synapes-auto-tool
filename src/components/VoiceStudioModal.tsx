@@ -144,32 +144,39 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
   };
 
   useEffect(() => {
-    if (isOpen) {
-      setFullScriptText(buildFullProjectScript());
-      setMicDataUrl(existingMasterAudioUrl || '');
-      setMicLabel(existingMasterAudioUrl ? 'Bản thu Master đang gắn cho toàn video' : '');
-      setMicError(null);
-      setAiStatusNote(null);
-    } else {
-      stopVoiceAudition();
-      setIsAuditioning(false);
-      setPlayingVoiceId(null);
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-        try {
-          mediaRecorderRef.current.stop();
-        } catch {}
+    let cancelled = false;
+    const rafId = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (isOpen) {
+        setFullScriptText(buildFullProjectScript());
+        setMicDataUrl(existingMasterAudioUrl || '');
+        setMicLabel(existingMasterAudioUrl ? 'Bản thu Master đang gắn cho toàn video' : '');
+        setMicError(null);
+        setAiStatusNote(null);
+      } else {
+        stopVoiceAudition();
+        setIsAuditioning(false);
+        setPlayingVoiceId(null);
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+          try {
+            mediaRecorderRef.current.stop();
+          } catch {
+            /* ignore recorder stop error */
+          }
+        }
+        setIsRecordingMic(false);
+        cleanupMicStream();
       }
-      setIsRecordingMic(false);
-      cleanupMicStream();
-    }
+    });
     return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
       cleanupMicStream();
     };
   }, [isOpen, project?.id, existingMasterAudioUrl]);
 
   useEffect(() => {
     if (!isAuditioning) {
-      setSpectrumBars(new Array(20).fill(12));
       return;
     }
     const timer = setInterval(() => {
@@ -261,15 +268,18 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
             setMicLabel(
               `Bản thu Micro toàn video (${Math.max(1, Math.round(blob.size / 1024))} KB)`
             );
-          } catch (e: any) {
-            setMicError(e?.message || 'Không lưu được dữ liệu thu âm.');
+          } catch (e: unknown) {
+            const msg = e instanceof Error ? e.message : '';
+            setMicError(msg || 'Không lưu được dữ liệu thu âm.');
           }
         }
       };
 
       // Live visualizer from mic stream
       try {
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const aCtx = new AudioCtx();
         micAudioCtxRef.current = aCtx;
         const src = aCtx.createMediaStreamSource(stream);
@@ -285,7 +295,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
           });
           setMicBars(next);
         }, 65);
-      } catch {}
+      } catch {
+        /* ignore visualizer init error */
+      }
 
       mediaRecorderRef.current = recorder;
       recorder.start(200);
@@ -294,13 +306,15 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
       timerRef.current = setInterval(() => {
         setRecordingSec((prev) => prev + 1);
       }, 1000);
-    } catch (err: any) {
+    } catch (err: unknown) {
       cleanupMicStream();
       setIsRecordingMic(false);
+      const errName = err instanceof Error ? err.name : '';
+      const errMsg = err instanceof Error ? err.message : '';
       setMicError(
-        err?.name === 'NotAllowedError'
+        errName === 'NotAllowedError'
           ? 'Trình duyệt chưa được cấp quyền Micro. Vui lòng bật Micro hoặc tải tệp thu âm từ máy.'
-          : err?.message || 'Không thể khởi tạo Micro trên thiết bị này.'
+          : errMsg || 'Không thể khởi tạo Micro trên thiết bị này.'
       );
     }
   };
@@ -317,8 +331,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
       const dataUrl = await blobToDataUrl(file);
       setMicDataUrl(dataUrl);
       setMicLabel(`File Master: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)`);
-    } catch (err: any) {
-      setMicError(err?.message || 'Không đọc được tệp âm thanh đã chọn.');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      setMicError(msg || 'Không đọc được tệp âm thanh đã chọn.');
     }
   };
 
@@ -436,7 +451,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
     if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
       try {
         mediaRecorderRef.current.stop();
-      } catch {}
+      } catch {
+        /* ignore stop error */
+      }
     }
     cleanupMicStream();
     onClose();

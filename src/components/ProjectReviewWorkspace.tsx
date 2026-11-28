@@ -24,7 +24,7 @@ import {
   Volume2, CheckCircle2, Clock,
   Edit3, Film, ExternalLink, Smartphone, Monitor,
   Link2, Sparkles, X, Check, Camera, RefreshCw,
-  Mic, Keyboard, Plus, Scissors, Trash2, Copy, Download,
+  Mic, Keyboard, Plus, Trash2, Download,
   Music, Upload
 } from 'lucide-react';
 
@@ -100,14 +100,18 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       let decodedDurationSec: number | undefined;
       try {
         const arr = await file.arrayBuffer();
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (AudioCtx) {
           const tmpCtx = new AudioCtx();
           const decoded = await tmpCtx.decodeAudioData(arr);
           decodedDurationSec = Number(decoded.duration.toFixed(1));
           tmpCtx.close().catch(() => {});
         }
-      } catch { }
+      } catch {
+        /* ignore audio decode error */
+      }
 
       onUpdateProject({
         ...project,
@@ -182,7 +186,11 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
     // Đồng bộ Player phát lại ngay từ đầu với Track Master mới
     setTimeout(() => {
-      const p = (window as any).__SYNAPES_PLAYER;
+      const p = (
+        window as unknown as {
+          __SYNAPES_PLAYER?: { seekTo?: (sec: number) => void; setPlaying?: (play: boolean) => void };
+        }
+      ).__SYNAPES_PLAYER;
       if (p) {
         p.seekTo?.(0);
         p.setPlaying?.(true);
@@ -1264,7 +1272,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                                       s.id === scene.id
                                         ? {
                                             ...s,
-                                            appleMotion3d: m3d.id as any,
+                                            appleMotion3d: m3d.id as StoryboardScene['appleMotion3d'],
                                             explodedView: m3d.id === 'exploded-chip',
                                             apertureBlades: m3d.id === 'aperture-zoom',
                                           }
@@ -1454,17 +1462,17 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                 <div className="pt-2 border-t border-black/[0.06]">
                   <label className="text-zinc-700 font-medium block mb-2">Kênh xuất bản đồng thời:</label>
                   <div className="grid grid-cols-3 gap-2">
-                    {['youtube', 'tiktok', 'facebook'].map((chan) => (
+                    {(['youtube', 'tiktok', 'facebook'] as const).map((chan) => (
                       <label
                         key={chan}
                         className="flex items-center gap-2 p-2 rounded-lg bg-zinc-50 border border-black/[0.04] cursor-pointer hover:bg-zinc-100 transition"
                       >
                         <input
                           type="checkbox"
-                          checked={project.targetChannels.includes(chan as any)}
+                          checked={project.targetChannels.includes(chan)}
                           onChange={(e) => {
                             const next = e.target.checked
-                              ? [...project.targetChannels, chan as any]
+                              ? [...project.targetChannels, chan]
                               : project.targetChannels.filter((c) => c !== chan);
                             onUpdateProject({ ...project, targetChannels: next });
                           }}

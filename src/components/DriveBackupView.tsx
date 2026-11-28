@@ -90,28 +90,51 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
     (p) => Boolean(p.driveBackupUrl) || p.status === 'published' || p.status === 'scheduled'
   );
 
-  const [driveEmail, setDriveEmail] = useState<string>(() => {
-    if (propsDriveEmail !== undefined) return propsDriveEmail;
+  const [localDriveState, setLocalDriveState] = useState<{
+    forUserCode?: string;
+    email?: string;
+    connected?: boolean;
+  } | null>(null);
+
+  const [storedFallback] = useState<{ email: string; connected: boolean }>(() => {
     try {
-      return localStorage.getItem('synapes_drive_email') || '';
+      return {
+        email: localStorage.getItem('synapes_drive_email') || '',
+        connected: localStorage.getItem('synapes_drive_connected') === 'true',
+      };
     } catch {
-      return '';
+      return { email: '', connected: false };
     }
   });
 
-  const [isConnected, setIsConnected] = useState<boolean>(() => {
-    if (propsIsConnected !== undefined) return propsIsConnected;
-    try {
-      return localStorage.getItem('synapes_drive_connected') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const activeUserCode = currentUser?.code || '';
+  const userOverride =
+    localDriveState && localDriveState.forUserCode === activeUserCode ? localDriveState : null;
+  const driveEmail =
+    userOverride?.email !== undefined
+      ? userOverride.email
+      : propsDriveEmail !== undefined
+        ? propsDriveEmail
+        : storedFallback.email;
+  const isConnected =
+    userOverride?.connected !== undefined
+      ? userOverride.connected
+      : propsIsConnected !== undefined
+        ? propsIsConnected
+        : storedFallback.connected;
 
-  useEffect(() => {
-    if (propsDriveEmail !== undefined) setDriveEmail(propsDriveEmail);
-    if (propsIsConnected !== undefined) setIsConnected(propsIsConnected);
-  }, [propsDriveEmail, propsIsConnected]);
+  const setDriveEmail = (emailVal: string) =>
+    setLocalDriveState((prev) => ({
+      forUserCode: activeUserCode,
+      connected: prev?.forUserCode === activeUserCode ? prev.connected : undefined,
+      email: emailVal,
+    }));
+  const setIsConnected = (connVal: boolean) =>
+    setLocalDriveState((prev) => ({
+      forUserCode: activeUserCode,
+      email: prev?.forUserCode === activeUserCode ? prev.email : undefined,
+      connected: connVal,
+    }));
 
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [inputEmail, setInputEmail] = useState(driveEmail || currentUser?.email || '');
@@ -152,6 +175,7 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.isLoggedIn, currentUser?.code]);
 
   const showToast = (msg: string) => {

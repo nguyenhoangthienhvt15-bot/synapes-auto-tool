@@ -33,10 +33,6 @@ import {
   Check,
   Send,
   Workflow,
-  Edit3,
-  Layers,
-  ArrowRight,
-  Eye,
   Clock,
   Mic,
   Plug,
@@ -50,7 +46,6 @@ import {
   getProviderModels,
   discoverModelsFromKey,
   PLUGIN_PRESETS,
-  PluginPreset,
   detectPluginBrand,
 } from '../services/aiModelDiscoveryService';
 import {
@@ -234,7 +229,8 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       lowerPrompt
     );
     if (looksLike3D && !is3DBuilderExpanded) {
-      setIs3DBuilderExpanded(true);
+      const rafId = requestAnimationFrame(() => setIs3DBuilderExpanded(true));
+      return () => cancelAnimationFrame(rafId);
     }
   }, [promptText, has3DToggledManually, is3DBuilderExpanded]);
 
@@ -302,9 +298,11 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [skillDesignError, setSkillDesignError] = useState<string | null>(null);
 
   // Đồng bộ danh sách skills nếu props thay đổi
-  useEffect(() => {
+  const [prevInitialSkills, setPrevInitialSkills] = useState(initialSkills);
+  if (initialSkills !== prevInitialSkills) {
+    setPrevInitialSkills(initialSkills);
     setAllSkills(initialSkills);
-  }, [initialSkills]);
+  }
 
   // AI Provider & Models Selection state
   const [selectedProvider, setSelectedProvider] = useState<AIProviderId>(() => {
@@ -363,11 +361,13 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [isScanningPluginModels, setIsScanningPluginModels] = useState(false);
   const [pluginStatusMessage, setPluginStatusMessage] = useState<string | null>(null);
 
-  useEffect(() => {
+  const [prevPluginToken, setPrevPluginToken] = useState(aiConfig.plugin?.apiToken);
+  if (aiConfig.plugin?.apiToken !== prevPluginToken) {
+    setPrevPluginToken(aiConfig.plugin?.apiToken);
     if (aiConfig.plugin?.apiToken && aiConfig.plugin.apiToken !== inlinePluginToken) {
       setInlinePluginToken(aiConfig.plugin.apiToken);
     }
-  }, [aiConfig.plugin?.apiToken]);
+  }
 
   const handleScanPluginModels = async (tokenOverride?: string, endpointOverride?: string) => {
     const tokenToUse = (tokenOverride ?? effectivePluginToken).trim();
@@ -404,41 +404,54 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       } else {
         setPluginStatusMessage(res.message || 'Không đọc được danh sách Model trong Plugin.');
       }
-    } catch (err: any) {
-      setPluginStatusMessage(err?.message || 'Lỗi kết nối Plugin khi đọc Model.');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      setPluginStatusMessage(msg || 'Lỗi kết nối Plugin khi đọc Model.');
     } finally {
       setIsScanningPluginModels(false);
     }
   };
 
   useEffect(() => {
-    if (isPluginConnected) {
-      const cached = aiConfig.plugin?.availableModels;
-      if (cached && cached.length > 0) {
-        setPluginModelsList(cached);
-        setSelectedPluginModel(
-          aiConfig.plugin?.model && cached.some((m) => m.id === aiConfig.plugin?.model)
-            ? aiConfig.plugin.model
-            : cached[0].id
-        );
+    let cancelled = false;
+    const rafId = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (isPluginConnected) {
+        const cached = aiConfig.plugin?.availableModels;
+        if (cached && cached.length > 0) {
+          setPluginModelsList(cached);
+          setSelectedPluginModel(
+            aiConfig.plugin?.model && cached.some((m) => m.id === aiConfig.plugin?.model)
+              ? aiConfig.plugin.model
+              : cached[0].id
+          );
+        } else {
+          handleScanPluginModels();
+        }
       } else {
-        handleScanPluginModels();
+        setPluginModelsList(getProviderModels('plugin', aiConfig));
       }
-    } else {
-      setPluginModelsList(getProviderModels('plugin', aiConfig));
-    }
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
   }, [isPluginConnected, selectedPluginTool]);
   const [suggestedScript, setSuggestedScript] = useState<GeneratedScriptResult | null>(null);
   const [previewScenes, setPreviewScenes] = useState<StoryboardScene[]>([]);
-  const [isSuggestingScript, setIsSuggestingScript] = useState(false);
 
   const [modelsList, setModelsList] = useState<DiscoveredModel[]>(() => {
     return getProviderModels(selectedProvider, aiConfig);
   });
 
+  const getProvCfg = (cfg: AIProviderConfig, pid: AIProviderId): { apiKey?: string; model?: string; endpointUrl?: string } => {
+    const entry = cfg[pid as keyof AIProviderConfig];
+    return entry && typeof entry === 'object' ? (entry as { apiKey?: string; model?: string; endpointUrl?: string }) : {};
+  };
+
   const [selectedModel, setSelectedModel] = useState<string>(() => {
-    const provConfig = aiConfig[selectedProvider as keyof AIProviderConfig] as any;
-    const initialModel = provConfig?.model;
+    const provConfig = getProvCfg(aiConfig, selectedProvider);
+    const initialModel = provConfig.model;
     const initialList = getProviderModels(selectedProvider, aiConfig);
     if (initialModel && initialList.some((m) => m.id === initialModel)) {
       return initialModel;
@@ -473,7 +486,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       .map((pid) => {
         const key = getProviderApiKey(pid, aiConfig);
         if (!key || key.trim().length < 6) return null;
-        const cfg = (aiConfig[pid as keyof AIProviderConfig] as any) || {};
+        const cfg = getProvCfg(aiConfig, pid);
         return {
           provider: pid,
           model: cfg.model || PROVIDERS.find((p) => p.id === pid)?.defaultModel || '',
@@ -481,7 +494,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
           endpointUrl: cfg.endpointUrl || '',
         };
       })
-      .filter(Boolean) as Array<{ provider: AIProviderId; model: string; apiKey: string; endpointUrl?: string }>;
+      .filter((x): x is { provider: AIProviderId; model: string; apiKey: string; endpointUrl: string } => Boolean(x));
   };
 
   const isThreeDAnimationIntent = semanticRoute.lockWikimediaSearch;
@@ -495,7 +508,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     setIsRunningWritersRoom(true);
     try {
       const apiKey = getProviderApiKey(selectedProvider, aiConfig);
-      const endpointUrl = (aiConfig[selectedProvider as keyof AIProviderConfig] as any)?.endpointUrl;
+      const endpointUrl = getProvCfg(aiConfig, selectedProvider).endpointUrl;
       const room = await runMultiAgentWritersRoom({
         prompt: q,
         route: semanticRoute,
@@ -505,8 +518,9 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
           : undefined,
       });
       setWritersRoomResult(room);
-    } catch (err: any) {
-      setHarvestError(err?.message || 'Lỗi khi chạy Multi-Agent Writers Room.');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      setHarvestError(msg || 'Lỗi khi chạy Multi-Agent Writers Room.');
     } finally {
       setIsRunningWritersRoom(false);
     }
@@ -534,7 +548,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         ),
       ]);
       const extraVideos = Array.isArray(brollRes?.videos)
-        ? brollRes.videos.map((v: any) => ({
+        ? brollRes.videos.map((v: { title?: string; proxyUrl?: string; url?: string; source?: string }) => ({
             title: String(v.title || q),
             proxyUrl: String(v.proxyUrl || v.url || ''),
             source: String(v.source || 'Wikimedia Commons'),
@@ -549,9 +563,10 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       if (mergedPayload.headlines.length === 0 && !mergedPayload.wikiSummary && mergedPayload.visuals.length === 0 && mergedVideos.length === 0) {
         setHarvestError('Không tìm thấy dữ liệu Internet mới cho từ khóa này — thử từ khóa tiếng Việt/Anh cụ thể hơn.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
       setHarvestedResearch(null);
-      setHarvestError(err?.message || 'Lỗi kết nối thu thập dữ liệu Internet.');
+      setHarvestError(msg || 'Lỗi kết nối thu thập dữ liệu Internet.');
     } finally {
       setIsHarvestingInternet(false);
     }
@@ -564,14 +579,16 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [generationPercent, setGenerationPercent] = useState(12);
 
   // Đồng bộ danh sách Models khi người dùng chọn đổi nhà cung cấp
-  useEffect(() => {
+  const [prevProvSync, setPrevProvSync] = useState({ selectedProvider, aiConfig });
+  if (selectedProvider !== prevProvSync.selectedProvider || aiConfig !== prevProvSync.aiConfig) {
+    setPrevProvSync({ selectedProvider, aiConfig });
     const list = getProviderModels(selectedProvider, aiConfig);
     setModelsList(list);
     setScanMessage(null);
     setKeyErrorNotice(null);
 
-    const provConfig = aiConfig[selectedProvider as keyof AIProviderConfig] as any;
-    const defaultMod = provConfig?.model;
+    const provConfig = getProvCfg(aiConfig, selectedProvider);
+    const defaultMod = provConfig.model;
     if (defaultMod && list.some((m) => m.id === defaultMod)) {
       setSelectedModel(defaultMod);
     } else if (list.length > 0) {
@@ -579,7 +596,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     } else {
       setSelectedModel(PROVIDERS.find((p) => p.id === selectedProvider)?.defaultModel || '');
     }
-  }, [selectedProvider, aiConfig]);
+  }
 
   // Quét đọc trực tiếp các Model khả dụng từ API Key
   const handleRefreshModelsFromKey = async () => {
@@ -595,7 +612,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     setKeyErrorNotice(null);
 
     try {
-      const endpoint = (aiConfig[selectedProvider as keyof AIProviderConfig] as any)?.endpointUrl;
+      const endpoint = getProvCfg(aiConfig, selectedProvider).endpointUrl;
       const res = await discoverModelsFromKey(selectedProvider, key, endpoint);
       if (res.success && res.models.length > 0) {
         setModelsList(res.models);
@@ -605,9 +622,10 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         setScanMessage(null);
         setKeyErrorNotice(res.message || 'Không thể đọc Models từ Key này.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
       setScanMessage(null);
-      setKeyErrorNotice(err?.message || 'Lỗi khi quét Models từ Key.');
+      setKeyErrorNotice(msg || 'Lỗi khi quét Models từ Key.');
     } finally {
       setIsScanningKey(false);
     }
@@ -688,7 +706,6 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
-    setIsSuggestingScript(false);
     setIsGenerating(false);
     onClose();
   };
@@ -711,7 +728,6 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    setIsSuggestingScript(true);
     setIsGenerating(true);
     setGenerationStep(
       `Model AI (${selectedModel}) & Plugin (${selectedPluginModel || activePluginPreset.name}) đang phân tích đề tài & gợi ý kịch bản...`
@@ -721,7 +737,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
 
     try {
       const apiKey = getProviderApiKey(selectedProvider, aiConfig);
-      const endpoint = (aiConfig[selectedProvider as keyof AIProviderConfig] as any)?.endpointUrl;
+      const endpoint = getProvCfg(aiConfig, selectedProvider).endpointUrl;
 
       const generated = await generateAiVideoScript({
         prompt: finalPrompt,
@@ -761,19 +777,17 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       setSuggestedScript(generated);
       setPreviewScenes(generated.storyboard);
       setWorkflowStep('script_preview');
-      setIsSuggestingScript(false);
       setIsGenerating(false);
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (!isMountedRef.current) return;
-      if (err?.name === 'AbortError' || controller.signal.aborted) {
-        setIsSuggestingScript(false);
+      if ((err instanceof Error && err.name === 'AbortError') || controller.signal.aborted) {
         setIsGenerating(false);
         return;
       }
       console.error('Error suggesting AI script:', err);
-      setIsSuggestingScript(false);
       setIsGenerating(false);
-      setKeyErrorNotice(err?.message || 'Có lỗi xảy ra khi gợi ý kịch bản.');
+      const msg = err instanceof Error ? err.message : '';
+      setKeyErrorNotice(msg || 'Có lỗi xảy ra khi gợi ý kịch bản.');
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
@@ -875,7 +889,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         setGenerationPercent(18);
 
         const apiKey = getProviderApiKey(selectedProvider, aiConfig);
-        const endpoint = (aiConfig[selectedProvider as keyof AIProviderConfig] as any)?.endpointUrl;
+        const endpoint = getProvCfg(aiConfig, selectedProvider).endpointUrl;
 
         scriptToDispatch = await generateAiVideoScript({
           prompt: finalPrompt,
@@ -997,15 +1011,16 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       onCreateProject(enrichedProject);
       setIsGenerating(false);
       onClose();
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (!isMountedRef.current) return;
-      if (err?.name === 'AbortError' || controller.signal.aborted) {
+      if ((err instanceof Error && err.name === 'AbortError') || controller.signal.aborted) {
         setIsGenerating(false);
         return;
       }
       console.error('Error dispatching script to plugin:', err);
       setIsGenerating(false);
-      setKeyErrorNotice(err?.message || 'Có lỗi xảy ra khi gửi kịch bản sang công cụ Plugin.');
+      const msg = err instanceof Error ? err.message : '';
+      setKeyErrorNotice(msg || 'Có lỗi xảy ra khi gửi kịch bản sang công cụ Plugin.');
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
@@ -1022,13 +1037,18 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     await executeGeneration();
   };
 
+  const handleCancelOrCloseRef = useRef(handleCancelOrClose);
+  useEffect(() => {
+    handleCancelOrCloseRef.current = handleCancelOrClose;
+  });
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleCancelOrClose();
+      if (e.key === 'Escape') handleCancelOrCloseRef.current();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  });
+  }, []);
 
   return (
     <div
@@ -1967,8 +1987,9 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                         } else {
                           setKeyErrorNotice(null);
                         }
-                      } catch (readErr: any) {
-                        setKeyErrorNotice(readErr?.message || 'Không đọc được tệp hình ảnh.');
+                      } catch (readErr: unknown) {
+                        const msg = readErr instanceof Error ? readErr.message : '';
+                        setKeyErrorNotice(msg || 'Không đọc được tệp hình ảnh.');
                       } finally {
                         e.target.value = '';
                       }
@@ -2085,14 +2106,18 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                           let durationSec: number | undefined;
                           try {
                             const arr = await file.arrayBuffer();
-                            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+                            const AudioCtx =
+                              window.AudioContext ||
+                              (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
                             if (AudioCtx) {
                               const ctx = new AudioCtx();
                               const decoded = await ctx.decodeAudioData(arr);
                               durationSec = Number(decoded.duration.toFixed(1));
                               ctx.close().catch(() => {});
                             }
-                          } catch { }
+                          } catch {
+                            /* ignore audio metadata decode error */
+                          }
                           setAttachedAudio((prev) =>
                             prev && prev.objectUrl === objectUrl
                               ? { ...prev, dataUrl, durationSec }

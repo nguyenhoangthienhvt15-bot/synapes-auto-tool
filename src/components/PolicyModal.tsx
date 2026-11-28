@@ -219,7 +219,7 @@ const POLICY_DOCS: Record<string, PolicyDocInfo> = {
       {
         heading: 'Điều 3. Tuân thủ giấy phép mã nguồn mở (MIT) và Tư liệu Wikimedia Commons',
         clauses: [
-          '1. Các thư viện đồ họa và hoạt hình tích hợp trong lõi trình duyệt của hệ thống (Three.js, Rough.js, GL-Transitions, Lottie-Web) được sử dụng theo giấy phép mã nguồn mở MIT hợp lệ.',
+          '1. Các thư viện đồ họa và hoạt hình tích hợp trong lõi trình duyệt của hệ thống (Three.js, Rough.js, GL-Transitions, GSAP, Mediabunny) được sử dụng theo giấy phép mã nguồn mở hợp lệ.',
           '2. Đối với tư liệu trích xuất từ Wikimedia Commons hoặc nguồn báo chí công cộng, Người dùng có trách nhiệm kiểm tra phạm vi trích dẫn hợp lý theo Điều 25 Luật Sở hữu trí tuệ (sửa đổi năm 2022).'
         ]
       },
@@ -288,13 +288,13 @@ const POLICY_DOCS: Record<string, PolicyDocInfo> = {
 };
 
 export const PolicyModal: React.FC<PolicyModalProps> = ({ policyType, onClose }) => {
-  const [activeTab, setActiveTab] = useState<string>(policyType || 'terms');
-
-  useEffect(() => {
-    if (policyType && POLICY_DOCS[policyType]) {
-      setActiveTab(policyType);
-    }
-  }, [policyType]);
+  const [tabOverride, setTabOverride] = useState<{ forPolicy: string | null; tab: string } | null>(null);
+  const activeTab =
+    tabOverride && tabOverride.forPolicy === policyType
+      ? tabOverride.tab
+      : policyType && POLICY_DOCS[policyType]
+        ? policyType
+        : 'terms';
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -376,7 +376,7 @@ export const PolicyModal: React.FC<PolicyModalProps> = ({ policyType, onClose })
             return (
               <button
                 key={doc.id}
-                onClick={() => setActiveTab(doc.id)}
+                onClick={() => setTabOverride({ forPolicy: policyType, tab: doc.id })}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer ${isSelected
                     ? 'bg-zinc-900 text-white'
                     : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 hover:text-zinc-900'

@@ -56,7 +56,7 @@ export function renderPaperArtStageToCanvas(
     subject: string;
   }
 ): void {
-  const { clockSec, progress, sceneIdx, totalScenes, headline, subject } = options;
+  const { clockSec, progress, sceneIdx, headline, subject } = options;
 
   // Offscreen cache quantized to 16 steps/scene -> tốc độ export WebM > 25fps mượt mà không drop frame
   const stepBucket = Math.min(18, Math.max(0, Math.floor(progress * 18)));

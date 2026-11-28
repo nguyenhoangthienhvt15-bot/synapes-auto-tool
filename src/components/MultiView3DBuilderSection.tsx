@@ -73,6 +73,7 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
   onAssetBuilt,
 }) => {
   const slotInputRefs = useRef<Partial<Record<CharacterViewSlot, HTMLInputElement | null>>>({});
+  const charSeqRef = useRef<number>(0);
   const [characterName, setCharacterName] = useState('Nhân vật chính 3D');
   const [inline3DProvider, setInline3DProvider] = useState<Byok3DEngineProvider>(
     aiConfig.threeDEngine?.provider || 'huggingface-zerogpu'
@@ -130,11 +131,11 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
     try {
       const res = await checkByok3DWorkerHealth(effectiveWorkerUrl, effective3DKey);
       setWorkerHealth(res);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setWorkerHealth({
         success: false,
         healthy: false,
-        error: err?.message || 'Lỗi kiểm tra Worker GPU.',
+        error: err instanceof Error ? err.message : 'Lỗi kiểm tra Worker GPU.',
       });
     } finally {
       setIsCheckingWorker(false);
@@ -204,8 +205,8 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
         return orderA - orderB;
       });
       onChangeReferenceImages(next.slice(0, 5));
-    } catch (err: any) {
-      setSlotError(err?.message || 'Không thể xử lý ảnh PNG Lossless cho khe đã chọn.');
+    } catch (err: unknown) {
+      setSlotError(err instanceof Error ? err.message : 'Không thể xử lý ảnh PNG Lossless cho khe đã chọn.');
     } finally {
       setSlotLoading(null);
     }
@@ -236,9 +237,18 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
 
     setIsReconstructing(true);
     try {
+      charSeqRef.current += 1;
+      const randomHex =
+        typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function'
+          ? Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('')
+          : `seq${charSeqRef.current}`;
+      const uniqueCharSuffix =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().slice(0, 8)
+          : randomHex;
       const result = await submitMultiView3DReconstruction(
         {
-          characterId: `char_${Date.now()}`,
+          characterId: `char_${uniqueCharSuffix}`,
           characterName: characterName.trim() || 'Nhân vật 3D',
           role: 'protagonist',
           styleId: selectedStyleId,
@@ -254,11 +264,11 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
       if (result.manifest) {
         onAssetBuilt(result.manifest);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBuildResponse({
         success: false,
         httpStatus: 500,
-        error: err?.message || 'Không thể kết nối Backend điều phối Multi-View 3D.',
+        error: err instanceof Error ? err.message : 'Không thể kết nối Backend điều phối Multi-View 3D.',
       });
     } finally {
       setIsReconstructing(false);

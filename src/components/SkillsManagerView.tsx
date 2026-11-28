@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { CoreVideoRepo, Skill } from '../types';
 import { MCP_VIDEO_SERVERS, SYSTEM_CORE_VIDEO_REPOS } from '../data/mockData';
 import { McpVideoToolsHub } from './McpVideoToolsHub';
-import { Sparkles, Plus, Upload, Trash2, X, GitBranch, ExternalLink, CheckCircle2, Cpu } from 'lucide-react';
+import { Sparkles, Plus, Upload, Trash2, X, GitBranch, ExternalLink, Cpu } from 'lucide-react';
 
 export const CORE_VIDEO_REPOS_STORAGE_KEY = 'synapes_core_video_repos_v1';
 
@@ -42,14 +42,18 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
           return merged;
         }
       }
-    } catch { }
+    } catch {
+      // ignore corrupted localStorage cache
+    }
     return SYSTEM_CORE_VIDEO_REPOS;
   });
 
   useEffect(() => {
     try {
       localStorage.setItem(CORE_VIDEO_REPOS_STORAGE_KEY, JSON.stringify(coreRepos));
-    } catch { }
+    } catch {
+      // ignore storage quota errors
+    }
   }, [coreRepos]);
 
   // Add Repo State
@@ -125,8 +129,8 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
       setRepoUrl('');
       setRepoRole('');
       setRepoInspectError(null);
-    } catch (err: any) {
-      setRepoInspectError(err?.message || 'Lỗi kết nối máy chủ khi xác thực GitHub Repository.');
+    } catch (err: unknown) {
+      setRepoInspectError(err instanceof Error ? err.message : 'Lỗi kết nối máy chủ khi xác thực GitHub Repository.');
     } finally {
       setIsVerifyingRepo(false);
     }
@@ -152,7 +156,7 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
         };
         onAddSkill(uploadedSkill);
         alert(`Đã nạp file skill [${uploadedSkill.name}] thành công!`);
-      } catch (err) {
+      } catch (_err) {
         alert('File không hợp lệ. Vui lòng chọn file JSON định dạng skill chuẩn.');
       }
     };

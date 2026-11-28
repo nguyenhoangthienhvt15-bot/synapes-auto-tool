@@ -185,7 +185,7 @@ export function computeEasedCameraTransform(
       ? Math.pow(Math.max(0, Math.sin(clockSec * 2.6)), 6) * skillPreset.punchInBeatIntensity
       : 0;
 
-  let scale = 1.02 + beatPulse;
+  let scale;
   let tx = 0;
   let ty = 0;
   let rot = 0;

@@ -1,1 +1,1 @@
-node scripts/verify-integrity.cjs
+node scripts/verify-integrity.cjs && npx tsc -b && npm run lint

@@ -270,7 +270,7 @@ export const DongHoZodiacPainting: React.FC<{
 };
 
 // Các mốc giờ gợi ý tiêu chuẩn của hệ sinh thái (tương thích kiểm thử)
-export const GOLDEN_TIME_PRESETS = [
+const GOLDEN_TIME_PRESETS = [
   {
     id: 'yt-peak',
     platform: 'youtube',

@@ -58,9 +58,9 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setErrorMsg(null);
       // Đợi DOM render xong để lấy kích thước chính xác
       const timer = setTimeout(() => {
+        setErrorMsg(null);
         initCanvas();
       }, 60);
       return () => clearTimeout(timer);

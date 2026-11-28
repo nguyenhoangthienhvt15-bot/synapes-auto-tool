@@ -685,7 +685,9 @@ let activeAuditionAbort: AbortController | null = null;
 const ttsBufferCache = new Map<string, { rawBuffer: ArrayBuffer; engine: string }>();
 
 function getOrCreateAuditionContext(): { ctx: AudioContext; analyser: AnalyserNode } {
-  const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   if (!sharedAuditionCtx) {
     sharedAuditionCtx = new AudioCtx();
     sharedAuditionAnalyser = sharedAuditionCtx.createAnalyser();
@@ -732,19 +734,25 @@ export function stopVoiceAudition(exceptEl?: HTMLAudioElement | null) {
       activeAuditionSource.onended = null;
       activeAuditionSource.stop();
       activeAuditionSource.disconnect();
-    } catch { }
+    } catch {
+      /* ignore stop error */
+    }
     activeAuditionSource = null;
   }
   if (activeAudioElement && activeAudioElement !== exceptEl) {
     try {
       activeAudioElement.pause();
-    } catch { }
+    } catch {
+      /* ignore pause error */
+    }
     activeAudioElement = null;
   }
   if ('speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
-    } catch { }
+    } catch {
+      /* ignore speechSynthesis cancel error */
+    }
   }
 }
 
@@ -1251,7 +1259,9 @@ async function fetchAndDecodeNeuralAudio(
         }
       }
     }
-  } catch { }
+  } catch {
+    /* ignore storage error */
+  }
 
   const keyScopeTag = `${preferredEngine || 'auto'}:${savedElevenLabsKey ? '11l:' : savedOpenAiKey ? 'oai:' : 'std:'}`;
   const retryDelaysMs = [0, 250, 600];
@@ -1323,8 +1333,8 @@ async function fetchAndDecodeNeuralAudio(
           cached = { rawBuffer: arrayBuf, engine: engineHeader };
           ttsBufferCache.set(cacheKey, cached);
           break;
-        } catch (err: any) {
-          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        } catch (err: unknown) {
+          if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) throw err;
           lastErr = err;
         }
       }
@@ -1528,8 +1538,8 @@ export function auditionVoice(
       };
 
       source.start(0);
-    } catch (err: any) {
-      if (err?.name === 'AbortError') return;
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
       console.warn('Neural TTS fallback to browser speechSynthesis:', err);
       fallbackBrowserSpeech(profile, textToSpeak, effectiveRate, customPitch ?? profile.pitch, onStart, onEnd);
     }
@@ -1673,7 +1683,7 @@ export class StudioAudioSynthesizer {
   private voiceGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
   private isBgmPlaying = false;
-  private bgmIntervalId: any = null;
+  private bgmIntervalId: ReturnType<typeof setInterval> | null = null;
   private customBgmUrl: string | null = null;
   private customBgmBuffer: AudioBuffer | null = null;
   private customBgmSource: AudioBufferSourceNode | null = null;
@@ -1701,7 +1711,9 @@ export class StudioAudioSynthesizer {
 
   private initContext() {
     try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx && !this.ctx) {
         this.ctx = new AudioCtx();
         this.destNode = this.ctx.createMediaStreamDestination();
@@ -1855,7 +1867,9 @@ export class StudioAudioSynthesizer {
         this.activeVoiceSource.onended = null;
         this.activeVoiceSource.stop();
         this.activeVoiceSource.disconnect();
-      } catch { }
+      } catch {
+        /* ignore stop error */
+      }
       this.activeVoiceSource = null;
     }
     if (this.scheduledExportSources.length > 0) {
@@ -1864,14 +1878,18 @@ export class StudioAudioSynthesizer {
           src.onended = null;
           src.stop();
           src.disconnect();
-        } catch { }
+        } catch {
+          /* ignore stop error */
+        }
       });
       this.scheduledExportSources = [];
     }
     if ('speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
-      } catch { }
+      } catch {
+        /* ignore cancel error */
+      }
     }
     this.duckBgm(false);
   }
@@ -1995,14 +2013,14 @@ export class StudioAudioSynthesizer {
         };
 
         source.start(0);
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (myToken === this.playbackToken) {
           this.isFetchingVoice = false;
           this.activeVoiceStartedAt = 0;
           this.activeVoiceDurationSec = 0;
         }
         if (
-          err?.name === 'AbortError' ||
+          (err instanceof Error && err.name === 'AbortError') ||
           abortCtrl.signal.aborted ||
           myToken !== this.playbackToken ||
           this.isMutedState
@@ -2275,13 +2293,20 @@ export class StudioAudioSynthesizer {
           this.bgmGain.gain.cancelScheduledValues(now);
           this.bgmGain.gain.linearRampToValueAtTime(0.0001, now + fadeOutSec);
           setTimeout(() => {
-            try { oldSrc.stop(); oldSrc.disconnect(); } catch {}
+            try {
+              oldSrc.stop();
+              oldSrc.disconnect();
+            } catch {
+              /* ignore stop error */
+            }
           }, Math.round(fadeOutSec * 1000) + 30);
         } else {
           oldSrc.stop();
           oldSrc.disconnect();
         }
-      } catch { }
+      } catch {
+        /* ignore bgm stop error */
+      }
     }
   }
 
@@ -2351,7 +2376,7 @@ export class StudioAudioSynthesizer {
     }, stepDuration * 1000);
   }
 
-  public async preloadSingleSceneVoiceover(scene: any, defaultProfile?: VoiceProfile) {
+  public async preloadSingleSceneVoiceover(scene: StoryboardScene, defaultProfile?: VoiceProfile) {
     if (!this.ctx || !scene?.voiceover?.trim() || scene.customAudioUrl) return;
     const { profile, rate, pitch } = resolveSceneVoiceParams(scene, defaultProfile);
     try {
@@ -2368,10 +2393,12 @@ export class StudioAudioSynthesizer {
       if (!this.sessionLockedEngine && engine) {
         this.sessionLockedEngine = engine;
       }
-    } catch { }
+    } catch {
+      /* ignore preload failure */
+    }
   }
 
-  public async preloadScenesVoiceover(scenes: any[], defaultProfile?: VoiceProfile) {
+  public async preloadScenesVoiceover(scenes: StoryboardScene[], defaultProfile?: VoiceProfile) {
     if (!this.ctx) return;
     for (const scene of scenes) {
       await this.preloadSingleSceneVoiceover(scene, defaultProfile);
@@ -2382,7 +2409,7 @@ export class StudioAudioSynthesizer {
    * Nạp trước và đo chính xác thời lượng thực tế từng phân cảnh trước khi chạy xuất video hoặc đồng bộ timeline.
    */
   public async preloadAndMeasureScenesVoiceover(
-    scenes: any[],
+    scenes: StoryboardScene[],
     defaultProfile?: VoiceProfile,
     onProgress?: (done: number, total: number) => void
   ): Promise<MeasuredSceneVoiceover[]> {
@@ -3643,7 +3670,7 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
   const refAnalysis = opts?.referenceAnalysis || null;
 
   let workingBuffer: AudioBuffer;
-  let engine = 'edge-neural-v2';
+  let engine: string;
 
   if (opts?.directReferenceBlob) {
     // Chế độ 2: Direct Vocal Remaster trực tiếp trên sóng âm giọng thu thật

@@ -411,9 +411,11 @@ export const SynapesIntroOverlay: React.FC<SynapesIntroOverlayProps> = ({
   const progressFillRef = useRef<HTMLDivElement | null>(null);
 
   const onReadyForRevealRef = useRef(onReadyForReveal);
-  onReadyForRevealRef.current = onReadyForReveal;
   const onCompleteRef = useRef(onComplete);
-  onCompleteRef.current = onComplete;
+  useEffect(() => {
+    onReadyForRevealRef.current = onReadyForReveal;
+    onCompleteRef.current = onComplete;
+  });
 
   const completedRef = useRef(false);
   const readySignaledRef = useRef(false);

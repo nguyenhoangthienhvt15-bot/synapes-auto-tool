@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import {
   X, User, Calendar, Mail, Phone, MapPin, Navigation, Compass,
-  FileText, ShieldCheck, CheckCircle2, AlertCircle,
+  ShieldCheck, CheckCircle2, AlertCircle,
   ArrowRight, ArrowLeft, RefreshCw, Check, Sparkles,
-  CreditCard, Layers, Clock, DollarSign, Award, Info, QrCode,
+  CreditCard, Layers, Clock, DollarSign, Award, QrCode,
   Building, PenTool, CheckCircle
 } from 'lucide-react';
 import { UserRegistrationData, ContractCategory, ContractPackage } from '../types';
@@ -141,22 +141,34 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
 
   // Tự động làm sạch dữ liệu và dò kết nối hệ thống ngầm khi mở cửa sổ đăng ký mới
   useEffect(() => {
+    let cancelled = false;
+    const rafId = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (isOpen) {
+        setDraftRegId(`reg_${Date.now()}_${Math.floor(Math.random() * 10000)}`);
+        // Đảm bảo mỗi lần đăng ký mới tuyệt đối không hiện chữ ký khách hàng trước đó ký
+        setSignatureImage('');
+        setTermsAccepted(false);
+        setFormError(null);
+      } else {
+        setSignatureImage('');
+      }
+    });
     if (isOpen) {
-      setDraftRegId(`reg_${Date.now()}_${Math.floor(Math.random() * 10000)}`);
-      // Đảm bảo mỗi lần đăng ký mới tuyệt đối không hiện chữ ký khách hàng trước đó ký
-      setSignatureImage('');
-      setTermsAccepted(false);
-      setFormError(null);
       if (typeof window !== 'undefined') {
         try {
           localStorage.removeItem('synapes_user_signature_latest');
           sessionStorage.removeItem('synapes_user_signature_latest');
-        } catch { }
+        } catch {
+          /* ignore storage error */
+        }
       }
-      discoverWebhookUrlFromSheet().catch(() => { });
-    } else {
-      setSignatureImage('');
+      discoverWebhookUrlFromSheet().catch(() => { /* ignore */ });
     }
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
   }, [isOpen]);
 
   // Đóng bằng phím Esc
@@ -413,14 +425,17 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
       try {
         localStorage.setItem(`synapes_user_signature_${email.trim().toLowerCase()}`, signatureImage);
         localStorage.removeItem('synapes_user_signature_latest');
-      } catch { }
+      } catch {
+        /* ignore storage error */
+      }
     }
 
     try {
       await saveUserRegistration(registrationData);
       setStep(3);
-    } catch (err: any) {
-      setFormError(err?.message || 'Đã có lỗi xảy ra khi gửi hợp đồng.');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Đã có lỗi xảy ra khi gửi hợp đồng.';
+      setFormError(msg || 'Đã có lỗi xảy ra khi gửi hợp đồng.');
     } finally {
       setIsSubmitting(false);
     }
@@ -974,7 +989,7 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-zinc-600">
                   <div>• Đại diện: <b>KS. NGUYỄN HOÀNG THIỆN</b> (Trưởng ban CĐS & TTNT)</div>
-                  <div>• Số CCCD: <b className="font-mono text-zinc-900">{String((import.meta as any).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()}</b></div>
+                  <div>• Số CCCD: <b className="font-mono text-zinc-900">{String((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()}</b></div>
                   <div>• Địa chỉ thường trú: <b>Gò Vấp, TP HCM</b></div>
                   <div>• Hộp thư chính thức: <span className="font-mono">nguyenhoangthien.hvt.15@gmail.com</span></div>
                 </div>
@@ -996,7 +1011,7 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => setActivePolicyTab(item.id as any)}
+                        onClick={() => setActivePolicyTab(item.id as 'features' | 'terms' | 'warranty' | 'dmca' | 'disclaimer')}
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition flex items-center gap-1.5 cursor-pointer ${isActive
                           ? 'bg-zinc-950 text-white shadow-xs'
                           : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200'
@@ -1081,7 +1096,7 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
                       </h4>
                       <p><b>3.1. Thời hạn và giá trị hợp đồng:</b> Có tính <b>VĨNH VIỄN</b> kể từ thời điểm ký kết thành công.</p>
                       <p><b>3.2. Cam kết bảo hành & hỗ trợ:</b> Bên bán cam kết bảo hành và cung cấp giải pháp bảo hành toàn thời gian cho toàn bộ hệ thống phần mềm, khắc phục mọi sự cố kỹ thuật phát sinh 24/7.</p>
-                      <p><b>3.3. Tính chính thống:</b> Hệ thống phần mềm SYNAPES Studio là sản phẩm trí tuệ độc quyền được phát triển chính thống bởi Ban Chuyển đổi số & Trí tuệ nhân tạo, đứng đầu là KS. Nguyễn Hoàng Thiện (CCCD: <b>{String((import.meta as any).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()}</b>, thường trú: <b>Gò Vấp, TP HCM</b>).</p>
+                      <p><b>3.3. Tính chính thống:</b> Hệ thống phần mềm SYNAPES Studio là sản phẩm trí tuệ độc quyền được phát triển chính thống bởi Ban Chuyển đổi số & Trí tuệ nhân tạo, đứng đầu là KS. Nguyễn Hoàng Thiện (CCCD: <b>{String((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()}</b>, thường trú: <b>Gò Vấp, TP HCM</b>).</p>
                     </div>
                   )}
 
@@ -1204,7 +1219,9 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
                           try {
                             localStorage.removeItem('synapes_user_signature_latest');
                             sessionStorage.removeItem('synapes_user_signature_latest');
-                          } catch { }
+                          } catch {
+                            /* ignore storage error */
+                          }
                         }}
                         className="text-zinc-500 hover:text-red-600 text-[11px] font-medium underline cursor-pointer"
                         title="Xóa bỏ chữ ký hiện tại để ký lại từ đầu"
@@ -1294,7 +1311,7 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
                     </div>
                     <div>
                       <div className="text-xs font-bold text-zinc-950">KS. NGUYỄN HOÀNG THIỆN</div>
-                      <div className="text-[10px] font-mono text-zinc-500">CCCD: {String((import.meta as any).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()}</div>
+                      <div className="text-[10px] font-mono text-zinc-500">CCCD: {String((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_PARTY_A_ID_NUMBER || 'Theo hồ sơ pháp lý Bên A').trim()}</div>
                     </div>
                   </div>
                 </div>

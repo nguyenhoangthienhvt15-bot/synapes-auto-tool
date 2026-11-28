@@ -44,11 +44,15 @@ export const Header: React.FC<HeaderProps> = ({
 
   useEffect(() => {
     if (!loginAnimTrigger || loginAnimTrigger <= 0) return;
-    setIsLogoAnimating(false);
-    const raf = requestAnimationFrame(() => setIsLogoAnimating(true));
+    let raf2 = 0;
+    const raf = requestAnimationFrame(() => {
+      setIsLogoAnimating(false);
+      raf2 = requestAnimationFrame(() => setIsLogoAnimating(true));
+    });
     const timer = setTimeout(() => setIsLogoAnimating(false), 6100);
     return () => {
       cancelAnimationFrame(raf);
+      if (raf2) cancelAnimationFrame(raf2);
       clearTimeout(timer);
     };
   }, [loginAnimTrigger]);

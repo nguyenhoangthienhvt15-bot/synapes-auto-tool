@@ -725,10 +725,10 @@ export function renderDragonflyRainSong3dStageToCanvas(
     const t = clockSec * 1.15 + phaseGap;
     const laneOffsetX = dIdx === 0 ? 1.85 : dIdx === 1 ? -1.85 : 0.0;
     const laneOffsetY = dIdx === 0 ? 0.12 : dIdx === 1 ? -0.06 : 0.36;
-    let px = laneOffsetX;
-    let py = altitudeBase + laneOffsetY;
-    let pz = 0;
-    let yaw = 0;
+    let px: number;
+    let py: number;
+    let pz: number;
+    let yaw: number;
 
     if (idx === 0) {
       // Scene 0: Perched hero formation lifting gently off foreground swordgrass/blossoms
@@ -814,11 +814,11 @@ export function renderDragonflyRainSong3dStageToCanvas(
   });
 
   // Dynamic Camera Choreography matching altitude per scene
-  let camX = 0;
-  let camY = 1.75;
-  let camZ = 6.9;
-  let lookX = 0;
-  let lookY = 1.15;
+  let camX: number;
+  let camY: number;
+  let camZ: number;
+  const lookX = 0;
+  let lookY: number;
   let lookZ = -0.5;
 
   if (idx === 0) {

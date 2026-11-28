@@ -30,7 +30,11 @@ interface LocalStitcherClip {
 interface MultiClipStitcherStudioProps {
   project: Project;
   onClose: () => void;
-  onFinishStitching: (finalDurationSec: number, newClipCount: number) => void;
+  onFinishStitching: (
+    finalDurationSec: number,
+    newClipCount: number,
+    updatedPatch?: { videoUrl?: string; storyboard?: StoryboardScene[] }
+  ) => void;
 }
 
 export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = ({
@@ -49,6 +53,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
   }));
 
   const [clips, setClips] = useState<LocalStitcherClip[]>(initialClips);
+  const [stitchedVideoUrl, setStitchedVideoUrl] = useState<string>(project.videoUrl || '');
   const [selectedBgm, setSelectedBgm] = useState<string>('Cyberpunk Ambient Synth (10min Commercial)');
   const [bgmVolume, setBgmVolume] = useState<number>(18);
   const [voiceTrackActive, setVoiceTrackActive] = useState<boolean>(true);
@@ -291,6 +296,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
       }
     };
 
+    let masterVideoUrl = project.videoUrl || '';
     let stitchFeedback = `Đã liên kết ${clips.length} phân cảnh vào Timeline Master.`;
     if (ctx && safeClips.length > 0 && isWebCodecsExportSupported()) {
       try {
@@ -310,8 +316,8 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
         });
         const sizeMbText = (resMp4.byteLength / (1024 * 1024)).toFixed(2);
         if (resMp4.blob) {
-          const masterUrl = URL.createObjectURL(resMp4.blob);
-          project.videoUrl = masterUrl;
+          masterVideoUrl = URL.createObjectURL(resMp4.blob);
+          setStitchedVideoUrl(masterVideoUrl);
         }
         stitchFeedback = `Đã ghép & kết xuất MP4 (${sizeMbText} MB, WebCodecs) cho ${clips.length} phân cảnh.`;
       } catch {
@@ -337,7 +343,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
         }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data?.success && !project.videoUrl.startsWith('blob:')) {
+      if (resp.ok && data?.success && !masterVideoUrl.startsWith('blob:')) {
         stitchFeedback = data.message || stitchFeedback;
       }
     } catch {
@@ -347,11 +353,11 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
     setProcessPercent(100);
     setProcessStep(stitchFeedback);
 
-    project.storyboard = updatedScenes;
-    project.duration = totalDurationSec;
-
     setIsProcessing(false);
-    onFinishStitching(totalDurationSec, clips.length);
+    onFinishStitching(totalDurationSec, clips.length, {
+      ...(masterVideoUrl !== (project.videoUrl || '') ? { videoUrl: masterVideoUrl } : {}),
+      storyboard: updatedScenes,
+    });
     onClose();
   };
 
@@ -416,7 +422,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
 
             <div className="w-full aspect-video bg-zinc-950 rounded-lg overflow-hidden relative border border-black/[0.08] flex items-center justify-center my-3 shadow-inner">
               <video
-                src={project.videoUrl}
+                src={stitchedVideoUrl}
                 poster={project.thumbnailUrl}
                 controls
                 playsInline
@@ -642,7 +648,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
                   value={clip.transition}
                   onChange={(e) => {
                     const next = [...clips];
-                    next[index].transition = e.target.value as any;
+                    next[index].transition = e.target.value as 'cut' | 'fade' | 'dissolve';
                     setClips(next);
                   }}
                   className="bg-transparent text-zinc-600 text-[9px] focus:outline-none font-mono"

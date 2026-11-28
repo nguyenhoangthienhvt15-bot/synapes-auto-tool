@@ -60,14 +60,18 @@ export async function sendSmtpDaemonEmail(subject, textBody, recipient = ALERT_E
         clearTimeout(timeoutId);
         try {
           if (socket) socket.end();
-        } catch {}
+        } catch {
+          // ignore socket close error
+        }
         resolve(result);
       };
 
       const timeoutId = setTimeout(() => {
         try {
           if (socket) socket.destroy();
-        } catch {}
+        } catch {
+          // ignore socket destroy error
+        }
         finish({ success: false, error: 'SMTP Timeout' });
       }, 8000);
 
@@ -128,7 +132,7 @@ export async function sendSmtpDaemonEmail(subject, textBody, recipient = ALERT_E
             socket.write(raw);
             step = 8;
           } else if (step === 8 && line.startsWith('250 ')) {
-            try { socket.write(`QUIT\r\n`); } catch {}
+            try { socket.write(`QUIT\r\n`); } catch { /* ignore QUIT error */ }
             finish({ success: true, method: 'smtp_tls' });
             return;
           }
