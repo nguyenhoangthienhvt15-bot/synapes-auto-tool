@@ -216,10 +216,10 @@ export const Footer: React.FC<FooterProps> = ({ onOpenPolicyModal }) => {
             </span>
           </div>
 
-          {/* Logo SYNAPES EDUCHECK */}
+          {/* Logo SYNAPES AUDIT */}
           <div className="pt-0.5 flex flex-row flex-wrap items-center gap-3">
             <a
-              href="https://synapeseducheck.onrender.com/"
+              href="https://synapes-audit-production.up.railway.app/"
               target="_blank"
               rel="noopener noreferrer"
               title="Truy cập SYNAPES AUDIT"
