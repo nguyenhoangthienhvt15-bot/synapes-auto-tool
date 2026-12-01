@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { AIProviderConfig, AIProviderId, Byok3DEngineProvider, UserAccount } from '../types';
+import { AIProviderConfig, AIProviderId, Byok3DEngineProvider, VideoAiEngineProvider, UserAccount } from '../types';
 import {
   Cpu, Key, CheckCircle2, Sparkles, RefreshCw,
-  ExternalLink, Eye, EyeOff, ShieldCheck, Check, ArrowLeft, Radio, AlertCircle, LogIn, Box
+  ExternalLink, Eye, EyeOff, ShieldCheck, Check, ArrowLeft, Radio, AlertCircle, LogIn, Box, Film
 } from 'lucide-react';
 import {
   discoverModelsFromKey,
@@ -13,6 +13,7 @@ import {
   detectPluginBrand,
   PLUGIN_PRESETS,
   BYOK_3D_ENGINE_PRESETS,
+  VIDEO_AI_ENGINE_PRESETS,
 } from '../services/aiModelDiscoveryService';
 import { ProviderBrandLogo, AiModelDropdown } from './AiProviderDropdown';
 
@@ -33,78 +34,125 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
   onBack,
   initialProvider,
 }) => {
-  const [activeProvider, setActiveProvider] = useState<AIProviderId>(
-    (initialProvider as AIProviderId) || config.activeProvider || config.mode || 'gemini'
-  );
+  const [providerSelection, setProviderSelection] = useState<{
+    sourceInitial?: string;
+    value: AIProviderId;
+  } | null>(null);
+  const activeProvider: AIProviderId =
+    providerSelection && providerSelection.sourceInitial === initialProvider
+      ? providerSelection.value
+      : initialProvider && PROVIDERS.some((p) => p.id === initialProvider)
+        ? (initialProvider as AIProviderId)
+        : config.activeProvider || config.mode || 'gemini';
+  const setActiveProvider = (next: AIProviderId) => {
+    setProviderSelection({ sourceInitial: initialProvider, value: next });
+  };
 
-  // States per provider
-  const [keys, setKeys] = useState<Record<string, string>>({
-    gemini: config.gemini?.apiKey || '',
-    openai: config.openai?.apiKey || '',
-    claude: config.claude?.apiKey || '',
-    deepseek: config.deepseek?.apiKey || '',
-    grok: config.grok?.apiKey || '',
-    plugin: config.plugin?.apiToken || '',
+  type SettingsFormDraft = {
+    keys: Record<string, string>;
+    models: Record<string, string>;
+    endpoints: Record<string, string>;
+    threeDProvider: Byok3DEngineProvider;
+    threeDApiKey: string;
+    threeDWorkerUrl: string;
+    threeDModelId: string;
+    videoAiProvider: VideoAiEngineProvider;
+    videoAiApiKey: string;
+    videoAiWorkerUrl: string;
+    videoAiModelId: string;
+    pluginInputMapping: string;
+    pluginOutputMapping: string;
+  };
+  const buildDraftFromConfig = (cfg: AIProviderConfig): SettingsFormDraft => ({
+    keys: {
+      gemini: cfg.gemini?.apiKey || '',
+      openai: cfg.openai?.apiKey || '',
+      claude: cfg.claude?.apiKey || '',
+      deepseek: cfg.deepseek?.apiKey || '',
+      grok: cfg.grok?.apiKey || '',
+      plugin: cfg.plugin?.apiToken || '',
+    },
+    models: {
+      gemini: cfg.gemini?.model || 'gemini-2.5-flash',
+      openai: cfg.openai?.model || 'gpt-4o',
+      claude: cfg.claude?.model || 'claude-3-7-sonnet-20250219',
+      deepseek: cfg.deepseek?.model || 'deepseek-chat',
+      grok: cfg.grok?.model || 'grok-2',
+      plugin: cfg.plugin?.name || cfg.plugin?.model || 'kling-v1.5',
+    },
+    endpoints: {
+      gemini: 'https://generativelanguage.googleapis.com/v1beta',
+      openai: cfg.openai?.endpointUrl || 'https://api.openai.com/v1',
+      claude: cfg.claude?.endpointUrl || 'https://api.anthropic.com/v1',
+      deepseek: cfg.deepseek?.endpointUrl || 'https://api.deepseek.com/v1',
+      grok: cfg.grok?.endpointUrl || 'https://api.x.ai/v1',
+      plugin: cfg.plugin?.endpointUrl || 'https://api.klingai.com/v1/videos/text2video',
+    },
+    threeDProvider: cfg.threeDEngine?.provider || 'huggingface-zerogpu',
+    threeDApiKey: cfg.threeDEngine?.apiKey || '',
+    threeDWorkerUrl: cfg.threeDEngine?.workerUrl || '',
+    threeDModelId: cfg.threeDEngine?.modelId || 'tencent/Hunyuan3D-2mv',
+    videoAiProvider: cfg.videoAiEngine?.provider || 'zhipu-cogvideox',
+    videoAiApiKey: cfg.videoAiEngine?.apiKey || '',
+    videoAiWorkerUrl: cfg.videoAiEngine?.workerUrl || '',
+    videoAiModelId: cfg.videoAiEngine?.modelId || 'cogvideox-flash',
+    pluginInputMapping:
+      cfg.plugin?.inputMapping ||
+      '{\n  "prompt": "{{prompt}}",\n  "aspect_ratio": "{{aspect_ratio}}",\n  "duration": 5\n}',
+    pluginOutputMapping: cfg.plugin?.outputMapping || 'video_url',
   });
+  const [formDraftState, setFormDraftState] = useState<{
+    baseConfig: AIProviderConfig;
+    draft: SettingsFormDraft;
+  } | null>(null);
+  const currentDraft =
+    formDraftState && formDraftState.baseConfig === config
+      ? formDraftState.draft
+      : buildDraftFromConfig(config);
+  const updateDraft = (patchFn: (prev: SettingsFormDraft) => SettingsFormDraft) => {
+    setFormDraftState((prev) => {
+      const base = prev && prev.baseConfig === config ? prev.draft : buildDraftFromConfig(config);
+      return { baseConfig: config, draft: patchFn(base) };
+    });
+  };
+  const keys = currentDraft.keys;
+  const setKeys = (updater: React.SetStateAction<Record<string, string>>) =>
+    updateDraft((d) => ({ ...d, keys: typeof updater === 'function' ? updater(d.keys) : updater }));
 
-  const [models, setModels] = useState<Record<string, string>>({
-    gemini: config.gemini?.model || 'gemini-2.5-flash',
-    openai: config.openai?.model || 'gpt-4o',
-    claude: config.claude?.model || 'claude-3-7-sonnet-20250219',
-    deepseek: config.deepseek?.model || 'deepseek-chat',
-    grok: config.grok?.model || 'grok-2',
-    plugin: config.plugin?.name || 'kling-v1.5',
-  });
+  const models = currentDraft.models;
+  const setModels = (updater: React.SetStateAction<Record<string, string>>) =>
+    updateDraft((d) => ({ ...d, models: typeof updater === 'function' ? updater(d.models) : updater }));
 
-  const [endpoints, setEndpoints] = useState<Record<string, string>>({
-    gemini: 'https://generativelanguage.googleapis.com/v1beta',
-    openai: config.openai?.endpointUrl || 'https://api.openai.com/v1',
-    claude: config.claude?.endpointUrl || 'https://api.anthropic.com/v1',
-    deepseek: config.deepseek?.endpointUrl || 'https://api.deepseek.com/v1',
-    grok: config.grok?.endpointUrl || 'https://api.x.ai/v1',
-    plugin: config.plugin?.endpointUrl || 'https://api.klingai.com/v1/videos/text2video',
-  });
+  const endpoints = currentDraft.endpoints;
+  const setEndpoints = (updater: React.SetStateAction<Record<string, string>>) =>
+    updateDraft((d) => ({ ...d, endpoints: typeof updater === 'function' ? updater(d.endpoints) : updater }));
 
   const [showKey, setShowKey] = useState<Record<string, boolean>>({});
   const [testResult, setTestResult] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState(false);
 
-  // BYOK 3D Mesh & Auto-Rig Engine config (Ngày 1)
-  const [threeDProvider, setThreeDProvider] = useState<Byok3DEngineProvider>(
-    config.threeDEngine?.provider || 'huggingface-zerogpu'
-  );
-  const [threeDApiKey, setThreeDApiKey] = useState<string>(config.threeDEngine?.apiKey || '');
-  const [threeDWorkerUrl, setThreeDWorkerUrl] = useState<string>(config.threeDEngine?.workerUrl || '');
-  const [threeDModelId, setThreeDModelId] = useState<string>(
-    config.threeDEngine?.modelId || 'tencent/Hunyuan3D-2mv'
-  );
+  const threeDProvider = currentDraft.threeDProvider;
+  const setThreeDProvider = (v: Byok3DEngineProvider) => updateDraft((d) => ({ ...d, threeDProvider: v }));
+  const threeDApiKey = currentDraft.threeDApiKey;
+  const setThreeDApiKey = (v: string) => updateDraft((d) => ({ ...d, threeDApiKey: v }));
+  const threeDWorkerUrl = currentDraft.threeDWorkerUrl;
+  const setThreeDWorkerUrl = (v: string) => updateDraft((d) => ({ ...d, threeDWorkerUrl: v }));
+  const threeDModelId = currentDraft.threeDModelId;
+  const setThreeDModelId = (v: string) => updateDraft((d) => ({ ...d, threeDModelId: v }));
 
-  const [prevConfig, setPrevConfig] = useState(config);
-  if (config !== prevConfig) {
-    setPrevConfig(config);
-    setKeys({
-      gemini: config.gemini?.apiKey || '',
-      openai: config.openai?.apiKey || '',
-      claude: config.claude?.apiKey || '',
-      deepseek: config.deepseek?.apiKey || '',
-      grok: config.grok?.apiKey || '',
-      plugin: config.plugin?.apiToken || '',
-    });
-    if (config.threeDEngine) {
-      setThreeDProvider(config.threeDEngine.provider || 'huggingface-zerogpu');
-      setThreeDApiKey(config.threeDEngine.apiKey || '');
-      setThreeDWorkerUrl(config.threeDEngine.workerUrl || '');
-      setThreeDModelId(config.threeDEngine.modelId || 'tencent/Hunyuan3D-2mv');
-    }
-  }
+  const videoAiProvider = currentDraft.videoAiProvider;
+  const setVideoAiProvider = (v: VideoAiEngineProvider) => updateDraft((d) => ({ ...d, videoAiProvider: v }));
+  const videoAiApiKey = currentDraft.videoAiApiKey;
+  const setVideoAiApiKey = (v: string) => updateDraft((d) => ({ ...d, videoAiApiKey: v }));
+  const videoAiWorkerUrl = currentDraft.videoAiWorkerUrl;
+  const setVideoAiWorkerUrl = (v: string) => updateDraft((d) => ({ ...d, videoAiWorkerUrl: v }));
+  const videoAiModelId = currentDraft.videoAiModelId;
+  const setVideoAiModelId = (v: string) => updateDraft((d) => ({ ...d, videoAiModelId: v }));
 
-  const [prevInitialProvider, setPrevInitialProvider] = useState(initialProvider);
-  if (initialProvider !== prevInitialProvider) {
-    setPrevInitialProvider(initialProvider);
-    if (initialProvider && PROVIDERS.some((p) => p.id === initialProvider)) {
-      setActiveProvider(initialProvider as AIProviderId);
-    }
-  }
+  const pluginInputMapping = currentDraft.pluginInputMapping;
+  const setPluginInputMapping = (v: string) => updateDraft((d) => ({ ...d, pluginInputMapping: v }));
+  const pluginOutputMapping = currentDraft.pluginOutputMapping;
+  const setPluginOutputMapping = (v: string) => updateDraft((d) => ({ ...d, pluginOutputMapping: v }));
 
   const toggleShowKey = (provId: string) => {
     setShowKey((prev) => ({
@@ -152,7 +200,13 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     isAuto: boolean = false
   ): Promise<{ success: boolean; message: string }> => {
     const keyToUse = (customKey !== undefined ? customKey : keys[provId])?.trim();
-    if (!keyToUse) {
+    const pluginEndpoint = (endpoints.plugin || '').trim();
+    const canProbeKeylessPlugin =
+      provId === 'plugin' &&
+      /^https:\/\//i.test(pluginEndpoint) &&
+      !pluginEndpoint.includes('your-custom-api.com') &&
+      !pluginEndpoint.includes('your-comfyui-worker.trycloudflare.com');
+    if (!keyToUse && !canProbeKeylessPlugin) {
       const msg = `Vui lòng nhập API Key của ${PROVIDERS.find((p) => p.id === provId)?.name || provId} trước khi đọc Models.`;
       if (!isAuto) {
         setDiscoveryStatus((prev) => ({
@@ -221,8 +275,11 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
             grok: { apiKey: nextKeys.grok.trim(), model: nextModels.grok, endpointUrl: endpoints.grok.trim() },
             plugin: {
               ...config.plugin,
+              name: nextModels.plugin,
               endpointUrl: resolvedPluginEndpoint.trim(),
               apiToken: nextKeys.plugin.trim(),
+              inputMapping: pluginInputMapping,
+              outputMapping: pluginOutputMapping,
             },
             threeDEngine: {
               provider: threeDProvider,
@@ -230,6 +287,14 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
               workerUrl: threeDWorkerUrl.trim(),
               modelId: threeDModelId,
               verifiedAt: config.threeDEngine?.verifiedAt,
+            },
+            videoAiEngine: {
+              provider: videoAiProvider,
+              apiKey: videoAiApiKey.trim(),
+              workerUrl: videoAiWorkerUrl.trim(),
+              modelId: videoAiModelId,
+              durationSec: config.videoAiEngine?.durationSec || 5,
+              verifiedAt: config.videoAiEngine?.verifiedAt,
             },
           });
         }
@@ -366,6 +431,8 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
         apiToken: keys.plugin.trim(),
         endpointUrl: endpoints.plugin.trim(),
         name: models.plugin,
+        inputMapping: pluginInputMapping,
+        outputMapping: pluginOutputMapping,
       },
       threeDEngine: {
         provider: threeDProvider,
@@ -373,6 +440,14 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
         workerUrl: threeDWorkerUrl.trim(),
         modelId: threeDModelId,
         verifiedAt: new Date().toISOString(),
+      },
+      videoAiEngine: {
+        provider: videoAiProvider,
+        apiKey: videoAiApiKey.trim(),
+        workerUrl: videoAiWorkerUrl.trim(),
+        modelId: videoAiModelId,
+        durationSec: config.videoAiEngine?.durationSec || 5,
+        verifiedAt: config.videoAiEngine?.verifiedAt,
       },
     };
 
@@ -392,6 +467,14 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
         workerUrl: threeDWorkerUrl.trim(),
         modelId: threeDModelId,
         verifiedAt: config.threeDEngine?.verifiedAt,
+      },
+      videoAiEngine: {
+        provider: videoAiProvider,
+        apiKey: videoAiApiKey.trim(),
+        workerUrl: videoAiWorkerUrl.trim(),
+        modelId: videoAiModelId,
+        durationSec: config.videoAiEngine?.durationSec || 5,
+        verifiedAt: config.videoAiEngine?.verifiedAt,
       },
     };
     onUpdateConfig(updated);
@@ -421,9 +504,38 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     setTimeout(() => setTestResult(null), 4000);
   };
 
+  const handleSaveVideoAiEngineOnly = () => {
+    if (!currentUser || !currentUser.isLoggedIn) {
+      setTestResult('⚠️ Bạn cần đăng nhập tài khoản Studio để lưu cấu hình Động cơ Sinh Video AI.');
+      if (onOpenLogin) onOpenLogin();
+      return;
+    }
+    const updated: AIProviderConfig = {
+      ...config,
+      videoAiEngine: {
+        provider: videoAiProvider,
+        apiKey: videoAiApiKey.trim(),
+        workerUrl: videoAiWorkerUrl.trim(),
+        modelId: videoAiModelId,
+        durationSec: config.videoAiEngine?.durationSec || 5,
+        verifiedAt: new Date().toISOString(),
+      },
+    };
+    onUpdateConfig(updated);
+    const activeVideoPreset = VIDEO_AI_ENGINE_PRESETS.find((p) => p.id === videoAiProvider);
+    setTestResult(`✓ Đã lưu cấu hình Động cơ Sinh Video AI [${activeVideoPreset?.name || videoAiProvider}].`);
+    setTimeout(() => setTestResult(null), 4000);
+  };
+
   const handleTestConnection = async () => {
-    const key = keys[activeProvider]?.trim();
-    if (!key) {
+    const key = keys[activeProvider]?.trim() || '';
+    const pluginEndpoint = (endpoints.plugin || '').trim();
+    const canTestKeylessPlugin =
+      activeProvider === 'plugin' &&
+      /^https:\/\//i.test(pluginEndpoint) &&
+      !pluginEndpoint.includes('your-custom-api.com') &&
+      !pluginEndpoint.includes('your-comfyui-worker.trycloudflare.com');
+    if (!key && !canTestKeylessPlugin) {
       setTestResult(`⚠️ Vui lòng nhập API Key cho ${currentMeta.name} trước khi kiểm tra.`);
       return;
     }
@@ -654,7 +766,15 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={() => handleDiscoverModels(activeProvider, keys[activeProvider], false)}
-                  disabled={isDiscovering || !keys[activeProvider]?.trim()}
+                  disabled={
+                    isDiscovering ||
+                    (!keys[activeProvider]?.trim() &&
+                      !(
+                        activeProvider === 'plugin' &&
+                        /^https:\/\//i.test(endpoints.plugin || '') &&
+                        !(endpoints.plugin || '').includes('your-custom-api.com')
+                      ))
+                  }
                   className="text-[11px] text-indigo-600 hover:text-indigo-800 disabled:text-zinc-400 flex items-center gap-1 cursor-pointer font-semibold transition"
                   title="Gửi yêu cầu API để đọc và cập nhật danh sách các mô hình AI mới nhất được cung cấp trong Key này"
                 >
@@ -688,7 +808,13 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
               <Key className="w-3.5 h-3.5 absolute left-3 top-2.5 text-zinc-400" />
               <input
                 type={showKey[activeProvider] ? 'text' : 'password'}
-                required
+                required={
+                  !(
+                    activeProvider === 'plugin' &&
+                    /^https:\/\//i.test(endpoints.plugin || '') &&
+                    !(endpoints.plugin || '').includes('your-custom-api.com')
+                  )
+                }
                 value={keys[activeProvider] || ''}
                 onChange={(e) =>
                   setKeys((prev) => ({ ...prev, [activeProvider]: e.target.value }))
@@ -898,6 +1024,8 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                         onClick={() => {
                           setEndpoints(prev => ({ ...prev, plugin: preset.endpointUrl }));
                           setModels(prev => ({ ...prev, plugin: preset.defaultModel }));
+                          setPluginInputMapping(preset.inputMapping);
+                          setPluginOutputMapping(preset.outputMapping);
                         }}
                         className={`p-2 rounded-lg border text-left transition cursor-pointer flex items-center gap-2 ${
                           isPresetActive
@@ -923,7 +1051,8 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                     <label className="text-zinc-500 text-[11px] block mb-0.5">Input Mapping (Gửi đi)</label>
                     <textarea
                       rows={3}
-                      defaultValue={config.plugin?.inputMapping}
+                      value={pluginInputMapping}
+                      onChange={(e) => setPluginInputMapping(e.target.value)}
                       className="w-full bg-white border border-black/10 rounded-lg p-2 text-[11px] font-mono text-zinc-800 focus:outline-none"
                     />
                   </div>
@@ -931,7 +1060,8 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                     <label className="text-zinc-500 text-[11px] block mb-0.5">Output Mapping (Đường dẫn video trả về)</label>
                     <textarea
                       rows={3}
-                      defaultValue={config.plugin?.outputMapping}
+                      value={pluginOutputMapping}
+                      onChange={(e) => setPluginOutputMapping(e.target.value)}
                       className="w-full bg-white border border-black/10 rounded-lg p-2 text-[11px] font-mono text-zinc-800 focus:outline-none"
                     />
                   </div>
@@ -1080,6 +1210,212 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
             })()}
           </div>
 
+          {/* Động cơ Sinh Video AI Chuyển Động Thực (3 Tầng: Miễn Phí -> Hybrid Web -> BYOK) */}
+          <div className="p-4 rounded-xl bg-zinc-50/95 border border-black/[0.09] space-y-3.5 shadow-2xs" data-testid="video-ai-settings-panel">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/5 pb-2.5">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-lg bg-[#141413] text-white flex items-center justify-center flex-shrink-0">
+                  <Film className="w-4 h-4 text-emerald-400" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-zinc-950 flex flex-wrap items-center gap-1.5">
+                    <span>Động cơ Sinh Video AI Chuyển Động Thực (3 Tầng: Miễn Phí → Hybrid Web → BYOK)</span>
+                    <span className="px-1.5 py-0.2 rounded text-[9px] font-mono font-bold bg-emerald-700 text-white tracking-wider">
+                      3-TIER I2V/T2V
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    Biến ảnh phân cảnh thành video nhân vật chuyển động thật (Zhipu $0 / WaveSpeed $1 / SiliconFlow $1 / ComfyUI Kaggle / fal.ai / Veo / Runway / Kling)
+                  </div>
+                </div>
+              </div>
+              <span
+                className={`text-[10px] font-mono px-2 py-0.5 rounded border font-semibold ${
+                  videoAiApiKey.trim().length >= 8 || videoAiWorkerUrl.trim().startsWith('https://')
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                {videoAiApiKey.trim().length >= 8 || videoAiWorkerUrl.trim().startsWith('https://')
+                  ? 'Video AI Sẵn Sàng ✓'
+                  : 'Chưa gắn Key / Đang sẵn Hybrid Web 0đ'}
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[10px] font-mono font-bold text-emerald-800 uppercase tracking-wider">
+                Tầng 1 — API Miễn Phí / Credit Dùng Thử (Không Cần Thẻ Tín Dụng)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                {VIDEO_AI_ENGINE_PRESETS.filter((p) => p.tier === 1).map((preset) => {
+                  const isSel = videoAiProvider === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        setVideoAiProvider(preset.id);
+                        setVideoAiModelId(preset.defaultModel);
+                      }}
+                      className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
+                        isSel
+                          ? 'bg-white border-zinc-900 ring-2 ring-zinc-900/15 shadow-xs'
+                          : 'bg-white/75 hover:bg-white border-black/[0.08]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-bold text-zinc-950 truncate">
+                          {preset.name.split(' (')[0]}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-mono font-bold flex-shrink-0">
+                          {preset.freeBadge}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-zinc-500 truncate mt-0.5 font-mono">{preset.defaultModel}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <div className="text-[10px] font-mono font-bold text-zinc-500 uppercase tracking-wider">
+                Tầng 3 — BYOK Thương Mại (fal.ai / Google Veo Paid / Runway / Kling Chính Chủ)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                {VIDEO_AI_ENGINE_PRESETS.filter((p) => p.tier === 3).map((preset) => {
+                  const isSel = videoAiProvider === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        setVideoAiProvider(preset.id);
+                        setVideoAiModelId(preset.defaultModel);
+                      }}
+                      className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
+                        isSel
+                          ? 'bg-white border-zinc-900 ring-2 ring-zinc-900/15 shadow-xs'
+                          : 'bg-white/75 hover:bg-white border-black/[0.08]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-bold text-zinc-950 truncate">
+                          {preset.name.split(' (')[0]}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-200/80 text-zinc-700 text-[9px] font-mono font-bold flex-shrink-0">
+                          {preset.freeBadge}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-zinc-500 truncate mt-0.5 font-mono">{preset.defaultModel}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {(() => {
+              const activeVidPreset =
+                VIDEO_AI_ENGINE_PRESETS.find((p) => p.id === videoAiProvider) || VIDEO_AI_ENGINE_PRESETS[0];
+              return (
+                <div className="space-y-2.5 pt-1">
+                  <div className="text-[11px] text-zinc-600 bg-white px-3 py-2 rounded-lg border border-black/[0.06] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>{activeVidPreset.name}:</strong> {activeVidPreset.freeDetail} — {activeVidPreset.description}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                    <div className="md:col-span-4 space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-700 block">
+                        Model Sinh Video AI
+                      </label>
+                      <select
+                        value={videoAiModelId}
+                        onChange={(e) => setVideoAiModelId(e.target.value)}
+                        className="w-full bg-white border border-black/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                      >
+                        {activeVidPreset.models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.tag})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {activeVidPreset.requiresWorkerUrl ? (
+                      <div className="md:col-span-5 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] font-medium text-zinc-700">
+                            ComfyUI Worker HTTPS URL *
+                          </label>
+                          <a
+                            href={activeVidPreset.consoleUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[10px] text-indigo-600 hover:underline inline-flex items-center gap-0.5 font-mono"
+                          >
+                            <span>Kaggle GPU</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                        </div>
+                        <input
+                          type="url"
+                          value={videoAiWorkerUrl}
+                          onChange={(e) => setVideoAiWorkerUrl(e.target.value)}
+                          placeholder={activeVidPreset.defaultEndpoint}
+                          className="w-full bg-white border border-black/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                        />
+                      </div>
+                    ) : (
+                      <div className="md:col-span-5 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] font-medium text-zinc-700">
+                            {activeVidPreset.id === 'kling-official'
+                              ? 'Kling AccessKey:SecretKey *'
+                              : `API Key (${activeVidPreset.name.split(' (')[0]}) *`}
+                          </label>
+                          <a
+                            href={activeVidPreset.consoleUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[10px] text-indigo-600 hover:underline inline-flex items-center gap-0.5 font-mono"
+                          >
+                            <span>Lấy Key</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                        </div>
+                        <input
+                          type="password"
+                          value={videoAiApiKey}
+                          onChange={(e) => setVideoAiApiKey(e.target.value)}
+                          placeholder={activeVidPreset.keyPlaceholder}
+                          className="w-full bg-white border border-black/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                        />
+                      </div>
+                    )}
+
+                    <div className="md:col-span-3 flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSaveVideoAiEngineOnly}
+                        className="w-full px-3 py-1.5 rounded-lg bg-[#141413] hover:bg-black text-white text-xs font-semibold transition cursor-pointer shadow-2xs"
+                      >
+                        Lưu Động cơ Video AI
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="p-2.5 rounded-lg bg-emerald-50/70 border border-emerald-200/80 text-[11px] text-emerald-950 flex items-start gap-2">
+              <Sparkles className="w-4 h-4 text-emerald-700 flex-shrink-0 mt-0.5" />
+              <div>
+                <strong>Tầng 2 — Hybrid Gói AI Web (0đ phí API):</strong> Nếu bạn dùng sẵn gói <em>Google AI Pro (Flow/Veo), ChatGPT Plus (Sora), hoặc credit miễn phí hàng ngày trên Kling / PixVerse / Hailuo Web</em>, bạn <strong>không cần nhập Key ở đây</strong> — hãy mở ngay tab <strong>"Gói AI Web Hybrid"</strong> bên trong trang biên tập dự án để copy Motion Prompt 1 chạm và kéo-thả clip MP4 vào từng cảnh.
+              </div>
+            </div>
+          </div>
+
           {/* Cẩm nang hướng dẫn chi tiết lấy API Key cho mọi nhà cung cấp AI */}
           <div className="p-4 rounded-xl bg-zinc-50/90 border border-black/[0.08] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/5 pb-2">
@@ -1098,7 +1434,7 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                     name: 'Google Gemini API',
                     url: 'https://aistudio.google.com/apikey',
                     prefix: 'AIzaSy... / AQ....',
-                    steps: 'Mở Google AI Studio -> Get API Key -> Dán Key (định dạng AIzaSy... hoặc AQ....) -> Quét tự động Gemini 3.8 Flash, 3.1 Pro & Native TTS.',
+                    steps: 'Mở Google AI Studio -> Get API Key -> Dán Key (định dạng AIzaSy... hoặc AQ....) -> Quét tự động Gemini 2.5 Flash, 2.5 Pro & Native TTS.',
                   },
                   {
                     name: 'OpenAI GPT & Audio',

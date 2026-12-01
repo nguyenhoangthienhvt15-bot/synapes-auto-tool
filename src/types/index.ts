@@ -167,6 +167,9 @@ export interface StoryboardScene {
   speakerAvatarUrl?: string;
   cameraAngle?: CameraDialogueAngle;
   dialogueLines?: DialogueLine[];
+  videoJobId?: string;
+  videoJobStatus?: 'idle' | 'queued' | 'processing' | 'rate_limited' | 'completed' | 'failed';
+  videoProvider?: string;
 }
 
 export interface ProjectMetadata {
@@ -410,6 +413,7 @@ export interface AIProviderConfig {
     timeoutSeconds: number;
   };
   threeDEngine?: Byok3DEngineConfig;
+  videoAiEngine?: VideoAiEngineConfig;
 }
 
 export interface DeconstructedScene {
@@ -637,6 +641,29 @@ export type Byok3DEngineProvider =
   | 'tripo3d-api'
   | 'meshy-api'
   | 'fal-ai';
+
+export type VideoAiEngineProvider =
+  | 'zhipu-cogvideox'
+  | 'wavespeed'
+  | 'siliconflow'
+  | 'comfyui-kaggle-gpu'
+  | 'fal-ai'
+  | 'google-veo'
+  | 'runway'
+  | 'kling-official'
+  | 'custom-plugin-url';
+
+export interface VideoAiEngineConfig {
+  provider: VideoAiEngineProvider;
+  apiKey: string;
+  workerUrl?: string;
+  endpointUrl?: string;
+  inputMapping?: string;
+  outputMapping?: string;
+  modelId: string;
+  durationSec?: number;
+  verifiedAt?: string;
+}
 
 export interface MultiViewReferenceImage {
   id: string;

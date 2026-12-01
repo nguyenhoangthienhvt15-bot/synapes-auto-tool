@@ -1095,11 +1095,20 @@ function generateCodeAndPassword(ss, fullName, dobRaw, row, batchCtx) {
   var baseCode = "SNP_" + yymmdd + dobParsed.ddmm;
   var code = ensureUniqueUserCode(ss, baseCode, row, fullName, batchCtx);
 
-  var randomDigits = Math.floor(100 + Math.random() * 900);
+  var seedBytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    Utilities.getUuid() + ":" + now.getTime() + ":" + String(Math.random()) + ":" + code,
+    Utilities.Charset.UTF_8
+  );
+  var uByte = function (idx) {
+    return (seedBytes[idx % seedBytes.length] + 256) % 256;
+  };
+  var digitsRaw = ((uByte(0) << 16) | (uByte(1) << 8) | uByte(2)) % 9000;
+  var randomDigits = String(1000 + digitsRaw);
   var chars = "ABCDEFGHJKLMNPQRSTUVWXYZ";
   var randomLetters = "";
-  for (var c = 0; c < 3; c++) {
-    randomLetters += chars.charAt(Math.floor(Math.random() * chars.length));
+  for (var c = 0; c < 4; c++) {
+    randomLetters += chars.charAt(uByte(4 + c) % chars.length);
   }
   var password = "SNP_" + randomDigits + randomLetters;
 
@@ -1331,8 +1340,10 @@ function processFirstApproval(sheet, row, canSendMail, batchCtx) {
     sheet.getRange(row, 17).setFontWeight("bold").setHorizontalAlignment("center").setFontColor(isCustomPass ? "#15803d" : "#b91c1c");
     sheet.getRange(row, 19).setFontColor("#15803d").setFontWeight("bold");
     syncAccountToMainSheet(code, fullName, email, password, phone, address, false, ctx);
-    if (!ctx.quietToast) {
+    if (!ctx.batchMode) {
       syncAuthDirectoryToWebApp(ss, "first_approval_full");
+    }
+    if (!ctx.quietToast) {
       ss.toast("✅ Đã cấp mã " + code + " và gửi Gmail kích hoạt tới " + email, "🚀 SYNAPES Studio", 6);
     }
     return true;
@@ -1460,8 +1471,10 @@ function processFinalHandoverApproval(sheet, row, canSendMail, batchCtx) {
     sheet.getRange(row, 17).setFontWeight("bold").setHorizontalAlignment("center").setFontColor(isCustomPass ? "#15803d" : "#b91c1c");
     sheet.getRange(row, 19).setFontColor("#15803d").setFontWeight("bold");
     syncAccountToMainSheet(code, fullName, email, password, phone, address, false, ctx);
-    if (!ctx.quietToast) {
+    if (!ctx.batchMode) {
       syncAuthDirectoryToWebApp(ss, "final_handover_approval");
+    }
+    if (!ctx.quietToast) {
       ss.toast("✅ Đã bàn giao hệ thống và gửi tài khoản mã " + code + " kèm HĐ hoàn chỉnh tới " + email, "🚀 SYNAPES Studio", 6);
     }
     return true;
@@ -3442,20 +3455,42 @@ function collectSheetAuthDirectory(ss) {
   return list;
 }
 
+function markPendingAuthSyncRetry_(triggerSource) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(
+      "PENDING_AUTH_SYNC",
+      JSON.stringify({ triggerSource: triggerSource || "retry", failedAt: new Date().toISOString() })
+    );
+  } catch (eProp) { }
+}
+
+function clearPendingAuthSyncRetry_() {
+  try {
+    PropertiesService.getScriptProperties().deleteProperty("PENDING_AUTH_SYNC");
+  } catch (eProp) { }
+}
+
 function syncAuthDirectoryToWebApp(ss, triggerSource) {
   try {
     var accounts = collectSheetAuthDirectory(ss);
     if (!accounts || accounts.length === 0) return false;
     var secret = "";
+    var backendBaseUrl = "https://synapes-auto-tool-web-service.onrender.com";
     try {
-      secret = String(PropertiesService.getScriptProperties().getProperty("SYNAPES_SYNC_SECRET") || "").trim();
+      var props = PropertiesService.getScriptProperties();
+      secret = String(props.getProperty("SYNAPES_SYNC_SECRET") || "").trim();
+      var customBase = String(props.getProperty("SYNAPES_BACKEND_URL") || "").trim().replace(/\/+$/, "");
+      if (customBase && customBase.indexOf("https://") === 0) {
+        backendBaseUrl = customBase;
+      }
     } catch (eProp) { }
     if (!secret || secret.length < 16) {
       Logger.log("syncAuthDirectoryToWebApp skipped: Missing SYNAPES_SYNC_SECRET in ScriptProperties.");
+      markPendingAuthSyncRetry_(triggerSource);
       return false;
     }
 
-    var res = UrlFetchApp.fetch("https://synapes-auto-tool-web-service.onrender.com/api/auth/sheet-sync", {
+    var res = UrlFetchApp.fetch(backendBaseUrl + "/api/auth/sheet-sync", {
       method: "post",
       contentType: "application/json",
       headers: {
@@ -3469,9 +3504,17 @@ function syncAuthDirectoryToWebApp(ss, triggerSource) {
       muteHttpExceptions: true,
       validateHttpsCertificates: true
     });
-    return res.getResponseCode() >= 200 && res.getResponseCode() < 300;
+    var ok = res.getResponseCode() >= 200 && res.getResponseCode() < 300;
+    if (ok) {
+      clearPendingAuthSyncRetry_();
+    } else {
+      Logger.log("syncAuthDirectoryToWebApp HTTP " + res.getResponseCode() + ": " + res.getContentText());
+      markPendingAuthSyncRetry_(triggerSource);
+    }
+    return ok;
   } catch (err) {
     Logger.log("syncAuthDirectoryToWebApp error: " + err);
+    markPendingAuthSyncRetry_(triggerSource);
     return false;
   }
 }
@@ -3504,7 +3547,8 @@ function handleVerifyLoginWebhook(ss, payload) {
             code: acc.code,
             name: acc.clientName,
             email: acc.registeredGmail,
-            isDefaultPassword: Boolean(acc.isDefaultPassword)
+            isDefaultPassword: Boolean(acc.isDefaultPassword),
+            phoneVerifyHash: acc.phoneVerifyHash || ""
           }
         };
       }
@@ -3632,7 +3676,11 @@ function runCloudKeepAliveAndBackgroundCron() {
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     syncPendingFormBridgeResponses();
-    syncAuthDirectoryToWebApp(ss, "cron_keepalive");
+    var pendingSyncRaw = "";
+    try {
+      pendingSyncRaw = String(PropertiesService.getScriptProperties().getProperty("PENDING_AUTH_SYNC") || "");
+    } catch (eProp) { }
+    syncAuthDirectoryToWebApp(ss, pendingSyncRaw ? "cron_retry_pending_sync" : "cron_keepalive");
   } catch (e) {
     Logger.log("runCloudKeepAliveAndBackgroundCron bridge sync error: " + e);
   }

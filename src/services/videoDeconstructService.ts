@@ -1,4 +1,5 @@
 import { VideoDnaBlueprint, ClonedVideoProject, AIProviderConfig } from '../types';
+import { getAuthHeaders } from './userProfileService';
 
 /**
  * ==============================================================================
@@ -118,7 +119,8 @@ export async function deconstructVideoDna(options: {
   try {
     const res = await fetch('/api/video-deconstruct', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify({
         videoUrl,
         videoData,
@@ -262,10 +264,10 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT ĐỐI TƯỢNG JSON (KHÔNG KÈM TEXT GIẢI
       }
 
       const res = await fetch(
-        `${geminiEndpoint}/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+        `${geminiEndpoint}/models/${encodeURIComponent(geminiModel)}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey },
           body: JSON.stringify({
             contents: contentsPayload,
             generationConfig: {
@@ -373,7 +375,8 @@ TRẢ VỀ ĐỐI TƯỢNG JSON DUY NHẤT:
   try {
     const backendRes = await fetch('/api/video-clone-synthesize', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify({
         dna,
         newTopic,
@@ -399,10 +402,10 @@ TRẢ VỀ ĐỐI TƯỢNG JSON DUY NHẤT:
     try {
       if (activeProvider === 'gemini') {
         const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
             body: JSON.stringify({
               contents: [{ parts: [{ text: prompt }] }],
               generationConfig: { responseMimeType: 'application/json' },

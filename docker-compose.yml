@@ -57,11 +57,19 @@ services:
     environment:
       NODE_ENV: production
       PORT: ${PORT:-10000}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:4173,http://127.0.0.1:4173}
       REDIS_URL: redis://redis:6379/0
       SWARM_AGENT_URL: http://swarm-orchestrator:8000
       LITELLM_GATEWAY_URL: http://litellm:4000
       COMFYUI_WORKER_URL: ${COMFYUI_WORKER_URL:-}
       MASTER_VAULT_KEY: ${MASTER_VAULT_KEY:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      SYNAPES_SYNC_SECRET: ${SYNAPES_SYNC_SECRET:-}
+      SYNAPES_MASTER_KEY: ${SYNAPES_MASTER_KEY:-}
+    volumes:
+      - synapes_data:/app/data
     ports:
       - "10000:10000"
     depends_on:
@@ -77,14 +85,15 @@ services:
       context: .
       dockerfile: Dockerfile.frontend
     restart: unless-stopped
-    environment:
-      VITE_API_BASE_URL: http://backend-worker:10000
     ports:
       - "4173:80"
     depends_on:
       - backend-worker
     networks:
       - synapes_cloud
+
+volumes:
+  synapes_data:
 
 networks:
   synapes_cloud:

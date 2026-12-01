@@ -1,13 +1,17 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import dns from 'node:dns';
 import {
   handleStudioApiRequest,
   issueServerAuthToken,
   _seedTestAuthAccount,
 } from '../server/studioBackendEngine.mjs';
 import { isSafeExternalUrlSyntax } from '../server/safeHttpClient.mjs';
+import { CIRCUIT_BREAKERS } from '../server/incidentReporter.mjs';
+import { dispatchByok3DReconstructionServer } from '../server/multiview3dOrchestrator.mjs';
 import { STAMP_BASE64 } from '../src/data/stampBase64';
 import { QR_CODE_BASE64 } from '../src/data/qrCodeBase64';
 import { GL_TRANSITION_SHADERS_16 } from '../src/utils/glTransitionShaders16';
@@ -148,17 +152,35 @@ describe('P2 Modular Backend Routes & Architecture Coverage Suite', () => {
     expect(badRepo.status).toBe(400);
     expect(badRepo.json.success).toBe(false);
 
-    const ssrfMcp = await requestJson(port, 'POST', '/api/mcp/verify-worker', {
-      serverId: 'test-mcp',
-      endpointUrl: 'http://127.0.0.1:8188/prompt',
-    });
-    expect(ssrfMcp.status).toBe(400);
-    expect(ssrfMcp.json.reachable).toBe(false);
-
-    const missingBinMcp = await requestJson(port, 'POST', '/api/mcp/verify-worker', {
+    const unauthMcp = await requestJson(port, 'POST', '/api/mcp/verify-worker', {
       serverId: 'node-runtime',
       command: 'node',
     });
+    expect(unauthMcp.status).toBe(401);
+
+    const ssrfMcp = await requestJson(
+      port,
+      'POST',
+      '/api/mcp/verify-worker',
+      {
+        serverId: 'test-mcp',
+        endpointUrl: 'http://127.0.0.1:8188/prompt',
+      },
+      { Authorization: `Bearer ${validAuthToken}` }
+    );
+    expect(ssrfMcp.status).toBe(400);
+    expect(ssrfMcp.json.reachable).toBe(false);
+
+    const missingBinMcp = await requestJson(
+      port,
+      'POST',
+      '/api/mcp/verify-worker',
+      {
+        serverId: 'node-runtime',
+        command: 'node',
+      },
+      { Authorization: `Bearer ${validAuthToken}` }
+    );
     expect(missingBinMcp.status).toBe(200);
     expect(missingBinMcp.json.reachable).toBe(true);
   });
@@ -231,13 +253,33 @@ describe('P2 Modular Backend Routes & Architecture Coverage Suite', () => {
 
     expect(isSafeExternalUrlSyntax('http://169.254.169.254/latest/meta-data/')).toBe(false);
 
-    const deconstructRes = await requestJson(port, 'POST', '/api/video-deconstruct', {
-      manualTranscript: 'Đây là kịch bản kiểm thử hệ thống biên tập P2 trên SYNAPES Studio.',
+    const unauthDeconstruct = await requestJson(port, 'POST', '/api/video-deconstruct', {
+      manualTranscript: 'unauth',
     });
+    expect(unauthDeconstruct.status).toBe(401);
+
+    const deconstructRes = await requestJson(
+      port,
+      'POST',
+      '/api/video-deconstruct',
+      {
+        manualTranscript: 'Đây là kịch bản kiểm thử hệ thống biên tập P2 trên SYNAPES Studio.',
+      },
+      { Authorization: `Bearer ${validAuthToken}` }
+    );
     expect(deconstructRes.status).toBe(200);
     expect(deconstructRes.json).toBeTruthy();
 
-    const badClone = await requestJson(port, 'POST', '/api/video-clone-synthesize', {});
+    const unauthClone = await requestJson(port, 'POST', '/api/video-clone-synthesize', {});
+    expect(unauthClone.status).toBe(401);
+
+    const badClone = await requestJson(
+      port,
+      'POST',
+      '/api/video-clone-synthesize',
+      {},
+      { Authorization: `Bearer ${validAuthToken}` }
+    );
     expect(badClone.status).toBe(400);
 
     const unauthStitch = await requestJson(port, 'POST', '/api/video-stitch', { projectId: 'p2_route_test' });
@@ -333,7 +375,16 @@ describe('P2 Modular Backend Routes & Architecture Coverage Suite', () => {
     expect(ssrfWorkerHealth.status).toBe(403);
     expect(ssrfWorkerHealth.json.code).toBe('SSRF_BLOCKED_WORKER_URL');
 
-    const emptyPluginKey = await requestJson(port, 'POST', '/api/plugin/discover-models', { apiKey: '123' });
+    const unauthPluginKey = await requestJson(port, 'POST', '/api/plugin/discover-models', { apiKey: '123' });
+    expect(unauthPluginKey.status).toBe(401);
+
+    const emptyPluginKey = await requestJson(
+      port,
+      'POST',
+      '/api/plugin/discover-models',
+      { apiKey: '123' },
+      { Authorization: `Bearer ${validAuthToken}` }
+    );
     expect(emptyPluginKey.status).toBe(400);
     expect(emptyPluginKey.json.code).toBe('EMPTY_KEY');
   });
@@ -369,6 +420,124 @@ describe('P2 Modular Backend Routes & Architecture Coverage Suite', () => {
     for (const spec of ['anti-fake-activity.spec.ts', 'schedule-and-projects.spec.ts', 'video-creation.spec.ts']) {
       const content = fs.readFileSync(path.join(rootDir, 'tests', 'e2e', spec), 'utf8');
       expect(content).not.toMatch(/if\s*\(\s*await\s+[^)]*\.isVisible\(\s*\)\s*\)/);
+    }
+  });
+
+  it('6. P2 continuation: circuit breakers gate Runway/Kling routes, Tripo3D uploads PNG for file_token, and refactors hold', async () => {
+    const rootDir = process.cwd();
+    const backendSrc = fs.readFileSync(path.join(rootDir, 'server', 'studioBackendEngine.mjs'), 'utf8');
+    const handlerStart = backendSrc.indexOf('export async function handleStudioApiRequest(');
+    expect(handlerStart).toBeGreaterThan(-1);
+    const handlerBody = backendSrc.slice(handlerStart);
+    expect(handlerBody).not.toMatch(/\r?\n {2}(?:async )?function [a-zA-Z0-9_]+\(/);
+    expect(backendSrc).not.toContain('gemini-3.6-flash');
+    expect(backendSrc).not.toContain('gemini-3.8-flash');
+
+    const authModalSrc = fs.readFileSync(path.join(rootDir, 'src', 'components', 'AuthModal.tsx'), 'utf8');
+    expect(authModalSrc).toMatch(/React\.lazy\(\(\)\s*=>[\s\S]*import\(['"]\.\/RegisterModal['"]\)/);
+    expect(authModalSrc).toContain('<Suspense');
+
+    try {
+      for (let i = 0; i < 6; i++) {
+        CIRCUIT_BREAKERS.runway.recordFailure();
+        CIRCUIT_BREAKERS.kling.recordFailure();
+      }
+      expect(CIRCUIT_BREAKERS.runway.isOpen()).toBe(true);
+      expect(CIRCUIT_BREAKERS.kling.isOpen()).toBe(true);
+
+      const runwayBlocked = await requestJson(
+        port,
+        'POST',
+        '/api/render-jobs/submit',
+        { provider: 'runway', apiKey: 'rk_test_12345678', prompt: 'test runway circuit breaker' },
+        { Authorization: `Bearer ${validAuthToken}` }
+      );
+      expect(runwayBlocked.status).toBe(503);
+      expect(runwayBlocked.json.code).toBe('CIRCUIT_BREAKER_OPEN');
+
+      const klingBlocked = await requestJson(
+        port,
+        'POST',
+        '/api/render-jobs/submit',
+        { provider: 'kling-official', apiKey: 'ak_test:sk_test_123456', prompt: 'test kling circuit breaker' },
+        { Authorization: `Bearer ${validAuthToken}` }
+      );
+      expect(klingBlocked.status).toBe(503);
+      expect(klingBlocked.json.code).toBe('CIRCUIT_BREAKER_OPEN');
+    } finally {
+      CIRCUIT_BREAKERS.runway.recordSuccess();
+      CIRCUIT_BREAKERS.kling.recordSuccess();
+    }
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p2-tripo3d-'));
+    const lookupSpy = vi
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as Awaited<ReturnType<typeof dns.promises.lookup>>);
+    const capturedCalls: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = String(init?.method || 'GET').toUpperCase();
+      capturedCalls.push({ url, method, body: init?.body });
+      if (url.endsWith('/v2/openapi/upload')) {
+        return new Response(JSON.stringify({ code: 0, data: { image_token: 'tripo_img_tok_front' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/v2/openapi/task')) {
+        return new Response(JSON.stringify({ code: 0, data: { task_id: 'tripo_task_p2_ok' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected url' }), { status: 404 });
+    });
+
+    try {
+      const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=';
+      const assetsMap = new Map();
+      const tripoResult = await dispatchByok3DReconstructionServer({
+        body: {
+          characterId: 'char_p2_tripo',
+          characterName: 'P2 Tripo Character',
+          byok3d: { provider: 'tripo3d-api', apiKey: 'tsk_test_123456789' },
+        },
+        validation: {
+          styleMeta: { id: '3d-stylized-pixar', targetPolyCount: 30000 },
+          parsedImages: [
+            {
+              slot: 'front',
+              mimeType: 'image/png',
+              base64: tinyPngBase64,
+              dataUrl: `data:image/png;base64,${tinyPngBase64}`,
+            },
+          ],
+          sourceImageHashes: [{ slot: 'front', sha256: 'abc123' }],
+          geometryConfidencePct: 92,
+          recommendedEngine: 'tripo3d-api',
+          qcReport: { warnings: [] },
+        },
+        visionCheck: { ok: true },
+        isSafeExternalUrl: isSafeExternalUrlSyntax,
+        resolveAndValidateSafeUrl: async (rawUrl: string) => ({ ok: isSafeExternalUrlSyntax(rawUrl) }),
+        assetsMap,
+        dataDir: tempDir,
+        ownerUserCode: 'SNP_P2_ROUTE_TEST',
+      });
+
+      expect(tripoResult.httpStatus).toBe(202);
+      expect(tripoResult.payload.success).toBe(true);
+      expect(tripoResult.payload.manifest?.remoteTaskId).toBe('tripo_task_p2_ok');
+      expect(capturedCalls).toHaveLength(2);
+      expect(capturedCalls[0].url).toBe('https://api.tripo3d.ai/v2/openapi/upload');
+      expect(capturedCalls[1].url).toBe('https://api.tripo3d.ai/v2/openapi/task');
+      const taskBody = JSON.parse(String(capturedCalls[1].body || '{}'));
+      expect(taskBody.type).toBe('image_to_model');
+      expect(taskBody.file).toEqual({ type: 'png', file_token: 'tripo_img_tok_front' });
+    } finally {
+      fetchSpy.mockRestore();
+      lookupSpy.mockRestore();
+      fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

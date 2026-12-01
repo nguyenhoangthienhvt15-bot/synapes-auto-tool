@@ -54,6 +54,8 @@ import {
   renderMotherDuckAndDucklings3dStageToCanvas,
   renderZodiac12Pixar3dStageToCanvas,
   renderDragonflyRainSong3dStageToCanvas,
+  disposeAll3dStageRenderers,
+  disposeDragonfly3dStage,
 } from '../utils/threeDStageRenderer';
 import {
   exportCanvasWithMediabunnyMp4,
@@ -65,6 +67,7 @@ import {
   pickSceneTransitionPreset,
   TRANSITION_PRESET_CATALOG,
   normalizeTransitionHint,
+  disposeGlTransitionCompositor,
 } from '../utils/glTransitionCompositor';
 import {
   EDIT_SKILL_LIST,
@@ -72,6 +75,7 @@ import {
   resolveActiveEditSkill,
   computeEasedCameraTransform,
 } from '../utils/cinemaEditSkillsEngine';
+import { getAuthHeaders } from '../services/userProfileService';
 
 interface AiCinemaPlayerProps {
   project: Project;
@@ -115,21 +119,31 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   const isHardwareKeynoteProject =
     effectiveGenre === 'apple-keynote' && effectiveDomain === 'hardware';
 
+  const initialPresetSkill =
+    project.editSkillPreset && EDIT_SKILL_PRESETS[project.editSkillPreset]
+      ? EDIT_SKILL_PRESETS[project.editSkillPreset]
+      : null;
+
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [isTtsEnabled] = useState<boolean>(true);
-  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>('apple-minimal');
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
+    () => initialPresetSkill?.defaultSubtitleStyle || 'apple-minimal'
+  );
   const [subtitlePosition, setSubtitlePosition] = useState<SubtitlePosition>('bottom');
   const [activeLut, setActiveLut] = useState<ColorGradeLut>(() =>
-    effectiveGenre === 'news-broadcast' || effectiveGenre === 'finance-analysis'
+    initialPresetSkill?.defaultLut ||
+    (effectiveGenre === 'news-broadcast' || effectiveGenre === 'finance-analysis'
       ? 'studio-clean'
-      : 'apple-keynote'
+      : 'apple-keynote')
   );
-  const [activeVfx, setActiveVfx] = useState<VfxOverlayType>(() => 'vignette');
+  const [activeVfx, setActiveVfx] = useState<VfxOverlayType>(
+    () => initialPresetSkill?.defaultVfx || 'vignette'
+  );
   const [anamoLetterbox, setAnamoLetterbox] = useState<boolean>(false);
-  const [visualRenderMode, setVisualRenderMode] = useState<
+  const [visualRenderMode] = useState<
     'auto-genre' | 'threejs-3d' | 'paper-art' | 'news-24h' | 'clean-photo'
   >(() => {
     const sig = `${project.title} ${(project.metadata?.tags || []).join(' ')} ${project.metadata?.description || ''}`;
@@ -229,43 +243,6 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     Array<{ id: string; title: string; url: string; proxyUrl: string; source: string }>
   >([]);
   const [isSearchingInternet, setIsSearchingInternet] = useState<boolean>(false);
-
-  // Tự động đồng bộ từ khóa tìm kiếm ảnh & bộ lọc màu khi chuyển sang dự án mới
-  const [prevProjSync, setPrevProjSync] = useState({
-    id: project.id,
-    title: project.title,
-    effectiveGenre,
-    editSkillPreset: project.editSkillPreset,
-  });
-  if (
-    project.id !== prevProjSync.id ||
-    project.title !== prevProjSync.title ||
-    effectiveGenre !== prevProjSync.effectiveGenre ||
-    project.editSkillPreset !== prevProjSync.editSkillPreset
-  ) {
-    setPrevProjSync({
-      id: project.id,
-      title: project.title,
-      effectiveGenre,
-      editSkillPreset: project.editSkillPreset,
-    });
-    setInternetSearchQuery(extractCleanSubject(project.title));
-    setInternetImages([]);
-    setVisualRenderMode('auto-genre');
-    setEditSkillOverride(project.editSkillPreset || 'auto');
-    if (project.editSkillPreset && EDIT_SKILL_PRESETS[project.editSkillPreset]) {
-      const sk = EDIT_SKILL_PRESETS[project.editSkillPreset];
-      setActiveLut(sk.defaultLut);
-      setActiveVfx(sk.defaultVfx);
-      setSubtitleStyle(sk.defaultSubtitleStyle);
-    } else if (effectiveGenre === 'news-broadcast' || effectiveGenre === 'finance-analysis') {
-      setActiveLut('studio-clean');
-      setActiveVfx('vignette');
-    } else {
-      setActiveLut('apple-keynote');
-      setActiveVfx('vignette');
-    }
-  }
 
   const handleSelectEditSkill = (presetId: EditSkillPresetId | 'auto') => {
     setEditSkillOverride(presetId);
@@ -611,6 +588,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       effectiveGenre === '3d-animation' ||
       effectiveDomain === 'animation-3d';
 
+    const createdBlobUrls: string[] = [];
+
     scenes.forEach((sc, idx) => {
       // P0-4 Fix: Dự án hoạt hình 3D dựng cảnh bằng WebGL/Canvas3D toàn màn hình -> khóa triệt để tìm B-Roll / ảnh stock Wikimedia
       if (isPure3dStageProject && !sc.customMediaUrl && !sc.imageUrl && !sc.clipUrl) {
@@ -618,7 +597,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       }
 
       const rawSource =
-        sc.customMediaUrl ||
+        (sc.customMediaType !== 'video' ? sc.customMediaUrl : '') ||
         sc.imageUrl ||
         buildAiSceneImageUrl(
           sc.visualPrompt,
@@ -627,7 +606,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           effectiveDomain
         );
 
-      if (!isPure3dStageProject || sc.customMediaUrl || sc.imageUrl) {
+      if (!isPure3dStageProject || (sc.customMediaType !== 'video' && sc.customMediaUrl) || sc.imageUrl) {
         loadCorsImage(rawSource, idx, (imgEl) => markImgLoaded(sc.id, imgEl), !isPure3dStageProject);
       }
 
@@ -647,30 +626,32 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         );
       }
 
-      // Preload live streaming B-Roll Video: ưu tiên clipUrl / video tải lên; khóa hoàn toàn pool B-roll nếu là phim 3D
+      // Preload live streaming B-Roll Video: ưu tiên tuyệt đối clipUrl / video tải lên (ngay cả khi đã có customMediaUrl ảnh tĩnh)
       const hasExplicitScenePhoto =
         Boolean(sc.imageUrl && sc.imageUrl.trim()) ||
         Boolean(sc.customMediaUrl && sc.customMediaType !== 'video');
-      const rawVideoSrc =
+      const explicitVideoSrc =
         sc.customMediaType === 'video' && sc.customMediaUrl
           ? sc.customMediaUrl
           : sc.clipUrl
             ? sc.clipUrl
-            : !isPure3dStageProject && !hasExplicitScenePhoto
-              ? `/api/video-proxy?domain=${encodeURIComponent(effectiveDomain)}&idx=${idx}`
-              : '';
-      if (rawVideoSrc && !sc.customMediaUrl) {
-        const videoProxySrc =
-          rawVideoSrc.startsWith('http://') || rawVideoSrc.startsWith('https://')
-            ? `/api/video-proxy?domain=${encodeURIComponent(effectiveDomain)}&idx=${idx}&url=${encodeURIComponent(rawVideoSrc)}`
-            : rawVideoSrc;
+            : '';
+      const fallbackStockVideoSrc =
+        !explicitVideoSrc && !isPure3dStageProject && !hasExplicitScenePhoto
+          ? `/api/video-proxy?domain=${encodeURIComponent(effectiveDomain)}&idx=${idx}`
+          : '';
+      const rawVideoSrc = explicitVideoSrc || fallbackStockVideoSrc;
 
+      if (rawVideoSrc) {
         const vid = document.createElement('video');
         vid.crossOrigin = 'anonymous';
         vid.muted = true;
         vid.loop = true;
         vid.playsInline = true;
         vid.preload = 'auto';
+        if (explicitVideoSrc) {
+          vid.dataset.explicitClip = '1';
+        }
 
         let triedPoolFallback = false;
         const onVideoReady = () => {
@@ -686,7 +667,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         vid.addEventListener('loadeddata', onVideoReady);
         vid.addEventListener('canplay', onVideoReady);
         vid.addEventListener('error', () => {
-          if (!isMounted || triedPoolFallback) return;
+          if (!isMounted || triedPoolFallback || explicitVideoSrc) return;
           triedPoolFallback = true;
           const fallbackSrc = `/api/video-proxy?domain=${encodeURIComponent(effectiveDomain)}&idx=${idx}`;
           if (vid.src && !vid.src.endsWith(fallbackSrc)) {
@@ -695,31 +676,46 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           }
         });
 
-        vid.src = videoProxySrc;
-        vid.load();
-      } else if (sc.customMediaType === 'video' && sc.customMediaUrl) {
-        const customVid = document.createElement('video');
-        customVid.crossOrigin = 'anonymous';
-        customVid.muted = true;
-        customVid.loop = true;
-        customVid.playsInline = true;
-        customVid.preload = 'auto';
-        customVid.addEventListener('loadeddata', () => {
-          if (!isMounted) return;
-          loadedVideosRef.current[sc.id] = customVid;
-          if (!countedVidIds.has(sc.id)) {
-            countedVidIds.add(sc.id);
-            setLoadedVideosCount(countedVidIds.size);
-          }
-        });
-        customVid.src = sc.customMediaUrl;
-        customVid.load();
+        if (
+          rawVideoSrc.startsWith('/api/render-jobs/media') ||
+          rawVideoSrc.startsWith('/api/render-jobs/saved')
+        ) {
+          fetch(rawVideoSrc, {
+            credentials: 'include',
+            headers: { ...getAuthHeaders() },
+          })
+            .then((resp) => (resp.ok ? resp.blob() : Promise.reject(new Error(`HTTP ${resp.status}`))))
+            .then((blob) => {
+              if (!isMounted) return;
+              const objUrl = URL.createObjectURL(blob);
+              createdBlobUrls.push(objUrl);
+              vid.src = objUrl;
+              vid.load();
+            })
+            .catch(() => {
+              // Giữ nguyên ảnh Keyframe nếu media protected lỗi tải
+            });
+        } else {
+          const videoProxySrc =
+            rawVideoSrc.startsWith('http://') || rawVideoSrc.startsWith('https://')
+              ? `/api/video-proxy?domain=${encodeURIComponent(effectiveDomain)}&idx=${idx}&url=${encodeURIComponent(rawVideoSrc)}`
+              : rawVideoSrc;
+          vid.src = videoProxySrc;
+          vid.load();
+        }
       }
     });
 
     return () => {
       isMounted = false;
       cancelAnimationFrame(resetRafId);
+      createdBlobUrls.forEach((u) => {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          /* ignore */
+        }
+      });
       Object.values(loadedVideosRef.current).forEach((v) => {
         try {
           v.pause();
@@ -731,6 +727,15 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       });
     };
   }, [project.id, scenes, aspectRatio, regenVersion, effectiveDomain]);
+
+  // Giải phóng toàn bộ WebGLRenderer / GLSL context khi rời trình phát để chống rò rỉ VRAM
+  useEffect(() => {
+    return () => {
+      disposeAll3dStageRenderers();
+      disposeDragonfly3dStage();
+      disposeGlTransitionCompositor();
+    };
+  }, []);
 
   // Jump to scene when activeSceneId changes
   useEffect(() => {
@@ -1608,7 +1613,10 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     const hasPrimaryImg = Boolean(img && img.complete && img.naturalWidth > 0);
     const hasSecImg = Boolean(secImg && secImg.complete && secImg.naturalWidth > 0);
     const isCustomUploadedVideo = Boolean(
-      vid && (vid.src.startsWith('blob:') || vid.src.startsWith('data:'))
+      vid &&
+        (vid.src.startsWith('blob:') ||
+          vid.src.startsWith('data:') ||
+          vid.dataset.explicitClip === '1')
     );
     const candidateMedia: HTMLVideoElement | HTMLImageElement | undefined =
       hasVideo && (visualRenderMode !== 'clean-photo' || isCustomUploadedVideo || !hasPrimaryImg)
@@ -4009,235 +4017,6 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     ctx.restore();
   };
 
-  // SCENE 4: A19 PRO 2NM NEURAL SILICON DIE
-  const _drawScene4_SiliconNeuralDie = (
-    ctx: CanvasRenderingContext2D,
-    W: number,
-    H: number,
-    t: number,
-    _progress: number
-  ) => {
-    const cx = W * 0.5;
-    const cy = H * 0.5;
-
-    // Translucent Motherboard Circuit Board
-    const chipW = Math.min(W, H) * 0.38;
-    const chipH = chipW;
-
-    ctx.save();
-    ctx.translate(cx, cy);
-
-    // Silicon Substrate
-    ctx.fillStyle = '#060a12';
-    ctx.strokeStyle = '#1e293b';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.roundRect(-chipW * 0.85, -chipH * 0.85, chipW * 1.7, chipH * 1.7, 20);
-    ctx.fill();
-    ctx.stroke();
-
-    // Branching Neural Synaptic Pathways (16 routes)
-    for (let r = 0; r < 16; r++) {
-      const angle = (r * Math.PI) / 8;
-      const startDist = chipW * 0.52;
-      const endDist = chipW * 0.82;
-
-      ctx.save();
-      ctx.rotate(angle);
-
-      // Gold circuit trace
-      ctx.strokeStyle = 'rgba(250, 204, 21, 0.4)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(startDist, 0);
-      ctx.lineTo(startDist + 18, 14);
-      ctx.lineTo(endDist, 14);
-      ctx.stroke();
-
-      // Glowing Photon Data Pulse traveling outward
-      const pulseT = ((t * 1.8 + r * 0.25) % 1.0);
-      const px = startDist + pulseT * (endDist - startDist);
-      ctx.fillStyle = '#38bdf8';
-      ctx.shadowColor = '#38bdf8';
-      ctx.shadowBlur = 8;
-      ctx.beginPath();
-      ctx.arc(px, 14 * pulseT, 3, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore();
-    }
-
-    // A19 Pro Heat Spreader Chip
-    const dieGrad = ctx.createLinearGradient(-chipW / 2, -chipH / 2, chipW / 2, chipH / 2);
-    dieGrad.addColorStop(0, '#1e293b');
-    dieGrad.addColorStop(0.3, '#334155');
-    dieGrad.addColorStop(0.7, '#0f172a');
-    dieGrad.addColorStop(1, '#020617');
-
-    ctx.fillStyle = dieGrad;
-    ctx.strokeStyle = '#facc15';
-    ctx.lineWidth = 3.5;
-    ctx.shadowColor = '#eab308';
-    ctx.shadowBlur = 20;
-    ctx.beginPath();
-    ctx.roundRect(-chipW / 2, -chipH / 2, chipW, chipH, 14);
-    ctx.fill();
-    ctx.stroke();
-
-    // Inner Silicon Die
-    const innerW = chipW * 0.72;
-    ctx.fillStyle = '#020617';
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.roundRect(-innerW / 2, -innerW / 2, innerW, innerW, 8);
-    ctx.fill();
-    ctx.stroke();
-
-    // Laser Engraved Chip Branding
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 18px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('A19 PRO', 0, -12);
-
-    ctx.fillStyle = '#facc15';
-    ctx.font = 'bold 11px monospace';
-    ctx.fillText('2NM • 68 TOPS NEURAL', 0, 10);
-
-    ctx.fillStyle = '#38bdf8';
-    ctx.font = '9px monospace';
-    ctx.fillText('6-CORE RAY TRACING GPU', 0, 26);
-
-    ctx.restore();
-
-    // Real-time Thermal Telemetry
-    ctx.save();
-    ctx.fillStyle = '#10b981';
-    ctx.font = 'bold 11px monospace';
-    ctx.fillText('● CRYOGENIC VAPOR CHAMBER: 31.4°C STABLE', W * 0.06, H * 0.88);
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillText('● HARDWARE ENCODING: 8K PRORES REAL-TIME', W * 0.06, H * 0.92);
-    ctx.restore();
-  };
-
-  // SCENE 5: TRIPLE SAPPHIRE OPTICS & LIDAR 3D SPATIAL SCANNER
-  const _drawScene5_TripleOpticsLidar = (
-    ctx: CanvasRenderingContext2D,
-    W: number,
-    H: number,
-    t: number,
-    _progress: number
-  ) => {
-    const cx = W * 0.5;
-    const cy = H * 0.5;
-
-    // Macro Camera Island Base
-    const islandRadius = Math.min(W, H) * 0.36;
-
-    ctx.save();
-    ctx.translate(cx, cy);
-
-    // Ceramic Brushed Island Bump
-    ctx.fillStyle = '#0f172a';
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 3;
-    ctx.shadowColor = '#0284c7';
-    ctx.shadowBlur = 18;
-    ctx.beginPath();
-    ctx.roundRect(-islandRadius, -islandRadius, islandRadius * 2, islandRadius * 2, 28);
-    ctx.fill();
-    ctx.stroke();
-
-    // 3 Large Lenses (Top-Left, Bottom-Left, Center-Right)
-    const lensPositions = [
-      { x: -islandRadius * 0.45, y: -islandRadius * 0.45, label: '48MP WIDE' },
-      { x: -islandRadius * 0.45, y: islandRadius * 0.45, label: '48MP ULTRA' },
-      { x: islandRadius * 0.42, y: 0, label: '120MM PERISCOPE' },
-    ];
-
-    const lensR = islandRadius * 0.36;
-
-    lensPositions.forEach((lp, idx) => {
-      ctx.save();
-      ctx.translate(lp.x, lp.y);
-
-      // Titanium Rim
-      ctx.strokeStyle = '#94a3b8';
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.arc(0, 0, lensR, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // Deep Multi-Layer Anti-Reflective Sapphire Coating
-      const lensGrad = ctx.createRadialGradient(0, 0, 5, 0, 0, lensR);
-      lensGrad.addColorStop(0, '#090d16');
-      lensGrad.addColorStop(0.5, idx === 0 ? '#047857' : idx === 1 ? '#4338ca' : '#0369a1');
-      lensGrad.addColorStop(0.85, '#020617');
-      lensGrad.addColorStop(1, '#1e293b');
-      ctx.fillStyle = lensGrad;
-      ctx.beginPath();
-      ctx.arc(0, 0, lensR - 3, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Animated 8-Blade Mechanical Iris Aperture
-      const irisR = lensR * 0.45 * (0.65 + 0.35 * Math.sin(t * 2 + idx));
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-      ctx.lineWidth = 1.2;
-      for (let b = 0; b < 8; b++) {
-        ctx.save();
-        ctx.rotate((b * Math.PI) / 4);
-        ctx.beginPath();
-        ctx.moveTo(irisR, 0);
-        ctx.lineTo(lensR * 0.8, 8);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Specular Glass Arc Highlight
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(0, 0, lensR * 0.78, -Math.PI * 0.35, -Math.PI * 0.1);
-      ctx.stroke();
-
-      ctx.restore();
-    });
-
-    // Central Flash & LiDAR Sensor
-    ctx.save();
-    ctx.translate(-islandRadius * 0.05, -islandRadius * 0.05);
-
-    // LiDAR circular sensor
-    ctx.fillStyle = '#020617';
-    ctx.strokeStyle = '#06b6d4';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(0, 0, islandRadius * 0.18, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Animated LiDAR 3D Spatial Conical Beams
-    const lidarWave = ((t * 2.2) % 1.0);
-    ctx.strokeStyle = `rgba(56, 189, 248, ${1 - lidarWave})`;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(0, 0, islandRadius * 0.18 + lidarWave * 80, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.restore();
-
-    ctx.restore();
-
-    // Camera Optics Telemetry
-    ctx.save();
-    ctx.fillStyle = '#38bdf8';
-    ctx.font = 'bold 11px monospace';
-    ctx.fillText('TRIPLE 48MP QUAD-PIXEL OPTICS • SENSOR-SHIFT OIS', W * 0.06, H * 0.88);
-    ctx.fillStyle = '#facc15';
-    ctx.fillText('LiDAR 3D SPATIAL DEPTH SCANNER • 8K PRORES VIDEO', W * 0.06, H * 0.92);
-    ctx.restore();
-  };
-
   // SCENE 6: THE KEYNOTE GRAND FINALE
   const drawScene6_KeynoteGrandFinale = (
     ctx: CanvasRenderingContext2D,
@@ -4822,16 +4601,22 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     const img = loadedImagesRef.current[scene.id];
     const secImg = loadedSecondaryImagesRef.current[scene.id];
 
+    const sceneHasRealVideoClip = Boolean(
+      vid || scene.clipUrl || (scene.customMediaType === 'video' && scene.customMediaUrl)
+    );
+
     const is3dAnimationProject =
       effectiveGenre === '3d-animation' || effectiveDomain === 'animation-3d';
 
     const isZodiac12Song3d =
+      !sceneHasRealVideoClip &&
       is3dAnimationProject &&
       /12\s*con\s*giáp|mười\s*hai\s*con\s*giáp|tý\s*sửu\s*dần\s*mão|zodiac-3d|con\s*giáp/i.test(
         `${project.title} ${scene.visualPrompt || ''} ${scene.imageUrl || ''} ${scene.speakerId || ''}`
       );
 
     const isDragonflyRainSong3d =
+      !sceneHasRealVideoClip &&
       is3dAnimationProject &&
       !isZodiac12Song3d &&
       /chuồn\s*chuồn|bay\s*thấp|bay\s*cao|dragonfly/i.test(
@@ -4839,13 +4624,18 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       );
 
     const isMotherDuck3dFable =
+      !sceneHasRealVideoClip &&
       is3dAnimationProject &&
       !isZodiac12Song3d &&
+      !/đánh\s*răng|bàn\s*chải|nha\s*khoa/i.test(
+        `${project.title} ${scene.visualPrompt || ''} ${scene.voiceover || ''}`
+      ) &&
       /vịt\s*mẹ|đàn\s*vịt|vịt\s*con|lông\s*vàng|hvuA-jg9N7s|vit-me|dan-vit-con/i.test(
         `${project.title} ${scene.visualPrompt || ''} ${scene.speakerId || ''}`
       );
 
     const isCountryside3dFable =
+      !sceneHasRealVideoClip &&
       is3dAnimationProject &&
       !isZodiac12Song3d &&
       !isMotherDuck3dFable &&
@@ -4869,11 +4659,12 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
 
     // Chế độ Vẽ Tranh Giấy (Rough.js + Paper-Cut) hoặc Three.js 3D WebGL Stage toàn màn hình
     const useFullThreeJsStage =
-      isThreeJs3dMode ||
-      isCountryside3dFable ||
-      isMotherDuck3dFable ||
-      isZodiac12Song3d ||
-      isDragonflyRainSong3d;
+      !sceneHasRealVideoClip &&
+      (isThreeJs3dMode ||
+        isCountryside3dFable ||
+        isMotherDuck3dFable ||
+        isZodiac12Song3d ||
+        isDragonflyRainSong3d);
 
     const drawCoreStageToContext = (
       targetCtx: CanvasRenderingContext2D,
@@ -4891,9 +4682,12 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       const tSecImg = loadedSecondaryImagesRef.current[tScene.id];
       const tPrevScene = tIdx > 0 ? scenes[tIdx - 1] : null;
       const tPrevImg = tPrevScene ? loadedImagesRef.current[tPrevScene.id] : null;
+      const tSceneHasRealVideo = Boolean(
+        tVid || tScene.clipUrl || (tScene.customMediaType === 'video' && tScene.customMediaUrl)
+      );
 
       targetCtx.save();
-      if (isPaperArtMode) {
+      if (isPaperArtMode && !tSceneHasRealVideo) {
         renderPaperArtStageToCanvas(targetCtx, tW, tH, {
           clockSec: tClock,
           progress: tProgress,
@@ -4908,7 +4702,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         return;
       }
 
-      if (isZodiac12Song3d) {
+      if (!tSceneHasRealVideo && isZodiac12Song3d) {
         const renderedZodiac = renderZodiac12Pixar3dStageToCanvas(targetCtx, tW, tH, {
           clockSec: tClock,
           progress: tProgress,
@@ -4923,7 +4717,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         }
       }
 
-      if (isDragonflyRainSong3d) {
+      if (!tSceneHasRealVideo && isDragonflyRainSong3d) {
         const renderedDragonfly = renderDragonflyRainSong3dStageToCanvas(targetCtx, tW, tH, {
           clockSec: tClock,
           progress: tProgress,
@@ -4936,7 +4730,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         }
       }
 
-      if (isMotherDuck3dFable) {
+      if (!tSceneHasRealVideo && isMotherDuck3dFable) {
         const renderedDuck = renderMotherDuckAndDucklings3dStageToCanvas(targetCtx, tW, tH, {
           clockSec: tClock,
           progress: tProgress,
@@ -4950,7 +4744,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         }
       }
 
-      if (isCountryside3dFable) {
+      if (!tSceneHasRealVideo && isCountryside3dFable) {
         const renderedFable = renderPixarCountrysideStageToCanvas(targetCtx, tW, tH, {
           clockSec: tClock,
           progress: tProgress,
@@ -4965,7 +4759,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         }
       }
 
-      if (useFullThreeJsStage) {
+      if (!tSceneHasRealVideo && useFullThreeJsStage) {
         const rendered3d = renderThreeDStageToCanvas(targetCtx, tW, tH, {
           clockSec: tClock,
           progress: tProgress,
@@ -4995,7 +4789,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       );
 
       if (drawn) {
-        if (allowHardware3dOverlays) {
+        if (allowHardware3dOverlays && !tSceneHasRealVideo) {
           const isExplodedScene =
             tScene.explodedView === true || tScene.appleMotion3d === 'exploded-chip';
           const isApertureScene =
@@ -5016,7 +4810,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           } else if (tScene.appleMotion3d && tScene.appleMotion3d !== 'none') {
             drawAppleKeynoteSubtleMotionOverlay(targetCtx, tW, tH, tClock, tProgress, tIdx);
           }
-        } else if (is3dAnimationProject) {
+        } else if (is3dAnimationProject && !tSceneHasRealVideo) {
           const isInsectCountingStage =
             /côn\s*trùng|cào\s*cào|châu\s*chấu|bọ\s*rùa|đếm\s*số|insect|grasshopper/i.test(
               `${project.title} ${tScene.visualPrompt || ''}`
@@ -5272,6 +5066,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
         setIsRecordingSession(false);
       };
 
@@ -5497,6 +5292,113 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     }
   };
 
+  const buildOfflineExportAudioBuffer = async (
+    startOffsetSec: number,
+    exportDurSec: number
+  ): Promise<AudioBuffer | null> => {
+    const OfflineCtx =
+      typeof window !== 'undefined'
+        ? window.OfflineAudioContext ||
+          (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+            .webkitOfflineAudioContext
+        : undefined;
+    if (!OfflineCtx) return null;
+
+    const sampleRate = 48000;
+    const totalSamples = Math.max(4800, Math.ceil(exportDurSec * sampleRate));
+    const offlineCtx = new OfflineCtx(2, totalSamples, sampleRate);
+    let hasAnyAudioSource = false;
+
+    const copyIntoOfflineCtx = (srcBuf: AudioBuffer): AudioBuffer => {
+      const chCount = Math.max(1, srcBuf.numberOfChannels);
+      const copied = offlineCtx.createBuffer(chCount, srcBuf.length, srcBuf.sampleRate);
+      for (let c = 0; c < chCount; c += 1) {
+        copied.getChannelData(c).set(srcBuf.getChannelData(c));
+      }
+      return copied;
+    };
+
+    const decodeAudioFromUrl = async (url: string): Promise<AudioBuffer | null> => {
+      if (!url) return null;
+      try {
+        const res = await fetch(url, {
+          credentials: 'include',
+          headers: url.startsWith('/api/') ? { ...getAuthHeaders() } : undefined,
+        });
+        if (!res.ok) return null;
+        const ab = await res.arrayBuffer();
+        return await offlineCtx.decodeAudioData(ab);
+      } catch {
+        return null;
+      }
+    };
+
+    if (masterAudioUrl) {
+      const masterBuf = await decodeAudioFromUrl(masterAudioUrl);
+      if (masterBuf) {
+        const src = offlineCtx.createBufferSource();
+        src.buffer = masterBuf;
+        const g = offlineCtx.createGain();
+        g.gain.value = 1.0;
+        src.connect(g);
+        g.connect(offlineCtx.destination);
+        const offset = Math.min(Math.max(0, startOffsetSec), Math.max(0, masterBuf.duration - 0.05));
+        src.start(0, offset, Math.min(exportDurSec, Math.max(0.05, masterBuf.duration - offset)));
+        hasAnyAudioSource = true;
+      }
+    } else if (isTtsEnabled && scenes.length > 0) {
+      const measured =
+        (await synthRef.current?.preloadAndMeasureScenesVoiceover(scenes)) || [];
+      const plan = buildNonOverlappingExportAudioPlan(
+        scenes,
+        measured,
+        activeEditSkill.breathGapSec || 0.24
+      );
+      for (const item of plan.items) {
+        const itemEnd = item.startSec + item.durationSec;
+        if (itemEnd <= startOffsetSec || item.startSec >= startOffsetSec + exportDurSec) {
+          continue;
+        }
+        const src = offlineCtx.createBufferSource();
+        src.buffer = copyIntoOfflineCtx(item.audioBuffer);
+        const g = offlineCtx.createGain();
+        g.gain.value = 1.0;
+        src.connect(g);
+        g.connect(offlineCtx.destination);
+        const whenSec = Math.max(0, item.startSec - startOffsetSec);
+        const offsetSec = Math.max(0, startOffsetSec - item.startSec);
+        src.start(whenSec, offsetSec);
+        hasAnyAudioSource = true;
+      }
+    }
+
+    if (project.musicTrack?.customBgmUrl) {
+      const bgmBuf = await decodeAudioFromUrl(project.musicTrack.customBgmUrl);
+      if (bgmBuf && bgmBuf.duration > 0.05) {
+        const bgmSrc = offlineCtx.createBufferSource();
+        bgmSrc.buffer = bgmBuf;
+        bgmSrc.loop = project.musicTrack.loop !== false;
+        const bgmGain = offlineCtx.createGain();
+        const baseRatio = normalizeBgmVolumeRatio(project.musicTrack.volume ?? 24);
+        bgmGain.gain.value =
+          hasAnyAudioSource && project.musicTrack.duckingEnabled !== false
+            ? Math.max(0.08, baseRatio * 0.65)
+            : baseRatio;
+        bgmSrc.connect(bgmGain);
+        bgmGain.connect(offlineCtx.destination);
+        bgmSrc.start(0, startOffsetSec % bgmBuf.duration);
+        hasAnyAudioSource = true;
+      }
+    }
+
+    if (!hasAnyAudioSource) return null;
+    try {
+      return await offlineCtx.startRendering();
+    } catch {
+      return null;
+    }
+  };
+
   const handleExportWebCodecsMp4 = async () => {
     const canvas = canvasRef.current;
     if (!canvas || isExportingVideo) return;
@@ -5516,7 +5418,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       setShowExportModal(true);
       setIsPlaying(false);
       setExportProgress(2);
-      setExportStatusText('Đang khởi tạo WebCodecs MP4 Exporter (H.264/AAC FastStart)...');
+      setExportStatusText('Đang trộn Audio Stereo (Giọng đọc + BGM) cho MP4 WebCodecs...');
 
       const startOffsetSec = exportScope === 'current' ? currentScene.startSec : 0;
       const exportDurSec =
@@ -5524,16 +5426,66 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           ? Math.max(2, currentScene.endSec - currentScene.startSec)
           : Math.max(2, totalDuration);
 
+      const mixedAudioBuffer = await buildOfflineExportAudioBuffer(startOffsetSec, exportDurSec);
+      if (isCancelled) throw new Error('Đã hủy kết xuất MP4.');
+
       const safeFilename = `${project.code || 'SYNAPES'}_${project.title.slice(0, 24).replace(/\s+/g, '_')}_WebCodecs.mp4`;
       const result = await exportCanvasWithMediabunnyMp4({
         canvas,
         durationSec: exportDurSec,
         fps: 24,
+        audioBuffer: mixedAudioBuffer,
         filename: safeFilename,
         preferFileSystemPicker: false,
         onRenderFrame: async (_frameIdx, tsSec) => {
           if (isCancelled) throw new Error('Đã hủy kết xuất MP4.');
           const timelineTime = Math.min(totalDuration, startOffsetSec + tsSec);
+          const scIdx = scenes.findIndex(
+            (s) => timelineTime >= s.startSec && timelineTime < s.endSec
+          );
+          const activeSc =
+            scenes[
+              scIdx !== -1
+                ? scIdx
+                : timelineTime >= totalDuration
+                  ? Math.max(0, scenes.length - 1)
+                  : 0
+            ];
+          if (activeSc) {
+            const activeVid = loadedVideosRef.current[activeSc.id];
+            if (activeVid && activeVid.readyState >= 1) {
+              const dur =
+                activeVid.duration && isFinite(activeVid.duration) && activeVid.duration > 0.1
+                  ? activeVid.duration
+                  : 5;
+              const targetVidSec = Math.max(0, timelineTime - activeSc.startSec) % dur;
+              if (!activeVid.paused) {
+                try {
+                  activeVid.pause();
+                } catch {
+                  /* ignore pause error */
+                }
+              }
+              if (Math.abs(activeVid.currentTime - targetVidSec) > 0.02) {
+                await new Promise<void>((resolve) => {
+                  let done = false;
+                  const finish = () => {
+                    if (done) return;
+                    done = true;
+                    activeVid.removeEventListener('seeked', finish);
+                    resolve();
+                  };
+                  activeVid.addEventListener('seeked', finish, { once: true });
+                  setTimeout(finish, 180);
+                  try {
+                    activeVid.currentTime = targetVidSec;
+                  } catch {
+                    finish();
+                  }
+                });
+              }
+            }
+          }
           currentTimeRef.current = timelineTime;
           drawCinemaCanvasRef.current(tsSec, timelineTime);
         },
@@ -6133,7 +6085,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between text-[11px] text-zinc-500 font-mono">
-                  <span>Định dạng: WebM / VP9 HD</span>
+                  <span>Định dạng: MP4 (H.264) / WebM (VP9 HD)</span>
                   <span>Âm thanh: Stereo 48kHz</span>
                 </div>
 

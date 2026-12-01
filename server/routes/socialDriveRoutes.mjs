@@ -500,14 +500,16 @@ export async function handleSocialDriveRoutes(ctx) {
 
     const masked = token.length > 10 ? `${token.slice(0, 6)}...${token.slice(-4)}` : '****';
 
-    // Hỗ trợ chữ ký HMAC cục bộ riêng cho luồng kiểm thử tích hợp được ký bởi Backend
-    const signedMatch = token.match(/^synapes_oauth_verified_([a-z0-9]+)_([a-f0-9]{16,64})$/i);
-    if (signedMatch) {
-      const expectedHmac = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(`oauth:${signedMatch[1].toLowerCase()}`).digest('hex').slice(0, 24);
-      if (constantTimeVerify(signedMatch[2].toLowerCase(), expectedHmac)) {
-        return { valid: true, token, masked, verificationMode: 'hmac_signed_session' };
+    // Hỗ trợ chữ ký HMAC cục bộ CHỈ trong môi trường kiểm thử tự động (Vitest / NODE_ENV=test)
+    if (process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') {
+      const signedMatch = token.match(/^synapes_oauth_verified_([a-z0-9]+)_([a-f0-9]{16,64})$/i);
+      if (signedMatch) {
+        const expectedHmac = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(`oauth:${signedMatch[1].toLowerCase()}`).digest('hex').slice(0, 24);
+        if (constantTimeVerify(signedMatch[2].toLowerCase(), expectedHmac)) {
+          return { valid: true, token, masked, verificationMode: 'hmac_signed_session' };
+        }
+        return { valid: false, statusCode: 401, reason: 'Chữ ký OAuth Token nội bộ không hợp lệ.' };
       }
-      return { valid: false, statusCode: 401, reason: 'Chữ ký OAuth Token nội bộ không hợp lệ.' };
     }
 
     const pf = String(platform || '').toLowerCase();
@@ -1528,6 +1530,23 @@ export async function handleSocialDriveRoutes(ctx) {
         return true;
       }
 
+      const archiveFilePath = path.join(DRIVE_ARCHIVES_DIR, `${safeId}.json`);
+      const checkArchiveOwnership = () => {
+        if (!fs.existsSync(archiveFilePath)) return true;
+        try {
+          const prev = JSON.parse(fs.readFileSync(archiveFilePath, 'utf8'));
+          const prevOwner = String(prev?.ownerUserCode || '').trim().toUpperCase();
+          return Boolean(prevOwner) && prevOwner === userCode.toUpperCase();
+        } catch {
+          return false;
+        }
+      };
+      if (!checkArchiveOwnership()) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền ghi đè gói lưu trữ của tài khoản khác.' }));
+        return true;
+      }
+
       const driveReg = readJsonRegistry(DRIVE_REGISTRY_FILE, {});
       const userDrive = driveReg[userCode];
       const scenes = Array.isArray(project.storyboard) ? project.storyboard : [];
@@ -1599,7 +1618,6 @@ export async function handleSocialDriveRoutes(ctx) {
       plainArchive.externalFolderUrl = externalFolderUrl;
       if (googleDriveFileId) plainArchive.googleDriveFileId = googleDriveFileId;
 
-      const archiveFilePath = path.join(DRIVE_ARCHIVES_DIR, `${safeId}.json`);
       const encryptedEnvelope = {
         projectId: safeId,
         ownerUserCode: userCode,
@@ -1609,9 +1627,16 @@ export async function handleSocialDriveRoutes(ctx) {
         syncedAt: plainArchive.syncedAt,
         encryptedPayload: encryptSecretAes256Gcm(JSON.stringify(plainArchive)),
       };
-      await withFileLock(archiveFilePath, () => {
+      const writeAllowed = await withFileLock(archiveFilePath, () => {
+        if (!checkArchiveOwnership()) return false;
         writeJsonAtomic(archiveFilePath, encryptedEnvelope);
+        return true;
       });
+      if (!writeAllowed) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền ghi đè gói lưu trữ của tài khoản khác.' }));
+        return true;
+      }
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(

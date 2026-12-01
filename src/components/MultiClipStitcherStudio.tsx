@@ -54,6 +54,25 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
 
   const [clips, setClips] = useState<LocalStitcherClip[]>(initialClips);
   const [stitchedVideoUrl, setStitchedVideoUrl] = useState<string>(project.videoUrl || '');
+  const ownedTempBlobUrlsRef = React.useRef<Set<string>>(new Set());
+  const handedOffBlobUrlsRef = React.useRef<Set<string>>(new Set());
+
+  React.useEffect(() => {
+    const tempSet = ownedTempBlobUrlsRef.current;
+    const handedSet = handedOffBlobUrlsRef.current;
+    return () => {
+      for (const u of tempSet) {
+        if (!handedSet.has(u)) {
+          try {
+            URL.revokeObjectURL(u);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      tempSet.clear();
+    };
+  }, []);
   const [selectedBgm, setSelectedBgm] = useState<string>('Cyberpunk Ambient Synth (10min Commercial)');
   const [bgmVolume, setBgmVolume] = useState<number>(18);
   const [voiceTrackActive, setVoiceTrackActive] = useState<boolean>(true);
@@ -114,7 +133,18 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
   };
 
   const handleDeleteClip = (id: string) => {
-    setClips(clips.filter((c) => c.id !== id));
+    setClips((prev) => {
+      const target = prev.find((c) => c.id === id);
+      if (target?.videoUrl && ownedTempBlobUrlsRef.current.has(target.videoUrl) && !handedOffBlobUrlsRef.current.has(target.videoUrl)) {
+        try {
+          URL.revokeObjectURL(target.videoUrl);
+        } catch {
+          /* ignore */
+        }
+        ownedTempBlobUrlsRef.current.delete(target.videoUrl);
+      }
+      return prev.filter((c) => c.id !== id);
+    });
   };
 
   const handleLoadLocalVideoFiles = async (fileList: FileList | null) => {
@@ -122,6 +152,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
     const loadedClips: LocalStitcherClip[] = [];
     for (const file of Array.from(fileList)) {
       const objectUrl = URL.createObjectURL(file);
+      ownedTempBlobUrlsRef.current.add(objectUrl);
       let durationSec = 10;
       let thumb = project.thumbnailUrl || '';
       try {
@@ -254,7 +285,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
       }
     }
 
-    const renderDurationSec = Math.min(Math.max(2, totalDurationSec), 60);
+    const renderDurationSec = Math.min(Math.max(2, totalDurationSec), 600);
     const renderStitchFrameAt = async (timestampSec: number) => {
       if (!ctx) return;
       ctx.fillStyle = '#09090b';
@@ -263,7 +294,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
       let acc = 0;
       let activeClip = safeClips[0];
       let localTime = 0;
-      const scaleFactor = totalDurationSec > 0 ? totalDurationSec / renderDurationSec : 1;
+      const scaleFactor = totalDurationSec > renderDurationSec ? totalDurationSec / renderDurationSec : 1;
       const timelineT = timestampSec * scaleFactor;
       for (const c of safeClips) {
         if (timelineT <= acc + c.durationSec || c === safeClips[safeClips.length - 1]) {
@@ -305,7 +336,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
           durationSec: renderDurationSec,
           fps: 24,
           filename: `${project.id}_stitched_master.mp4`,
-          preferFileSystemPicker: false,
+          preferFileSystemPicker: totalDurationSec > 120,
           onRenderFrame: async (_frameIdx, ts) => {
             await renderStitchFrameAt(ts);
           },
@@ -317,6 +348,7 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
         const sizeMbText = (resMp4.byteLength / (1024 * 1024)).toFixed(2);
         if (resMp4.blob) {
           masterVideoUrl = URL.createObjectURL(resMp4.blob);
+          ownedTempBlobUrlsRef.current.add(masterVideoUrl);
           setStitchedVideoUrl(masterVideoUrl);
         }
         stitchFeedback = `Đã ghép & kết xuất MP4 (${sizeMbText} MB, WebCodecs) cho ${clips.length} phân cảnh.`;
@@ -354,6 +386,14 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
     setProcessStep(stitchFeedback);
 
     setIsProcessing(false);
+    if (masterVideoUrl.startsWith('blob:')) {
+      handedOffBlobUrlsRef.current.add(masterVideoUrl);
+    }
+    for (const sc of updatedScenes) {
+      if (sc.clipUrl && sc.clipUrl.startsWith('blob:')) {
+        handedOffBlobUrlsRef.current.add(sc.clipUrl);
+      }
+    }
     onFinishStitching(totalDurationSec, clips.length, {
       ...(masterVideoUrl !== (project.videoUrl || '') ? { videoUrl: masterVideoUrl } : {}),
       storyboard: updatedScenes,
@@ -647,9 +687,10 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
                 <select
                   value={clip.transition}
                   onChange={(e) => {
-                    const next = [...clips];
-                    next[index].transition = e.target.value as 'cut' | 'fade' | 'dissolve';
-                    setClips(next);
+                    const nextTransition = e.target.value as 'cut' | 'fade' | 'dissolve';
+                    setClips((prev) =>
+                      prev.map((item, i) => (i === index ? { ...item, transition: nextTransition } : item))
+                    );
                   }}
                   className="bg-transparent text-zinc-600 text-[9px] focus:outline-none font-mono"
                 >

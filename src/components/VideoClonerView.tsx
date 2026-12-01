@@ -85,6 +85,13 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [fileBase64, setFileBase64] = useState<string>('');
   const [filePreviewUrl, setFilePreviewUrl] = useState<string>('');
+  useEffect(() => {
+    return () => {
+      if (filePreviewUrl && filePreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(filePreviewUrl);
+      }
+    };
+  }, [filePreviewUrl]);
   const [manualTranscript, setManualTranscript] = useState<string>(savedInit.manualTranscript || '');
   const [showTranscriptBox, setShowTranscriptBox] = useState<boolean>(Boolean(savedInit.showTranscriptBox));
 
@@ -169,7 +176,12 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
     if (file) {
       setSelectedFile(file);
       const blobUrl = URL.createObjectURL(file);
-      setFilePreviewUrl(blobUrl);
+      setFilePreviewUrl((prev) => {
+        if (prev && prev.startsWith('blob:')) {
+          URL.revokeObjectURL(prev);
+        }
+        return blobUrl;
+      });
 
       const reader = new FileReader();
       reader.onload = () => {

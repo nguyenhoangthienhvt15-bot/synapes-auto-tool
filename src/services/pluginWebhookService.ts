@@ -1,7 +1,15 @@
-import { Project, StoryboardScene, AspectRatio, SocialPlatformFormatId } from '../types';
+import {
+  Project,
+  StoryboardScene,
+  AspectRatio,
+  SocialPlatformFormatId,
+  VideoAiEngineConfig,
+  VideoAiEngineProvider,
+} from '../types';
 import { GeneratedScriptResult } from './aiScriptGeneratorService';
 import { PLUGIN_PRESETS, detectPluginBrand } from './aiModelDiscoveryService';
 import { getAuthHeaders } from './userProfileService';
+import { renderSceneVideoWithPolling } from './videoAiService';
 
 export interface PluginDispatchParams {
   scriptResult: GeneratedScriptResult;
@@ -15,9 +23,12 @@ export interface PluginDispatchParams {
   signal?: AbortSignal;
   scriptModelName: string;
   scriptProviderName: string;
-  pluginId: string; // 'kling' | 'runway' | 'luma' | 'sora' | 'pika' | 'hailuo' | 'custom'
+  pluginId: string; // 'zhipu-cogvideox' | 'wavespeed' | 'siliconflow' | 'fal-ai' | 'google-veo' | 'comfyui-kaggle-gpu' | 'kling' | 'runway' | 'luma' | 'sora' | 'pika' | 'hailuo' | 'custom'
   pluginEndpoint?: string;
   pluginToken?: string;
+  pluginInputMapping?: string;
+  pluginOutputMapping?: string;
+  videoAiEngine?: VideoAiEngineConfig;
   userPrompt: string;
   onProgress?: (stepText: string, percent: number) => void;
 }
@@ -162,6 +173,9 @@ export async function dispatchScriptToPluginEngine(
     pluginId,
     pluginEndpoint,
     pluginToken,
+    pluginInputMapping,
+    pluginOutputMapping,
+    videoAiEngine,
     userPrompt,
     onProgress,
   } = params;
@@ -171,140 +185,12 @@ export async function dispatchScriptToPluginEngine(
   }
 
   const preset = PLUGIN_PRESETS.find((p) => p.id === pluginId) || PLUGIN_PRESETS[0];
-  const pluginBrand = preset?.brand || detectPluginBrand(pluginEndpoint || '');
+  const pluginBrand = preset?.brand || detectPluginBrand(pluginEndpoint || '', undefined, pluginToken);
   const pluginName = preset?.name || 'Plugin Webhook Engine';
-  const endpoint = pluginEndpoint || preset?.endpointUrl || 'https://api.klingai.com/v1/videos/text2video';
+  const endpoint = String(pluginEndpoint || preset?.endpointUrl || '').trim();
 
-  onProgress?.(`Đang chuẩn bị kịch bản từ ${scriptProviderName} (${scriptModelName})...`, 25);
+  onProgress?.(`Đang chuẩn bị kịch bản từ ${scriptProviderName} (${scriptModelName})...`, 20);
 
-  // Chuẩn bị payload chuẩn OpenAPI gửi sang công cụ Plugin
-  const webhookPayload = {
-    event: 'synapes.plugin.generate_video',
-    version: '2.0',
-    timestamp: new Date().toISOString(),
-    sourcePrompt: userPrompt,
-    aspectRatio,
-    platformFormat: platformFormat || (aspectRatio === '16:9' ? 'youtube-long-16-9' : 'tiktok-viral-9-16'),
-    platformFormatLabel: platformFormatLabel || '',
-    hasReferenceImage: Boolean(attachedImageDataUrl),
-    hasCustomAudio: Boolean(attachedAudioUrl),
-    scriptBrain: {
-      provider: scriptProviderName,
-      model: scriptModelName,
-      title: scriptResult.title,
-      genre: scriptResult.videoGenre,
-      domain: scriptResult.topicDomain,
-    },
-    pluginTarget: {
-      id: pluginId,
-      name: pluginName,
-      brand: pluginBrand,
-      endpoint,
-    },
-    scenes: scriptResult.storyboard.map((s) => ({
-      sceneNumber: s.sceneNumber,
-      headline: s.headline,
-      durationSec: s.endSec - s.startSec,
-      voiceover: s.voiceover,
-      visualPrompt: s.visualPrompt,
-      cameraMotion: s.cameraMotion,
-      lightingStyle: s.lightingStyle,
-      transition: s.transition,
-    })),
-    audioTrack: {
-      musicName: scriptResult.musicTrack.name,
-      voiceName: scriptResult.voiceoverTrack.voiceName,
-    },
-    callbackUrl: 'https://synapes-auto-tool.onrender.com/api/webhook/review',
-  };
-
-  onProgress?.(`Đang gửi tín hiệu Webhook tới ${pluginName}...`, 55);
-
-  let remoteSuccess = false;
-  let remoteVideoUrl = '';
-  let asyncJobId = '';
-
-  const hasValidExternalToken =
-    Boolean(endpoint) &&
-    !endpoint.includes('your-custom-api.com') &&
-    typeof pluginToken === 'string' &&
-    pluginToken.trim().length > 10;
-
-  if (hasValidExternalToken) {
-    const controller = new AbortController();
-    // Hàng đợi bất đồng bộ cho AI Video Diffusion (60.000ms >= 15.000ms chuẩn kiểm định)
-    const timeoutId = setTimeout(() => controller.abort(), ASYNC_RENDER_TIMEOUT_MS);
-    const onExternalAbort = () => controller.abort();
-    signal?.addEventListener('abort', onExternalAbort, { once: true });
-
-    try {
-      const response = await fetch('/api/plugin/dispatch', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeaders(),
-        },
-        body: JSON.stringify({
-          provider: pluginBrand,
-          endpoint,
-          apiKey: pluginToken,
-          payload: webhookPayload,
-        }),
-        signal: controller.signal,
-      });
-
-      if (response.ok) {
-        const json = await response.json();
-        if (json?.dispatched) {
-          remoteSuccess = true;
-          asyncJobId = String(json.jobId || '');
-          remoteVideoUrl = json.data?.video_url || json.data?.url || json.data?.data?.url || '';
-        }
-      }
-    } catch (netErr) {
-      if (signal?.aborted) {
-        throw new DOMException('Người dùng đã hủy tác vụ khởi tạo dự án.', 'AbortError');
-      }
-      console.warn('Plugin async dispatch notice:', netErr);
-    } finally {
-      clearTimeout(timeoutId);
-      signal?.removeEventListener('abort', onExternalAbort);
-    }
-  } else {
-    try {
-      const queueRes = await fetch('/api/render-jobs/submit', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeaders(),
-        },
-        body: JSON.stringify({
-          prompt: scriptResult.title || userPrompt,
-          provider: pluginId || 'comfyui-kaggle-gpu',
-        }),
-      });
-      if (queueRes.ok) {
-        const qJson = await queueRes.json().catch(() => ({}));
-        asyncJobId = String(qJson?.jobId || '');
-      }
-    } catch {
-      // Sẵn sàng chạy trên sân khấu Three.js / Tranh giấy trình duyệt
-    }
-  }
-
-  if (signal?.aborted) {
-    throw new DOMException('Người dùng đã hủy tác vụ khởi tạo dự án.', 'AbortError');
-  }
-
-  if (remoteSuccess) {
-    onProgress?.(`Đã nhận Job ${asyncJobId || 'hợp lệ'} từ máy chủ ${pluginName}...`, 85);
-  } else {
-    onProgress?.(`Đang khởi tạo hàng đợi tác vụ ${asyncJobId || ''} & cấu trúc phân cảnh cho ${pluginName}...`, 85);
-  }
-
-  const chosenVideoUrl = remoteVideoUrl || scriptResult.videoUrl || '';
-
-  // Gán clipUrl thật nếu có từ API và phân bổ nhiều ảnh tư liệu đính kèm của người dùng qua các phân cảnh
   const galleryList =
     attachedImages && attachedImages.length > 0
       ? attachedImages.map((img) => img.dataUrl).filter(Boolean)
@@ -319,7 +205,7 @@ export async function dispatchScriptToPluginEngine(
         : sc.customMediaUrl || (idx === 0 && galleryList[0] ? galleryList[0] : undefined);
     return {
       ...sc,
-      clipUrl: sc.clipUrl || remoteVideoUrl || '',
+      clipUrl: sc.clipUrl || '',
       imageUrl: pickedCustomImg || sc.imageUrl,
       ...(pickedCustomImg
         ? { customMediaUrl: pickedCustomImg, customMediaType: 'image' as const }
@@ -327,8 +213,6 @@ export async function dispatchScriptToPluginEngine(
       customAudioUrl: idx === 0 && attachedAudioUrl ? attachedAudioUrl : sc.customAudioUrl,
     };
   });
-
-  onProgress?.(`Đang hoàn tất đóng gói kịch bản vào Hàng Chờ Duyệt...`, 100);
 
   const now = new Date();
   const projId = `prj-plugin-${Date.now()}`;
@@ -352,11 +236,76 @@ export async function dispatchScriptToPluginEngine(
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  const newProject: Project = {
+  const resolveMappedProvider = (idOrBrand: string): VideoAiEngineProvider => {
+    switch (idOrBrand) {
+      case 'zhipu-cogvideox':
+        return 'zhipu-cogvideox';
+      case 'wavespeed':
+        return 'wavespeed';
+      case 'siliconflow':
+        return 'siliconflow';
+      case 'fal-ai':
+        return 'fal-ai';
+      case 'google-veo':
+        return 'google-veo';
+      case 'runway':
+        return 'runway';
+      case 'kling':
+        return 'kling-official';
+      case 'comfyui-kaggle-gpu':
+        return 'comfyui-kaggle-gpu';
+      default:
+        return 'custom-plugin-url';
+    }
+  };
+
+  const isValidCustomEndpoint =
+    Boolean(endpoint) &&
+    /^https:\/\//i.test(endpoint) &&
+    !endpoint.includes('your-custom-api.com');
+  const cleanToken = String(pluginToken || '').trim();
+  const hasPluginTokenOrWebhook =
+    isValidCustomEndpoint &&
+    (cleanToken.length > 5 ||
+      pluginId === 'custom' ||
+      pluginId === 'comfyui-kaggle-gpu' ||
+      pluginBrand === 'comfyui-kaggle-gpu');
+
+  const hasSavedVideoAiEngine = Boolean(
+    videoAiEngine &&
+      (videoAiEngine.provider === 'comfyui-kaggle-gpu'
+        ? /^https:\/\//i.test(String(videoAiEngine.workerUrl || '').trim())
+        : String(videoAiEngine.apiKey || '').trim().length >= 8)
+  );
+
+  let targetEngine: VideoAiEngineConfig | null = null;
+  if (hasPluginTokenOrWebhook) {
+    const mappedProv = resolveMappedProvider(pluginId || pluginBrand);
+    targetEngine = {
+      provider: mappedProv,
+      apiKey: cleanToken,
+      workerUrl: mappedProv === 'comfyui-kaggle-gpu' ? endpoint : '',
+      endpointUrl: endpoint,
+      inputMapping: pluginInputMapping || preset?.inputMapping || '',
+      outputMapping: pluginOutputMapping || preset?.outputMapping || '',
+      modelId: preset?.defaultModel || 'custom-video',
+      durationSec: 5,
+    };
+  } else if (hasSavedVideoAiEngine && videoAiEngine) {
+    targetEngine = videoAiEngine;
+  }
+
+  let remoteSuccess = false;
+  let remoteVideoUrl = '';
+  let completedClips = 0;
+  let lastRenderError = '';
+  let asyncJobId = '';
+
+  const draftProject: Project = {
     id: projId,
     code: `SYN-${codeNum}`,
     title: cleanTitle || scriptResult.title,
-    status: 'pending_approval', // 100% gửi về hàng chờ duyệt cho người dùng xem và quyết định
+    status: 'pending_approval',
     aspectRatio,
     platformFormat: platformFormat || (aspectRatio === '16:9' ? 'youtube-long-16-9' : 'tiktok-viral-9-16'),
     platformFormatLabel: cleanFormatLabel,
@@ -364,7 +313,7 @@ export async function dispatchScriptToPluginEngine(
     newsTickerText: scriptResult.newsTickerText,
     duration: scriptResult.duration,
     targetChannels: resolvedChannels,
-    videoUrl: chosenVideoUrl,
+    videoUrl: scriptResult.videoUrl || '',
     thumbnailUrl: galleryList[0] || attachedImageDataUrl || scriptResult.thumbnailUrl,
     attachedImages: attachedImages && attachedImages.length > 0 ? attachedImages : undefined,
     musicTrack: scriptResult.musicTrack,
@@ -380,23 +329,129 @@ export async function dispatchScriptToPluginEngine(
     },
     aiSource: {
       type: 'plugin',
-      name: remoteSuccess ? `${pluginName}` : `${pluginName} (Chế độ Fallback Studio • Chưa kết nối Webhook ngoài)`,
-      model: remoteSuccess ? `${scriptModelName}` : `${scriptModelName} • Fallback Blueprint`,
-      pluginUrl: remoteSuccess ? endpoint : '',
+      name: pluginName,
+      model: scriptModelName,
+      pluginUrl: isValidCustomEndpoint ? endpoint : '',
     },
     ...(scriptResult.tokenTelemetry ? { tokenTelemetry: scriptResult.tokenTelemetry } : {}),
     createdAt: now.toISOString(),
     storyboard: updatedStoryboard,
   };
 
+  if (targetEngine && updatedStoryboard.length > 0) {
+    const totalScenes = updatedStoryboard.length;
+    onProgress?.(
+      `Đang gửi yêu cầu sinh video chuyển động tới ${pluginName} (${totalScenes} cảnh)...`,
+      28
+    );
+
+    for (let i = 0; i < totalScenes; i += 1) {
+      if (signal?.aborted) {
+        throw new DOMException('Người dùng đã hủy tác vụ khởi tạo dự án.', 'AbortError');
+      }
+      const sc = updatedStoryboard[i];
+      try {
+        const res = await renderSceneVideoWithPolling({
+          scene: sc,
+          project: draftProject,
+          videoAiEngine: targetEngine,
+          aspectRatio,
+          signal,
+          onStatus: (_st, detail) => {
+            const pct = 28 + Math.min(68, Math.round(((i + 0.5) / totalScenes) * 68));
+            onProgress?.(`Cảnh ${i + 1}/${totalScenes}: ${detail}`, pct);
+          },
+        });
+        updatedStoryboard[i] = {
+          ...sc,
+          clipUrl: res.videoUrl,
+          videoJobId: res.jobId,
+          videoJobStatus: 'completed',
+          videoProvider: res.provider,
+        };
+        if (!remoteVideoUrl) remoteVideoUrl = res.videoUrl;
+        if (!asyncJobId) asyncJobId = res.jobId;
+        completedClips += 1;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') {
+          throw err;
+        }
+        lastRenderError = String((err as Error)?.message || err);
+        updatedStoryboard[i] = {
+          ...sc,
+          videoJobStatus: 'failed',
+        };
+      }
+    }
+
+    remoteSuccess = completedClips > 0;
+  } else {
+    try {
+      const queueRes = await fetch('/api/render-jobs/submit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          prompt: scriptResult.title || userPrompt,
+          provider: pluginId || 'comfyui-kaggle-gpu',
+        }),
+      });
+      if (queueRes.ok) {
+        const qJson = await queueRes.json().catch(() => ({}));
+        asyncJobId = String(qJson?.jobId || '');
+      }
+    } catch {
+      // Giữ trạng thái hàng đợi kịch bản nội bộ khi chưa gắn Key / Plugin URL
+    }
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('Người dùng đã hủy tác vụ khởi tạo dự án.', 'AbortError');
+  }
+
+  if (remoteSuccess) {
+    onProgress?.(
+      `Đã thu & lưu ${completedClips}/${updatedStoryboard.length} video chuyển động từ ${pluginName} về SYNAPES STUDIO!`,
+      100
+    );
+  } else {
+    onProgress?.(
+      targetEngine
+        ? `Chưa thu được video từ ${pluginName} (${lastRenderError || 'lỗi kết nối'}) — đang lưu vào Chờ Duyệt...`
+        : `Đang lưu kịch bản vào Hàng Chờ Duyệt (chưa kết nối Plugin URL / Video Key ngoài)...`,
+      100
+    );
+  }
+
+  const chosenVideoUrl = remoteVideoUrl || scriptResult.videoUrl || '';
+  const newProject: Project = {
+    ...draftProject,
+    videoUrl: chosenVideoUrl,
+    storyboard: updatedStoryboard,
+    aiSource: {
+      type: 'plugin',
+      name: remoteSuccess
+        ? `${pluginName} (${completedClips}/${updatedStoryboard.length} clips saved)`
+        : `${pluginName} (Chế độ Fallback Studio • ${targetEngine ? 'Lỗi kết nối ngoài' : 'Chưa kết nối Webhook ngoài'})`,
+      model: remoteSuccess ? `${scriptModelName}` : `${scriptModelName} • Fallback Blueprint`,
+      pluginUrl: remoteSuccess && isValidCustomEndpoint ? endpoint : '',
+    },
+  };
+
+  const resultMessage = remoteSuccess
+    ? `Đã gửi yêu cầu qua ${pluginName} và thu & lưu thành công ${completedClips}/${updatedStoryboard.length} clip video chuyển động về SYNAPES STUDIO!`
+    : targetEngine
+      ? `Đã kết nối [${pluginName}] nhưng không nhận được clip video (${lastRenderError || 'lỗi kết nối'}). Kịch bản đã lưu ở Bàn Chờ Duyệt để kiểm tra Key / Plugin URL.`
+      : `Không kết nối được Plugin ngoài [${pluginName}] — hệ thống đã tự động chuyển về hàng đợi kịch bản nội bộ tại Bàn Chờ Duyệt (không gán nhãn render ngoài giả lập).`;
+
   return {
     success: true,
     project: newProject,
     pluginBrand,
     pluginName,
-    message: remoteSuccess
-      ? `Đã đồng bộ trực tiếp với máy chủ ${pluginName}. Video đã được gửi về Bàn Chờ Duyệt!`
-      : `Không kết nối được Plugin ngoài [${pluginName}] — hệ thống đã tự động chuyển về hàng đợi kịch bản nội bộ tại Bàn Chờ Duyệt (không gán nhãn render ngoài giả lập).`,
+    message: resultMessage,
   };
 }
 

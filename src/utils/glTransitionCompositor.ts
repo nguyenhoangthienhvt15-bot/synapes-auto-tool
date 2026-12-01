@@ -376,3 +376,25 @@ export function applyGlSceneTransition(
 
   drawCanvas2dFallbackTransition(targetCtx, fromCanvas, toCanvas, W, H, p, preset);
 }
+
+/**
+ * Releases cached WebGL shader programs, textures, buffers, and context.
+ */
+export function disposeGlTransitionCompositor(): void {
+  if (!cachedGl) return;
+  try {
+    const { gl, programs, fromTex, toTex, buffer } = cachedGl;
+    for (const prog of programs.values()) {
+      gl.deleteProgram(prog);
+    }
+    programs.clear();
+    if (fromTex) gl.deleteTexture(fromTex);
+    if (toTex) gl.deleteTexture(toTex);
+    if (buffer) gl.deleteBuffer(buffer);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  } catch {
+    // ignore WebGL cleanup errors
+  } finally {
+    cachedGl = null;
+  }
+}

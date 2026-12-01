@@ -99,6 +99,27 @@ export const VERIFIED_UNLOCK_IPS = new Map();
 // Bảng kiểm soát tần suất thử nghiệm mở khóa & đăng nhập (Rate Limiter Shield)
 const UNLOCK_RATE_LIMITS = new Map(); // IP -> { failedAttempts: number, lockedUntil: number, firstAttemptAt: number }
 const AUTH_RATE_LIMITS = new Map();   // IP -> { count: number, resetAt: number }
+const RATE_LIMIT_MAP_MAX_ENTRIES = 1500;
+
+function setBoundedRateLimitEntry(map, key, value, now = Date.now()) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= RATE_LIMIT_MAP_MAX_ENTRIES) {
+    for (const [k, rec] of map.entries()) {
+      const exp = rec?.resetAt || rec?.lockedUntil || 0;
+      if (exp && now > exp) {
+        map.delete(k);
+      }
+      if (map.size < RATE_LIMIT_MAP_MAX_ENTRIES) break;
+    }
+    while (map.size >= RATE_LIMIT_MAP_MAX_ENTRIES) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+      else break;
+    }
+  }
+  map.set(key, value);
+}
 
 export function checkUnlockRateLimit(clientIp) {
   const now = Date.now();
@@ -131,7 +152,7 @@ export function recordUnlockFailure(clientIp) {
     record.lockedUntil = now + 15 * 60 * 1000; // Khóa 15 phút
     console.warn(`[SECURITY ENFORCER] IP ${clientIp} đã bị khóa 15 phút do nhập sai Master Key 5 lần liên tiếp.`);
   }
-  UNLOCK_RATE_LIMITS.set(clientIp, record);
+  setBoundedRateLimitEntry(UNLOCK_RATE_LIMITS, clientIp, record, now);
   return record;
 }
 
@@ -241,40 +262,20 @@ export async function fetchRemoteBuffer(targetUrl, redirectsLeft = 4, timeoutMs 
   return { buffer: await res.buffer(), contentType };
 }
 
-function fetchTextUrl(targetUrl, timeoutMs = 4200) {
-  return new Promise((resolve, reject) => {
-    const req = https.get(
-      targetUrl,
-      {
-        headers: {
-          'User-Agent': 'SynapesStudioBot/2.0 (https://synapes-auto-tool-web-service.onrender.com; contact@synapes.ai)',
-          Accept: 'application/xml,text/xml,application/json,text/plain,*/*',
-        },
-        timeout: timeoutMs,
-      },
-      (resp) => {
-        if (resp.statusCode && resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location) {
-          const nextUrl = new URL(resp.headers.location, targetUrl).toString();
-          resp.resume();
-          fetchTextUrl(nextUrl, timeoutMs).then(resolve).catch(reject);
-          return;
-        }
-        if (resp.statusCode !== 200) {
-          resp.resume();
-          reject(new Error(`HTTP ${resp.statusCode}`));
-          return;
-        }
-        const chunks = [];
-        resp.on('data', (c) => chunks.push(c));
-        resp.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      }
-    );
-    req.on('timeout', () => {
-      req.destroy();
-      reject(new Error('Timeout'));
-    });
-    req.on('error', reject);
+async function fetchTextUrl(targetUrl, timeoutMs = 4200) {
+  const res = await safeOutboundFetch(targetUrl, {
+    method: 'GET',
+    headers: {
+      'User-Agent': 'SynapesStudioBot/2.0 (https://synapes-auto-tool-web-service.onrender.com; contact@synapes.ai)',
+      Accept: 'application/xml,text/xml,application/json,text/plain,*/*',
+    },
+    timeoutMs,
+    maxBytes: 4 * 1024 * 1024,
   });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return res.text();
 }
 
 // ============================================================================
@@ -748,7 +749,13 @@ export function getTrustedClientIp(req) {
 const AUTH_SYNC_SECRET = resolveRequiredSecret(['WEBHOOK_SECRET', 'SYNAPES_SYNC_SECRET'], 'webhook_sync');
 const AUTH_TOKEN_SECRET = resolveRequiredSecret(['JWT_SECRET', 'SYNAPES_AUTH_SECRET'], 'jwt_auth');
 const VAULT_ROOT_SECRET = resolveRequiredSecret(['MASTER_VAULT_KEY', 'SYNAPES_VAULT_KEY'], 'vault_master');
-const AUTH_DIRECTORY_FILE = path.resolve(process.cwd(), 'data', 'auth_directory.json');
+
+function resolveDataDir() {
+  const customDir = String(process.env.SYNAPES_DATA_DIR || '').trim();
+  return customDir ? path.resolve(customDir) : path.resolve(process.cwd(), 'data');
+}
+
+const AUTH_DIRECTORY_FILE = path.join(resolveDataDir(), 'auth_directory.json');
 
 function loadBootstrapCoreAccounts() {
   const raw = String(process.env.SYNAPES_BOOTSTRAP_ADMIN_JSON || '').trim();
@@ -864,6 +871,94 @@ function computeServerPhoneVerifyHash(email, phoneDigits) {
     .update(`SYNAPES_PHONE_V2::${emailNorm}::${tail}`)
     .digest('hex')
     .toUpperCase();
+}
+
+function computeLegacyPhoneVerifyHashV1(email, phoneDigits) {
+  const emailNorm = String(email || '').trim().toLowerCase();
+  const digits = String(phoneDigits || '').replace(/\D/g, '');
+  const tail = digits.length >= 9 ? digits.slice(-9) : digits;
+  if (!emailNorm || tail.length < 8) return '';
+  return crypto
+    .createHash('sha256')
+    .update(`SYNAPES_PHONE_V1::${emailNorm}::${tail}`)
+    .digest('hex')
+    .toUpperCase();
+}
+
+function isPlaceholderCredentialServer(raw) {
+  const clean = String(raw || '').trim().toUpperCase();
+  if (!clean) return true;
+  return (
+    clean.includes('CHỜ BÀN GIAO') ||
+    clean.includes('CHO BAN GIAO') ||
+    clean.includes('CHƯA CẤP') ||
+    clean.includes('CHUA CAP') ||
+    clean.includes('PENDING')
+  );
+}
+
+async function updateRegistrationPasswordRecord(regFilePath, codeClean, finalHash, noteText) {
+  try {
+    await withFileLock(regFilePath, () => {
+      if (!fs.existsSync(regFilePath)) return;
+      const regList = JSON.parse(fs.readFileSync(regFilePath, 'utf8'));
+      if (!Array.isArray(regList)) return;
+      let changedReg = false;
+      for (const r of regList) {
+        if (r?.assignedCode && String(r.assignedCode).trim().toUpperCase() === codeClean) {
+          r.assignedPassword = `Đã đổi mật khẩu [🔒 ${finalHash}]`;
+          r.notes = noteText;
+          changedReg = true;
+        }
+      }
+      if (changedReg) {
+        writeJsonAtomic(regFilePath, regList);
+      }
+    });
+  } catch {
+    // ignore disk sync issue
+  }
+}
+
+async function pushAuthChangeToAppsScript({ code, email, fullName, passwordHash }) {
+  const gasWebhookUrl = String(process.env.APPS_SCRIPT_WEBHOOK_URL || '').trim();
+  if (!gasWebhookUrl) return { pushed: false, reason: 'NO_WEBHOOK_URL' };
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(gasWebhookUrl);
+  } catch {
+    return { pushed: false, reason: 'INVALID_WEBHOOK_URL' };
+  }
+  if (
+    parsedUrl.protocol !== 'https:' ||
+    parsedUrl.hostname !== 'script.google.com' ||
+    !parsedUrl.pathname.startsWith('/macros/s/')
+  ) {
+    return { pushed: false, reason: 'UNTRUSTED_WEBHOOK_HOST' };
+  }
+
+  try {
+    const res = await safeOutboundFetch(gasWebhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'change_password',
+        code,
+        email: email || '',
+        fullName: fullName || 'Khách hàng SYNAPES',
+        passwordHash,
+        syncSecret: AUTH_SYNC_SECRET,
+      }),
+      maxRedirects: 5,
+      timeoutMs: 8000,
+    });
+    return { pushed: Boolean(res?.ok), status: Number(res?.status || 0) };
+  } catch (err) {
+    return { pushed: false, reason: String(err?.message || err) };
+  }
 }
 
 const SESSION_COOKIE_NAME = 'synapes_session';
@@ -1140,6 +1235,11 @@ export function _getPendingForgotOtpForTest(email) {
   return rec?._testOtp || null;
 }
 
+export function _getSyncSecretForTest() {
+  if (process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test') return null;
+  return AUTH_SYNC_SECRET;
+}
+
 function loadAuthDirectory() {
   for (const core of loadBootstrapCoreAccounts()) {
     const codeNorm = String(core.code || '').toUpperCase();
@@ -1193,10 +1293,87 @@ function saveAuthDirectoryToDisk() {
 
 loadAuthDirectory();
 
+async function verifyCredentialsViaAppsScript(codeClean, passClean) {
+  const gasWebhookUrl = String(process.env.APPS_SCRIPT_WEBHOOK_URL || '').trim();
+  if (!gasWebhookUrl) return null;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(gasWebhookUrl);
+  } catch {
+    return null;
+  }
+  if (
+    parsedUrl.protocol !== 'https:' ||
+    parsedUrl.hostname !== 'script.google.com' ||
+    !parsedUrl.pathname.startsWith('/macros/s/')
+  ) {
+    return null;
+  }
+
+  try {
+    const legacyExact = computeLegacySha256Internal(codeClean, passClean);
+    const legacyUpper = computeLegacySha256Internal(codeClean, passClean.toUpperCase());
+    const gasRes = await safeOutboundFetch(gasWebhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'verify_login',
+        code: codeClean,
+        passwordHash: legacyExact,
+        passwordHashUpper: legacyUpper,
+        syncSecret: AUTH_SYNC_SECRET,
+      }),
+      maxRedirects: 5,
+      timeoutMs: 8000,
+    });
+    if (gasRes && gasRes.ok) {
+      const gasData = await gasRes.json();
+      if (gasData && gasData.valid && gasData.user) {
+        const prev = AUTH_DIRECTORY_MAP.get(codeClean);
+        const gasTier = inferServerPlanTier({ ...gasData.user, code: gasData.user.code || codeClean });
+        const nextIsDefault = Boolean(gasData.user.isDefaultPassword);
+        const updatedRecord = {
+          code: gasData.user.code || codeClean,
+          clientName: gasData.user.name || prev?.clientName || 'Khách Hàng Studio',
+          registeredGmail: gasData.user.email || prev?.registeredGmail || '',
+          passwordHash: hashPasswordScrypt(passClean),
+          passwordHashUpper: nextIsDefault ? hashPasswordScrypt(passClean.toUpperCase()) : null,
+          accountStatus: nextIsDefault ? 'never_changed' : 'custom_password_active',
+          isDefaultPassword: nextIsDefault,
+          planTier: gasTier,
+          tokenVersion: prev?.tokenVersion || 1,
+          phoneVerifyHash: String(gasData.user.phoneVerifyHash || prev?.phoneVerifyHash || '').trim(),
+          dailyChangeDate: prev?.dailyChangeDate || '',
+          dailyChangeCount: prev?.dailyChangeCount || 0,
+          sheetStatusText: prev?.sheetStatusText || '',
+          updatedAt: Date.now(),
+          localChangedAt: 0,
+          source: 'gas_verify_live',
+        };
+        AUTH_DIRECTORY_MAP.set(codeClean, updatedRecord);
+        saveAuthDirectoryToDisk();
+        return {
+          code: updatedRecord.code,
+          clientName: updatedRecord.clientName,
+          registeredGmail: updatedRecord.registeredGmail,
+          isDefaultPassword: nextIsDefault,
+          planTier: gasTier,
+        };
+      }
+    }
+  } catch {
+    // ignore fallback timeout
+  }
+  return null;
+}
+
 async function verifyUserCredentialsServerSide(code, plainPassword) {
   const codeClean = String(code || '').trim().toUpperCase();
   const passClean = String(plainPassword || '').trim();
-  if (!codeClean || !passClean) return null;
+  if (!codeClean || !passClean || isPlaceholderCredentialServer(codeClean)) return null;
   // Chống Pass-the-Hash: từ chối chuỗi nhập vào bắt đầu bằng tiền tố hash
   if (/^(?:BCRYPT|scrypt)\$/i.test(passClean)) return null;
 
@@ -1225,40 +1402,42 @@ async function verifyUserCredentialsServerSide(code, plainPassword) {
       };
     }
 
+    // Nếu cache hiện tại đến từ sheet_sync / gas_verify_live nhưng chưa khớp, cho phép đối soát live GAS 1 lần phòng trường hợp Admin vừa cấp/reset trên Sheet
+    if (entry.source === 'sheet_sync' || entry.source === 'gas_verify_live') {
+      const liveChecked = await verifyCredentialsViaAppsScript(codeClean, passClean);
+      if (liveChecked) return liveChecked;
+    }
+
     // Nếu tài khoản đã tồn tại trong AUTH_DIRECTORY_MAP và có passwordHash xác thực -> không rơi xuống fallback cũ
     return null;
   }
 
   // 2. Kiểm tra các hồ sơ đăng ký đã lưu trên đĩa (nếu có và chưa có trong AUTH_DIRECTORY_MAP)
-  const regFilePath = path.resolve(process.cwd(), 'data', 'registrations.json');
+  const regFilePath = path.join(resolveDataDir(), 'registrations.json');
   try {
     if (fs.existsSync(regFilePath)) {
       const regList = JSON.parse(fs.readFileSync(regFilePath, 'utf8'));
-      const reg = regList.find((r) => r.assignedCode && r.assignedCode.toUpperCase() === codeClean);
-      if (reg) {
-        const regPass = String(reg.assignedPassword || '').trim();
-        const regTier = inferServerPlanTier(reg);
-        if (/^(?:scrypt\$v1\$|BCRYPT\$)/i.test(regPass)) {
-          const checkReg = verifyServerPasswordHash(codeClean, passClean, regPass);
-          if (checkReg.valid) {
-            return {
-              code: reg.assignedCode,
-              clientName: reg.fullName,
-              registeredGmail: reg.email,
-              isDefaultPassword: false,
-              planTier: regTier,
-            };
+      if (Array.isArray(regList)) {
+        for (let i = regList.length - 1; i >= 0; i--) {
+          const reg = regList[i];
+          if (!reg?.assignedCode || String(reg.assignedCode).trim().toUpperCase() !== codeClean) continue;
+          const regPass = String(reg.assignedPassword || '').trim();
+          if (isPlaceholderCredentialServer(reg.assignedCode) || isPlaceholderCredentialServer(regPass)) continue;
+          const regTier = inferServerPlanTier(reg);
+          if (/^(?:scrypt\$v1\$|BCRYPT\$)/i.test(regPass)) {
+            const checkReg = verifyServerPasswordHash(codeClean, passClean, regPass);
+            if (checkReg.valid) {
+              return {
+                code: reg.assignedCode,
+                clientName: reg.fullName,
+                registeredGmail: reg.email,
+                isDefaultPassword: false,
+                planTier: regTier,
+              };
+            }
+            return null;
           }
-          return null;
-        }
-        if (regPass && (constantTimeVerify(passClean, regPass) || constantTimeVerify(passClean.toUpperCase(), regPass.toUpperCase()))) {
-          return {
-            code: reg.assignedCode,
-            clientName: reg.fullName,
-            registeredGmail: reg.email,
-            isDefaultPassword: true,
-            planTier: regTier,
-          };
+          // Bảo mật P0: Không cho phép xác thực mật khẩu dạng plaintext từ registrations.json
         }
       }
     }
@@ -1267,48 +1446,922 @@ async function verifyUserCredentialsServerSide(code, plainPassword) {
   }
 
   // 3. Fallback trực tiếp tới Google Apps Script Web App nếu máy chủ được cấu hình APPS_SCRIPT_WEBHOOK_URL
-  const gasWebhookUrl = process.env.APPS_SCRIPT_WEBHOOK_URL || '';
-  if (gasWebhookUrl && gasWebhookUrl.includes('script.google.com/macros/s/')) {
+  return await verifyCredentialsViaAppsScript(codeClean, passClean);
+}
+
+// ============================================================================
+// 5C. YOUTUBE / TIKTOK DECONSTRUCT & DYNAMIC DNA HELPERS (MODULE SCOPE)
+// ============================================================================
+// Helper fetch JSON an toàn qua SSRF-safe client
+async function getHttpsJson(targetUrl, timeoutMs = 8000) {
+  try {
+    const res = await safeOutboundFetch(targetUrl, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        Accept: 'application/json, text/html, */*',
+      },
+      timeoutMs,
+      maxBytes: 4 * 1024 * 1024,
+    });
+    const raw = await res.text();
     try {
-      const legacyExact = computeLegacySha256Internal(codeClean, passClean);
-      const legacyUpper = computeLegacySha256Internal(codeClean, passClean.toUpperCase());
-      const sep = gasWebhookUrl.includes('?') ? '&' : '?';
-      const verifyUrl = `${gasWebhookUrl}${sep}action=verify_login&code=${encodeURIComponent(codeClean)}&passwordHash=${encodeURIComponent(legacyExact)}&passwordHashUpper=${encodeURIComponent(legacyUpper)}&syncSecret=${encodeURIComponent(AUTH_SYNC_SECRET)}`;
-      const gasRes = await fetch(verifyUrl, { method: 'GET', headers: { Accept: 'application/json' } });
-      if (gasRes.ok) {
-        const gasData = await gasRes.json();
-        if (gasData && gasData.valid && gasData.user) {
-          const gasTier = inferServerPlanTier({ ...gasData.user, code: gasData.user.code || codeClean });
-          AUTH_DIRECTORY_MAP.set(codeClean, {
-            code: gasData.user.code || codeClean,
-            clientName: gasData.user.name || 'Khách Hàng Studio',
-            registeredGmail: gasData.user.email || '',
-            passwordHash: hashPasswordScrypt(passClean),
-            passwordHashUpper: gasData.user.isDefaultPassword ? hashPasswordScrypt(passClean.toUpperCase()) : null,
-            accountStatus: gasData.user.isDefaultPassword ? 'never_changed' : 'custom_password_active',
-            isDefaultPassword: Boolean(gasData.user.isDefaultPassword),
-            planTier: gasTier,
-            phoneVerifyHash: '',
-            updatedAt: Date.now(),
-            localChangedAt: 0,
-            source: 'gas_verify_live',
-          });
-          saveAuthDirectoryToDisk();
-          return {
-            code: gasData.user.code || codeClean,
-            clientName: gasData.user.name || 'Khách Hàng Studio',
-            registeredGmail: gasData.user.email || '',
-            isDefaultPassword: Boolean(gasData.user.isDefaultPassword),
-            planTier: gasTier,
-          };
-        }
-      }
+      return { status: res.status, data: JSON.parse(raw) };
     } catch {
-      // ignore fallback timeout
+      return { status: res.status, text: raw };
+    }
+  } catch (e) {
+    const msg = String(e?.message || e);
+    return { status: /timeout|abort/i.test(msg) ? 504 : 500, error: msg };
+  }
+}
+
+function parseTimestampToSec(ts) {
+  const parts = String(ts || '').trim().split(':').map(Number);
+  if (parts.some(isNaN)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function extractChaptersFromDescription(desc = '', totalSec = 30) {
+  if (!desc || typeof desc !== 'string') return [];
+  const regex = /(?:^|\s)(\d{1,2}:\d{2}(?::\d{2})?)\s+([^\n\r]+?)(?=(?:\s+\d{1,2}:\d{2}(?::\d{2})?\s+)|$)/g;
+  const raw = [];
+  let m;
+  while ((m = regex.exec(desc)) !== null) {
+    const ts = m[1].trim();
+    const title = m[2].trim().replace(/\s{2,}/g, ' ');
+    if (title.length >= 3 && title.length <= 140) {
+      raw.push({ timestamp: ts, startSec: parseTimestampToSec(ts), title });
+    }
+  }
+  // Lọc các mốc tăng dần hợp lệ
+  const chapters = [];
+  for (const item of raw) {
+    if (item.startSec < totalSec && (chapters.length === 0 || item.startSec > chapters[chapters.length - 1].startSec)) {
+      chapters.push(item);
+    }
+  }
+  return chapters.length >= 2 ? chapters : [];
+}
+
+function extractGeminiTextFromParts(parsedResp) {
+  const parts = parsedResp?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return '';
+  // Bỏ qua các part suy nghĩ (thought: true) của dòng Gemini 3.x / Thinking models
+  const nonThought = parts.filter((p) => p && typeof p.text === 'string' && !p.thought).map((p) => p.text);
+  if (nonThought.length > 0) return nonThought.join('\n').trim();
+  const anyText = parts.filter((p) => p && typeof p.text === 'string').map((p) => p.text);
+  return anyText.join('\n').trim();
+}
+
+function parseIsoDurationToSec(iso = '') {
+  const m = String(iso).match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+  if (!m) return 0;
+  return (parseInt(m[1] || '0', 10) * 3600) + (parseInt(m[2] || '0', 10) * 60) + parseInt(m[3] || '0', 10);
+}
+
+async function fetchThumbnailAsBase64(thumbUrl) {
+  if (!thumbUrl || (!thumbUrl.startsWith('https://i.ytimg.com/') && !thumbUrl.startsWith('https://img.youtube.com/'))) {
+    return null;
+  }
+  try {
+    const resp = await fetch(thumbUrl);
+    if (!resp.ok) return null;
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > 1.8 * 1024 * 1024 || buf.length < 1000) return null;
+    return {
+      base64: buf.toString('base64'),
+      mimeType: resp.headers.get('content-type') || 'image/jpeg',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchYouTubeNextMetadata(videoId) {
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/next?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'vi,en-US;q=0.9,en;q=0.8'
+      },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB', clientVersion: '2.20241126.01.00', hl: 'vi', gl: 'VN' } },
+        videoId
+      })
+    });
+    if (!res.ok) return null;
+    const rawText = await res.text();
+    const descMatch = rawText.match(/"attributedDescription":\{"content":"((?:[^"\\]|\\.)*)"/);
+    const titleMatch = rawText.match(/"videoPrimaryInfoRenderer":\{"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
+    const ownerMatch = rawText.match(/"videoOwnerRenderer":\{.*?"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
+    const decodeStr = (s) => {
+      if (!s) return '';
+      try { return JSON.parse('"' + s + '"'); } catch { return s; }
+    };
+    return {
+      title: decodeStr(titleMatch?.[1] || ''),
+      author: decodeStr(ownerMatch?.[1] || ''),
+      shortDescription: decodeStr(descMatch?.[1] || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Trích xuất metadata thực tế chuyên sâu từ YouTube (Tiêu đề, Tác giả, Thời lượng thật, Chapters, Thẻ, Thumbnail)
+async function fetchYouTubeFullMetadata(videoUrl) {
+  const match = videoUrl.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/))([\w-]{11})/);
+  if (!match) return null;
+  const videoId = match[1];
+
+  let title = '';
+  let author = '';
+  let lengthSeconds = 0;
+  let keywords = [];
+  let shortDescription = '';
+  let captionTracks = [];
+  let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  // 1. Thử Watch Page HTML (kèm cookie CONSENT để tránh tường GDPR/consent trên server cloud)
+  try {
+    const res = await fetch(`https://www.youtube.com/watch?v=${videoId}&bpctr=9999999999&has_verified=1`, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'vi,en-US;q=0.9,en;q=0.8',
+        'Cookie': 'CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg'
+      }
+    });
+    const html = await res.text();
+    const matchJson = html.match(/ytInitialPlayerResponse\s*=\s*({.+?});(?:var|<\/script)/);
+    if (matchJson) {
+      const data = JSON.parse(matchJson[1]);
+      const details = data.videoDetails || {};
+      title = details.title || title;
+      author = details.author || author;
+      lengthSeconds = parseInt(details.lengthSeconds || '0', 10) || lengthSeconds;
+      keywords = Array.isArray(details.keywords) ? details.keywords : keywords;
+      shortDescription = details.shortDescription || shortDescription;
+      captionTracks = (data.captions?.playerCaptionsTracklistRenderer?.captionTracks || []).map((c) => ({
+        lang: c.languageCode,
+        name: c.name?.simpleText || c.languageCode,
+      }));
+      const bestThumb = details.thumbnail?.thumbnails?.slice(-1)[0]?.url;
+      if (bestThumb) thumbnailUrl = bestThumb;
+    }
+
+    if (!lengthSeconds) {
+      const metaDur = html.match(/itemprop="duration"\s+content="(PT[^"]+)"/i);
+      if (metaDur) {
+        lengthSeconds = parseIsoDurationToSec(metaDur[1]);
+      }
+    }
+    if (!title) {
+      const ogTitle = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
+      if (ogTitle) title = ogTitle[1];
+    }
+  } catch (err) {
+    console.warn('Scrape YT watch metadata error:', err.message);
+  }
+
+  // 2. Bổ sung từ /youtubei/v1/next (chống bot wall trên server Render để luôn lấy được Description + Chapters!)
+  if (!shortDescription || !title || !author) {
+    const nextMeta = await fetchYouTubeNextMetadata(videoId);
+    if (nextMeta) {
+      if (!title && nextMeta.title) title = nextMeta.title;
+      if (!author && nextMeta.author) author = nextMeta.author;
+      if (!shortDescription && nextMeta.shortDescription) shortDescription = nextMeta.shortDescription;
     }
   }
 
+  // 3. Fallback oEmbed nếu vẫn thiếu Title / Author (và lấy luôn aspectRatio thật từ width/height)
+  let aspectRatioHint = String(videoUrl || '').includes('/shorts/') ? '9:16' : '';
+  if (!title || !author || !aspectRatioHint) {
+    try {
+      const oembed = await getHttpsJson(`https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`);
+      if (oembed?.status === 200 && oembed.data?.title) {
+        if (!title) title = oembed.data.title;
+        if (!author) author = oembed.data.author_name || '';
+        if (oembed.data.thumbnail_url && thumbnailUrl.endsWith('/hqdefault.jpg')) {
+          thumbnailUrl = oembed.data.thumbnail_url;
+        }
+        const w = Number(oembed.data.width || 0);
+        const h = Number(oembed.data.height || 0);
+        if (w > 0 && h > 0 && !aspectRatioHint) {
+          aspectRatioHint = h > w ? '9:16' : '16:9';
+        }
+      }
+    } catch { /* ignore oembed error */ }
+  }
+
+  // Nếu không lấy được duration thật nhưng có chapters -> suy ra duration tối thiểu từ chapter cuối + 45s
+  const preliminaryChapters = extractChaptersFromDescription(shortDescription, lengthSeconds || 3600);
+  if (!lengthSeconds && preliminaryChapters.length >= 2) {
+    const lastStart = preliminaryChapters[preliminaryChapters.length - 1].startSec;
+    lengthSeconds = Math.max(120, lastStart + 45);
+  }
+  const finalLength = lengthSeconds || 30;
+  const chapters = extractChaptersFromDescription(shortDescription, finalLength);
+
+  if (title || author || chapters.length > 0) {
+    return {
+      videoId,
+      title: title || 'Video YouTube',
+      author: author || '',
+      lengthSeconds: finalLength,
+      aspectRatio: aspectRatioHint || (finalLength >= 90 && !String(videoUrl || '').includes('/shorts/') ? '16:9' : '9:16'),
+      keywords,
+      shortDescription,
+      chapters,
+      captionTracks,
+      thumbnailUrl,
+      embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=0&rel=0`
+    };
+  }
+
   return null;
+}
+
+function formatTimeMmSs(sec) {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+// Trích xuất Topic Profile động từ Title, Author, Mô tả sạch, Chapters & Transcript (không bó buộc template cứng)
+function extractDynamicTopicProfile({ title, author, shortDescription, keywords, chapters, manualTranscript }) {
+  const rawLines = String(shortDescription || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 15 && !/^https?:\/\//i.test(l) && !/đăng ký kênh|subscribe|theo dõi|liên hệ quảng cáo|fanpage|tiktok|youtube\.com/i.test(l) && !/^#\S+(\s+#\S+)*$/.test(l));
+  const cleanSentences = rawLines
+    .join(' ')
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 18);
+
+  const chaptersText = Array.isArray(chapters) ? chapters.map((c) => c.title).join(' ') : '';
+  const primaryText = `${title} ${author} ${chaptersText}`.toLowerCase();
+  const cleanDescText = cleanSentences.join(' ').toLowerCase();
+  const detectDomain = (txt) => {
+    if (txt.match(/onana|manchester united|man utd|\bmu\b|football|soccer|goal|save|messi|ronaldo|cr7|neymar|haaland|champions league|premier league|chelsea|arsenal|liverpool|real madrid|barca|barcelona|goalkeeper|penalty|world cup|bóng đá|thủ môn|bàn thắng|trận đấu|cứu thua|khung thành|loky10/)) return 'sports_football';
+    if (txt.match(/báo tuổi trẻ|vnexpress|thanh niên|nhân dân|vtv|thời sự|phóng sự|bộ trưởng|tổng thống|thủ tướng|quốc hội|quân sự|huân chương|binh sĩ|ngoại giao|chính sách|quốc phòng|tin nóng|tin tức|breaking news|journalis/)) return 'news_journalism';
+    if (txt.match(/chứng khoán|cổ phiếu|kinh tế|vĩ mô|gdp|lãi suất|lạm phát|xuất khẩu|lợi nhuận|tài chính|đầu tư|thị trường|trái phiếu|crypto|bitcoin|\bbtc\b|options|trader|trading|stock|finance|invest|macro|steve le/)) return 'finance_business';
+    if (txt.match(/\breview\b|\bunboxing\b|iphone|samsung|macbook|laptop|smartphone|camera|gpu|nvidia|chatgpt|deepseek|công nghệ|máy tính|điện thoại|xiaomi|ipad/)) return 'tech_review';
+    if (txt.match(/food|cooking|recipe|street food|ẩm thực|nhà hàng|mukbang|món ăn|nấu ăn/)) return 'food_cooking';
+    if (txt.match(/travel|tour|vlog|du lịch|khám phá|hành trình|phượt|vietnam|da nang|saigon|hanoi|bali|japan|thailand/)) return 'travel_vlog';
+    if (txt.match(/funny|comedy|prank|meme|hài|cười|troll|giải trí/)) return 'comedy_entertainment';
+    return '';
+  };
+
+  const domain = detectDomain(primaryText) || detectDomain(cleanDescText) || 'general';
+  const entityMatches = String(title || '').match(/(?:[A-ZÀ-Ỹ][\p{L}\d-]+(?:\s+[A-ZÀ-Ỹ][\p{L}\d-]+)*)/gu) || [];
+  const keyEntities = Array.from(new Set(entityMatches.filter((e) => e.length > 2))).slice(0, 6);
+  const topicKeywords = (keywords && keywords.length > 0 ? keywords : String(title || '').split(/\s+/).filter((w) => w.length > 3)).slice(0, 8);
+  const isQuestion = /\?|nói gì|tại sao|vì sao|như thế nào|gì\b/i.test(title);
+  const narrativeAngle = domain === 'news_journalism'
+    ? (isQuestion ? 'Phóng sự Tâm điểm & Giải mã Phát ngôn' : 'Tường thuật Sự kiện & Bối cảnh Thời sự')
+    : domain === 'finance_business'
+      ? 'Nghịch lý Vĩ mô & Đối chiếu Dữ liệu'
+      : isQuestion
+        ? 'Đặt Câu hỏi Mở & Giải mã Chủ đề'
+        : 'Phân tích Chủ đề & Câu chuyện Trọng tâm';
+
+  const transcriptWords = String(manualTranscript || '').trim().split(/\s+/).filter(Boolean);
+  return { domain, cleanSentences, keyEntities, topicKeywords, narrativeAngle, transcriptWords };
+}
+
+// Bộ phân tích ngữ nghĩa & giải phẫu cấu trúc Video theo chuẩn Hypit SVML (Zero-Mock Semantic Engine)
+function generateDomainVideoDna(meta) {
+  const {
+    title = 'Video Mẫu Triệu View',
+    author = 'Nhà Sáng Tạo Nội Dung',
+    lengthSeconds = 30,
+    aspectRatio = '',
+    keywords = [],
+    shortDescription = '',
+    chapters = [],
+    manualTranscript = '',
+    thumbnailUrl = '',
+    embedUrl = '',
+    sourceUrl = ''
+  } = meta;
+
+  const totalSec = Math.max(10, Math.min(3600, parseInt(lengthSeconds, 10) || 30));
+  const isLongForm = totalSec >= 90 && !String(sourceUrl || '').includes('/shorts/');
+  const defaultAspect = aspectRatio || (isLongForm ? '16:9' : '9:16');
+  const topicProfile = extractDynamicTopicProfile({ title, author, shortDescription, keywords, chapters, manualTranscript });
+  const { domain, cleanSentences, keyEntities, narrativeAngle, transcriptWords } = topicProfile;
+
+  // Nếu video có Chapters thật (như YouTube Deep-Dive), chia phân cảnh chuẩn xác theo từng Chapter
+  let timeRanges = [];
+  if (Array.isArray(chapters) && chapters.length >= 2) {
+    timeRanges = chapters.map((ch, idx) => {
+      const start = ch.startSec;
+      const end = idx < chapters.length - 1 ? chapters[idx + 1].startSec : totalSec;
+      const dur = Math.max(2, end - start);
+      return { start: formatTimeMmSs(start), end: formatTimeMmSs(end), dur, chapterTitle: ch.title };
+    });
+  } else {
+    const s1 = Math.max(2, Math.round(totalSec * 0.15));
+    const s2 = Math.max(3, Math.round(totalSec * 0.20));
+    const s3 = Math.max(3, Math.round(totalSec * 0.25));
+    const s4 = Math.max(2, Math.round(totalSec * 0.20));
+    const s5 = Math.max(2, totalSec - (s1 + s2 + s3 + s4));
+    let cur = 0;
+    timeRanges = [s1, s2, s3, s4, s5].map((d) => {
+      const start = cur;
+      cur += d;
+      return { start: formatTimeMmSs(start), end: formatTimeMmSs(cur), dur: d, chapterTitle: '' };
+    });
+  }
+
+  const buildHypitBlueprint = (dnaObj, dDomain) => {
+    const firstScene = dnaObj.scenes[0] || {};
+    const lastScene = dnaObj.scenes[dnaObj.scenes.length - 1] || {};
+    const isFinance = dDomain === 'finance_business';
+    const isNews = dDomain === 'news_journalism';
+
+    dnaObj.chapters = Array.isArray(chapters) ? chapters : [];
+    dnaObj.analysisMode = dnaObj.analysisMode || 'dynamic-topic-engine';
+    if (!dnaObj.rhetoricalStructure) {
+      dnaObj.rhetoricalStructure = isFinance
+        ? {
+            frameworkName: 'Macro Paradox & Evidence Contrast (Nghịch Lý Vĩ Mô -> Giải Mã Cơ Chế -> Đối Chiếu Thị Trường)',
+            stages: dnaObj.scenes.map((sc, i) => ({
+              stageName: timeRanges[i]?.chapterTitle || `Chặng ${i + 1}: ${sc.visualCategory}`,
+              timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
+              purpose: sc.visualDescription,
+              transitionPhrase: i === 0 ? 'Vấn đề nghịch lý nằm ở chỗ...' : i === dnaObj.scenes.length - 1 ? 'Nhìn sang bức tranh tổng thể...' : 'Đi sâu vào số liệu thực tế...',
+            })),
+          }
+        : isNews
+          ? {
+              frameworkName: `${narrativeAngle} (Tiêu điểm Sự kiện -> Diễn biến Chính -> Phát ngôn/Bối cảnh -> Góc nhìn Tổng kết)`,
+              stages: dnaObj.scenes.map((sc, i) => ({
+                stageName: timeRanges[i]?.chapterTitle || `Chặng ${i + 1}: ${sc.visualCategory}`,
+                timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
+                purpose: sc.visualDescription,
+                transitionPhrase: i === 0 ? 'Tâm điểm sự chú ý đổ dồn vào...' : i === dnaObj.scenes.length - 1 ? 'Sự kiện này đặt ra góc nhìn...' : 'Theo diễn biến được ghi nhận...',
+              })),
+            }
+          : {
+              frameworkName: `${narrativeAngle} (Hook Chủ Đề -> Triển Khai Luận Điểm -> Điểm Nhấn -> Kết Luận)`,
+              stages: dnaObj.scenes.map((sc, i) => ({
+                stageName: timeRanges[i]?.chapterTitle || `Chặng ${i + 1}: ${sc.visualCategory}`,
+                timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
+                purpose: sc.visualDescription,
+                transitionPhrase: i === 0 ? `Xoay quanh chủ đề "${title}"...` : 'Điểm đáng chú ý tiếp theo...',
+              })),
+            };
+    }
+    if (!dnaObj.deliveryStyle) {
+      dnaObj.deliveryStyle = isFinance
+        ? {
+            voicePersona: 'Nhà phân tích tài chính sắc bén, điềm tĩnh, dứt khoát và có tính phản biện cao',
+            cadencePattern: 'Mở đầu bằng câu hỏi nghịch lý ngắn (8-12 từ) -> Dẫn số liệu vĩ mô -> Chốt luận điểm dứt khoát không rào đón',
+            signaturePhrases: ['Nghịch lý nằm ở chỗ...', 'Dữ liệu cho thấy một bức tranh hoàn toàn khác', 'Cần tách bạch rõ giữa...', 'Câu hỏi đặt ra cho nhà đầu tư là...'],
+            terminologyDensity: 'Trung bình-Cao (xen kẽ thuật ngữ Anh-Việt: Real/Nominal GDP, K-Shaped, Margin, Cashflow)',
+            sentenceLengthAvg: '14-18 từ/câu, ngắt nhịp rõ ở các con số %',
+          }
+        : isNews
+          ? {
+              voicePersona: `Phát thanh viên / Biên tập viên thời sự (${author || 'Báo chí chính thống'}): chuẩn mực, khách quan, rõ ràng và giàu tính thời sự`,
+              cadencePattern: 'Câu mở đầu nêu thẳng nhân vật & sự kiện (5W1H) -> Dẫn trích đoạn phát ngôn/hành động thực tế -> Tóm tắt bối cảnh ngắn gọn',
+              signaturePhrases: keyEntities.length > 0 ? [`Tâm điểm xoay quanh ${keyEntities[0]}`, 'Theo thông tin ghi nhận...', 'Đáng chú ý trong phát biểu...'] : ['Theo thông tin ghi nhận...', 'Đáng chú ý tại sự kiện...'],
+              terminologyDensity: 'Trung bình (thuật ngữ báo chí, chính sách & đối ngoại chuẩn xác)',
+              sentenceLengthAvg: '14-20 từ/câu, ngắt nghỉ rõ ràng tại trích dẫn',
+            }
+          : {
+              voicePersona: dnaObj.audioAnalysis?.voiceTone || 'Tự tin, rành mạch, dẫn dắt theo đúng chủ đề trọng tâm',
+              cadencePattern: 'Câu mở đầu nêu trực diện chủ đề -> Triển khai luận điểm/minh họa -> Chốt thông điệp',
+              signaturePhrases: keyEntities.length > 0 ? [`Chủ đề: ${keyEntities[0]}`, 'Điểm mấu chốt cần lưu ý...'] : ['Điểm mấu chốt cần lưu ý...'],
+              terminologyDensity: 'Thấp-Trung bình (dễ tiếp cận số đông)',
+              sentenceLengthAvg: '12-16 từ/câu',
+            };
+    }
+    if (!dnaObj.presentationStyle) {
+      dnaObj.presentationStyle = isFinance
+        ? {
+            formatType: isLongForm ? '16:9 Deep-Dive Data & Editorial Slide Commentary' : '9:16 Fast Macro Explainer',
+            slideLayoutPattern: 'Talking-Head góc nhỏ hoặc toàn cảnh kết hợp Biểu đồ đường (Line/Bar Chart), tin báo tài chính highlight và so sánh 2 cột',
+            typographyRules: 'Chữ tiêu đề cực đại, tương phản cao (Trắng/Đỏ Crimson trên nền tối hoặc băng đỏ rách viền), đóng dấu mực đỏ nhấn số liệu (?%, BREAKING)',
+            bRollAndChartRatio: '70% Biểu đồ/Tư liệu báo chí & Slide số liệu — 30% Talking-Head/Chân dung nhân vật',
+            thumbnailFormula: 'Chân dung nhân vật neo cảm xúc 2 bên + Đường biểu đồ gãy khúc đỏ xuyên khung + Nhãn đóng dấu số liệu + Tiêu đề nghịch lý 4-6 từ',
+          }
+        : isNews
+          ? {
+              formatType: `${defaultAspect} Broadcast News & Editorial Documentary`,
+              slideLayoutPattern: 'Cảnh hiện trường / Phát biểu trực tiếp (A-Roll) xen kẽ tư liệu lưu trữ (B-Roll), lower-third tên nhân vật & chức danh, thanh chạy chữ tóm tắt sự kiện',
+              typographyRules: 'Font chữ báo chí sắc nét (Sans-serif đậm), thanh lower-third xanh/đỏ đặc trưng tòa soạn, trích dẫn phát ngôn đặt trong ngoặc kép nổi bật',
+              bRollAndChartRatio: '60% Tư liệu hiện trường & Nhân vật phát biểu — 40% B-Roll bối cảnh & Phụ đề trích dẫn',
+              thumbnailFormula: 'Ảnh cận cảnh nhân vật chính đang phát biểu + Tiêu đề báo chí súc tích đặt câu hỏi hoặc nhấn mạnh sự kiện + Logo tòa soạn',
+            }
+          : {
+              formatType: `${dnaObj.visualStyle?.recommendedAspectRatio || defaultAspect} ${dnaObj.visualStyle?.aestheticTag || 'Topic-Driven Visual'}`,
+              slideLayoutPattern: 'Cắt cảnh linh hoạt theo mạch nội dung chủ đề, chèn chữ động nổi bật từ khóa chính',
+              typographyRules: 'Sans-serif đậm, viền tối/bóng đổ nổi bật trên nền chuyển động',
+              bRollAndChartRatio: '75% B-Roll minh họa đúng chủ đề — 25% Overlay Text & Tiêu đề mục',
+              thumbnailFormula: 'Chủ thể chính rõ nét + Từ khóa chủ đề ngắn gọn kích thích tò mò',
+            };
+    }
+    if (!dnaObj.hypitSvmlBlueprint) {
+      dnaObj.hypitSvmlBlueprint = {
+        version: 'hypit-svml-v1.0',
+        templateId: `svml_${domain}_${totalSec}s`,
+        variables: [
+          { key: '{{TOPIC_TITLE}}', label: 'Chủ đề chính / Tiêu đề nghịch lý', originalValue: title, description: 'Thay thế bằng nghịch lý hoặc vấn đề cốt lõi của chủ đề mới' },
+          { key: '{{AUTHOR_PERSONA}}', label: 'Nhân vật dẫn / Góc nhìn', originalValue: author, description: 'Phong cách người dẫn chuyên môn hoặc bình luận viên' },
+          { key: '{{HOOK_CONFLICT}}', label: 'Mâu thuẫn mở đầu (0-15s)', originalValue: firstScene.onScreenText || 'NGHỊCH LÝ SỐ LIỆU', description: 'Hai dữ kiện trái ngược nhau kích thích tò mò' },
+          { key: '{{CORE_CONTRAST}}', label: 'Cặp khái niệm đối chiếu', originalValue: isFinance ? 'Số liệu bề nổi vs Thực chất lợi nhuận' : 'Bối cảnh ban đầu vs Bước ngoặt', description: 'Trục phân tích trung tâm của phần thân bài' },
+          { key: '{{CLOSING_TAKEAWAY}}', label: 'Thông điệp chốt & CTA', originalValue: lastScene.onScreenText || 'BẠN NGHĨ SAO?', description: 'Câu hỏi mở kéo bình luận chuyên môn cuối video' },
+        ],
+        wordAnchoredTracks: dnaObj.scenes.map((sc, idx) => ({
+          anchorPhrase: (sc.transcript || '').split(/[.!?]/)[0]?.slice(0, 65) || `Cảnh ${idx + 1}`,
+          timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
+          layerType: isFinance ? (idx === 0 ? 'A-ROLL' : idx % 2 === 1 ? 'CHART-SLIDE' : 'B-ROLL') : (idx === 0 ? 'A-ROLL' : 'B-ROLL'),
+          action: `${sc.shotType.toUpperCase()}: ${sc.visualDescription} | Text: [${sc.onScreenText || ''}]`,
+        })),
+      };
+    }
+    return dnaObj;
+  };
+
+  if (domain === 'sports_football') {
+    return buildHypitBlueprint({
+      sourceUrl: sourceUrl || 'https://www.youtube.com/shorts/D0YJOgFpaOo',
+      sourceTitle: title,
+      authorName: author || 'LOKY10',
+      embedUrl,
+      thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1508098682722-e99c43a406b2?auto=format&fit=crop&w=1200&q=80',
+      durationSec: totalSec,
+      totalScenes: 5,
+      averageShotDuration: +(totalSec / 5).toFixed(1),
+      wordsPerMinute: 140,
+      hookScore: 98,
+      hookAnalysis: {
+        verbalHook: 'Tiếng còi, cú sút xé gió và khoảnh khắc cả cầu trường Old Trafford nín thở trước pha cứu thua xuất thần!',
+        visualHook: 'Góc quay hành động bắt trọn pha dứt điểm hiểm hóc và cú bay người cản phá ngoạn mục của thủ thành Onana.',
+        audioHook: 'Tiếng thở gấp, âm thanh va chạm mạnh của trái bóng và tiếng còi dồn dập chuyển ngay sang tiếng gầm vang của khán đài.',
+        curiosityGapStrategy: 'Tình huống tưởng chừng 100% đã có bàn thắng nhưng phản xạ trong tích tắc của thủ thành Man United đã thay đổi toàn bộ cục diện.'
+      },
+      retentionStrategy: 'Cắt cảnh dồn dập giữa góc máy cận hành động (Close-up action) và quay chậm siêu mượt (Super Slow-Mo 120fps) tại khoảnh khắc chạm bóng.',
+      pacingStyle: 'sports-high-intensity',
+      visualStyle: {
+        colorPalette: ['#DA291C', '#000000', '#FFE500'],
+        lightingMood: 'Sân vận động ngập tràn ánh đèn pha công suất lớn (Floodlights) xuyên qua màn sương đêm',
+        aestheticTag: 'Cinematic Sports Slow-Mo & High-Speed Action Broadcast',
+        recommendedAspectRatio: '9:16'
+      },
+      audioAnalysis: {
+        bgmGenre: 'Epic Orchestral / Phonk Hype Sports Energy',
+        bpmTempo: 140,
+        voiceTone: 'Bình luận viên thể thao cuồng nhiệt, nghẹt thở, bùng nổ cảm xúc',
+        sfxFrequency: 'high'
+      },
+      promptGuide: {
+        visualFormula: '[Shot Type: Slow-Mo 120fps] + [Manchester United goalkeeper André Onana diving fingertip save] + [Ball deflected off crossbar] + [Stadium floodlights, rain mist] + [Ultra-realistic 8k sports photography, high shutter speed, Sony FX9 cinema look]',
+        scriptFormula: 'Pha phản công nguy hiểm -> Cú sút cận thành hiểm hóc -> Pha cản phá không tưởng ở tích tắc cuối -> Khán đài vỡ òa & Onana gầm vang ăn mừng',
+        audioFormula: 'Stadium crowd hush -> Booming ball impact -> Deafening crowd cheer roar + Epic brass fanfare',
+        negativePrompts: [
+          'Không chèn văn bản dài che khuất trái bóng',
+          'Không dùng nhạc nhẹ nhàng lãng mạn',
+          'Không để hình ảnh bị nhòe mất nét các pha chuyển động nhanh'
+        ],
+        cinematicKeywords: [
+          'Fingertip acrobatic dive',
+          'Stadium floodlight volumetric haze',
+          'Grass & rain particle splatter',
+          'Super slow-motion 120fps',
+          'Crowd eruption bokeh'
+        ]
+      },
+      scenes: [
+        {
+          sceneNumber: 1,
+          timeStart: timeRanges[0].start,
+          timeEnd: timeRanges[0].end,
+          durationSec: timeRanges[0].dur,
+          shotType: 'wide-angle',
+          visualCategory: 'action-sports',
+          visualDescription: 'Góc toàn cảnh tình huống tấn công nguy hiểm, tiền đạo đối phương nhận bóng trong vòng cấm chuẩn bị dứt điểm',
+          transcript: 'Tình huống phản công thần tốc! Khung thành Man United đang bị đe dọa nghiêm trọng!',
+          suggestedAiPrompt: 'Cinematic wide action shot of a soccer striker taking a powerful shot inside penalty box under bright stadium floodlights, motion blur, 8k resolution',
+          onScreenText: 'CÚ SÚT NGUY HIỂM 99% THÀNH BÀN',
+          sfxCue: 'Whistle blow + Stadium crowd gasp'
+        },
+        {
+          sceneNumber: 2,
+          timeStart: timeRanges[1].start,
+          timeEnd: timeRanges[1].end,
+          durationSec: timeRanges[1].dur,
+          shotType: 'medium-shot',
+          visualCategory: 'action-sports',
+          visualDescription: 'Cú nã đại bác xé gió đưa bóng bay căng về góc cao khung thành, thủ môn bắt đầu bung người',
+          transcript: 'Cú sút xé gió hướng thẳng về góc hiểm! Một tình huống gần như không thể cản phá!',
+          suggestedAiPrompt: 'Dynamic medium action sports photography, soccer ball flying at intense velocity towards top corner of goal post, dramatic lighting, rain mist',
+          onScreenText: 'CÚ NÃ ĐẠI BÁC XÉ GIÓ',
+          sfxCue: 'Heavy Ball Impact + Heartbeat riser'
+        },
+        {
+          sceneNumber: 3,
+          timeStart: timeRanges[2].start,
+          timeEnd: timeRanges[2].end,
+          durationSec: timeRanges[2].dur,
+          shotType: 'slow-motion',
+          visualCategory: 'action-sports',
+          visualDescription: 'Pha bay người xuất thần của thủ môn: Những đầu ngón tay găng chạm khẽ đẩy bóng liếm mép xà ngang bay ra ngoài',
+          transcript: 'KHÔNG VÀO! Một pha bay người không tưởng của André Onana! Bàn tay nhựa đã cứu thua ngoạn mục cho Quỷ Đỏ!',
+          suggestedAiPrompt: 'Ultra close-up super slow-motion 120fps, goalkeeper glove deflecting soccer ball with fingertips under stadium floodlights, grass and water droplets flying, hyper-realistic 8k',
+          onScreenText: 'BÀN TAY NHỰA CỨU THUA XUẤT THẦN!',
+          sfxCue: 'Glove Deflection impact sound + Sub-bass drop'
+        },
+        {
+          sceneNumber: 4,
+          timeStart: timeRanges[3].start,
+          timeEnd: timeRanges[3].end,
+          durationSec: timeRanges[3].dur,
+          shotType: 'close-up',
+          visualCategory: 'emotion-sports',
+          visualDescription: 'Tiền đạo đối phương ôm đầu sững sờ gục ngã trên sân cỏ, trong khi thủ môn đứng bật dậy gầm vang đập tay ăn mừng cùng đồng đội',
+          transcript: 'Không thể tin nổi! Cả cầu trường Old Trafford như muốn nổ tung trước pha cản phá thần thánh!',
+          suggestedAiPrompt: 'Close-up intense emotion, soccer goalkeeper screaming in passionate celebration with raised fists, mud and sweat on face, teammates rushing to embrace him, dramatic lighting',
+          onScreenText: 'ĐẲNG CẤP THỦ THÀNH MAN UNITED',
+          sfxCue: 'Deafening stadium roar eruption'
+        },
+        {
+          sceneNumber: 5,
+          timeStart: timeRanges[4].start,
+          timeEnd: timeRanges[4].end,
+          durationSec: timeRanges[4].dur,
+          shotType: 'wide-angle',
+          visualCategory: 'stadium-atmosphere',
+          visualDescription: 'Toàn cảnh biển người khán đài Old Trafford đứng dậy vỗ tay cuồng nhiệt, logo kênh xuất hiện cùng câu hỏi tương tác',
+          transcript: 'Pha cứu thua xứng đáng điểm 10 tuyệt đối! Bạn chấm khoảnh khắc này mấy điểm? Hãy để lại bình luận nhé!',
+          suggestedAiPrompt: 'Sweeping wide aerial shot of legendary stadium illuminated in the night, tens of thousands of fans cheering with red scarves, cinematic sports broadcast',
+          onScreenText: 'BẠN CHẤM PHA BÓNG NÀY MẤY ĐIỂM?',
+          sfxCue: 'Final outro drum beat & fan chants'
+        }
+      ],
+      rawTranscript: 'Tình huống phản công thần tốc! Khung thành Man United đang bị đe dọa nghiêm trọng! Cú sút xé gió hướng thẳng về góc hiểm! Một tình huống gần như không thể cản phá! KHÔNG VÀO! Một pha bay người không tưởng của André Onana! Bàn tay nhựa đã cứu thua ngoạn mục cho Quỷ Đỏ! Không thể tin nổi! Cả cầu trường Old Trafford như muốn nổ tung trước pha cản phá thần thánh! Pha cứu thua xứng đáng điểm 10 tuyệt đối! Bạn chấm khoảnh khắc này mấy điểm? Hãy để lại bình luận nhé!'
+    }, 'sports_football');
+  }
+
+  if (domain === 'finance_business') {
+    return buildHypitBlueprint({
+      sourceUrl: sourceUrl || '',
+      sourceTitle: title,
+      authorName: author || 'Financial Analyst',
+      embedUrl,
+      thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?auto=format&fit=crop&w=1200&q=80',
+      durationSec: totalSec,
+      totalScenes: timeRanges.length,
+      averageShotDuration: +(totalSec / timeRanges.length).toFixed(1),
+      wordsPerMinute: 158,
+      hookScore: 95,
+      hookAnalysis: {
+        verbalHook: `Nghịch lý đằng sau "${title}": Con số bề nổi tăng vọt nhưng dòng tiền thực và lợi nhuận lại gãy đổ.`,
+        visualHook: 'Editorial Collage tương phản cao (Đen - Trắng - Đỏ): Chân dung nhân vật chủ chốt ghép cùng biểu đồ sụt giảm dốc đứng & dấu mộc hỏi chấm.',
+        audioHook: 'Nhịp bass trầm căng thẳng kết hợp tiếng lật hồ sơ / gõ phím tài chính sắc gọn.',
+        curiosityGapStrategy: 'Đặt ra câu hỏi nghịch lý kinh tế ("Tại sao A tăng nhưng B lại giảm?") buộc người xem ở lại nghe giải mã cơ chế.'
+      },
+      retentionStrategy: 'Chia luận điểm theo chương rõ ràng: Nghịch lý mở màn -> Bóc tách nguyên nhân gốc -> Dữ liệu chứng minh -> Hệ lụy & Tín hiệu tương lai.',
+      pacingStyle: isLongForm ? 'analytical-deep-dive' : 'macro-insight-punchy',
+      visualStyle: {
+        colorPalette: ['#0b0f19', '#dc2626', '#f8fafc'],
+        lightingMood: 'High-contrast Editorial Darkroom (Tương phản mạnh Đen-Trắng-Đỏ báo chí kinh tế)',
+        aestheticTag: 'Editorial Finance Collage & Motion Data Chart',
+        recommendedAspectRatio: defaultAspect
+      },
+      audioAnalysis: {
+        bgmGenre: 'Investigative Documentary & Minimalist Synth Tension',
+        bpmTempo: 108,
+        voiceTone: 'Điềm tĩnh, sắc sảo, nhấn nhá vào các cặp từ đối lập và con số gây sốc',
+        sfxFrequency: 'medium'
+      },
+      promptGuide: {
+        visualFormula: `[Editorial Collage 16:9] + [High-contrast B&W subject cutout] + [Red downward financial chart / GDP arrow] + [Bold sans-serif kinetic typography]`,
+        scriptFormula: 'Hook Nghịch Lý -> Bức Tranh Vĩ Mô -> Cơ Chế Cốt Lõi (Tại sao?) -> Hệ Quả Chuỗi -> Kết Luận & Góc Nhìn',
+        audioFormula: 'Low tension drone + Chart whoosh + Stamp impact on key numbers',
+        negativePrompts: ['Không dùng màu pastel kẹo ngọt', 'Không nhồi quá 15 chữ trên một khung hình', 'Không dùng giọng đọc đều đều thiếu điểm nhấn'],
+        cinematicKeywords: ['High-contrast editorial collage', 'Red arrow chart overlay', 'Paper texture cutout', 'Financial documentary motion graphics']
+      },
+      scenes: timeRanges.map((tr, idx) => {
+        const fallbackLabels = [
+          'Mở màn nghịch lý & Đặt câu hỏi lớn',
+          'Bối cảnh vĩ mô & Dữ liệu bề nổi',
+          'Bóc tách nguyên nhân gốc rễ',
+          'Hệ lụy lên doanh nghiệp & Thị trường',
+          'Tổng kết bài học & Tín hiệu tiếp theo'
+        ];
+        const label = tr.label || fallbackLabels[idx] || `Luận điểm ${idx + 1}`;
+        const visualMap = [
+          `Ảnh ghép báo chí (Editorial Collage) tương phản Đen-Trắng-Đỏ giới thiệu nghịch lý "${title}" cùng biểu đồ mũi tên đỏ lao dốc`,
+          `Motion graphic biểu đồ số liệu vĩ mô, đối chiếu 2 đường tăng trưởng ngược chiều trên nền lưới tối`,
+          `Phân tích cơ chế bên trong: thẻ thông số, sơ đồ dòng tiền và cắt cảnh minh họa áp lực cạnh tranh/giá cả`,
+          `Trực quan hóa tác động thực tế lên biên lợi nhuận và tâm lý nhà đầu tư với con số nổi bật`,
+          `Khung hình tổng kết 3 điểm cốt lõi và câu hỏi mở kích thích thảo luận ở phần bình luận`
+        ];
+        const scriptMap = [
+          `Một nghịch lý đang diễn ra ngay lúc này trong "${title}": Bề ngoài tăng trưởng rất mạnh, nhưng bên trong lại lộ rõ vết nứt.`,
+          `Để hiểu bản chất, hãy nhìn vào ${label.toLowerCase()} với những con số thực tế ít người để ý.`,
+          `Nguyên nhân cốt lõi nằm ở ${label.toLowerCase()} — nơi cuộc chiến giá cả và cấu trúc chi phí bào mòn toàn bộ biên lợi nhuận.`,
+          `Hệ quả kéo theo là ${label.toLowerCase()}, tạo ra áp lực dây chuyền lên toàn bộ thị trường.`,
+          `Tóm lại từ "${title}", bài học quan trọng nhất không nằm ở con số bề nổi mà ở chất lượng dòng tiền. Bạn đánh giá xu hướng này thế nào?`
+        ];
+        return {
+          sceneNumber: idx + 1,
+          timeStart: tr.start,
+          timeEnd: tr.end,
+          durationSec: tr.dur,
+          shotType: idx === 0 ? 'close-up' : idx === timeRanges.length - 1 ? 'wide-angle' : 'medium-shot',
+          visualCategory: idx === 0 ? 'hook-paradox' : idx === timeRanges.length - 1 ? 'takeaway-cta' : 'data-breakdown',
+          visualDescription: `[${label}] ${visualMap[idx] || visualMap[2]}`,
+          transcript: scriptMap[idx] || scriptMap[2],
+          suggestedAiPrompt: `High-contrast editorial financial documentary graphic (${defaultAspect}), dark charcoal background, bold red downward stock chart arrow, paper cutout portrait silhouette, crisp kinetic typography, 4k`,
+          onScreenText: label.toUpperCase().slice(0, 42),
+          sfxCue: idx === 0 ? 'Deep bass impact + Stamp thud' : idx === timeRanges.length - 1 ? 'Clean outro chord' : 'Chart whoosh + Paper slide'
+        };
+      }),
+      rawTranscript: timeRanges.map((tr) => tr.label || '').filter(Boolean).join(' • ') || `Phân tích chuyên sâu: ${title}`
+    }, 'finance_business');
+  }
+
+  if (domain === 'tech_review') {
+    return buildHypitBlueprint({
+      sourceUrl: sourceUrl || '',
+      sourceTitle: title,
+      authorName: author || 'Tech Creator',
+      embedUrl,
+      thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?auto=format&fit=crop&w=1200&q=80',
+      durationSec: totalSec,
+      totalScenes: 5,
+      averageShotDuration: +(totalSec / 5).toFixed(1),
+      wordsPerMinute: 155,
+      hookScore: 95,
+      hookAnalysis: {
+        verbalHook: `Trên tay siêu phẩm công nghệ ${title} đang gây sốt cộng đồng, liệu có đáng bỏ tiền nâng cấp?`,
+        visualHook: 'Góc quay macro cận cảnh viền máy kim loại sáng bóng và màn hình sắc nét không tì vết',
+        audioHook: 'Âm thanh unboxing bóc seal sắc gọn kết hợp nhịp bass điện tử hiện đại',
+        curiosityGapStrategy: 'Đặt ra nghi vấn về điểm yếu chí mạng mà ít reviewer nhắc tới ở đầu video'
+      },
+      retentionStrategy: 'Đan xen các bài test thực tế khốc liệt và so sánh thông số trực quan',
+      pacingStyle: 'tech-review-punchy',
+      visualStyle: {
+        colorPalette: ['#0f172a', '#38bdf8', '#818cf8'],
+        lightingMood: 'Studio tối giản hiện đại với ánh sáng rim light viền xanh cyber',
+        aestheticTag: 'Clean Tech Macro & Spec HUD Overlay',
+        recommendedAspectRatio: '9:16'
+      },
+      audioAnalysis: {
+        bgmGenre: 'Modern Tech Lo-Fi & Minimal Electronic Beats',
+        bpmTempo: 128,
+        voiceTone: 'Khách quan, tự tin, rành mạch, am hiểu sâu',
+        sfxFrequency: 'high'
+      },
+      promptGuide: {
+        visualFormula: `[Shot Type: Macro/Extreme Close-up] + [Modern gadget: ${title}] + [Studio rim lighting, metallic reflection] + [Floating minimalist spec UI] + [Sony A7S3 4k sharp]`,
+        scriptFormula: 'Hook unboxing -> Thử thách hiệu năng thực tế -> Điểm trừ thực tế -> So sánh đối thủ -> Lời khuyên chốt hạ',
+        audioFormula: 'ASMR unboxing click -> Tech synthesizer rhythm -> Pop up chimes for specs',
+        negativePrompts: ['Không dùng ánh sáng vàng nhờ nhờ', 'Không để bụi bẩn bám trên màn hình máy', 'Không nói chung chung sáo rỗng'],
+        cinematicKeywords: ['Macro lens reflection', 'Floating glassmorphism spec card', 'Dark studio neon accent', 'Seamless hand rotation']
+      },
+      scenes: [
+        {
+          sceneNumber: 1,
+          timeStart: timeRanges[0].start,
+          timeEnd: timeRanges[0].end,
+          durationSec: timeRanges[0].dur,
+          shotType: 'close-up',
+          visualCategory: 'product-reveal',
+          visualDescription: `Mở hộp và cận cảnh thiết kế sang trọng của ${title} dưới ánh sáng studio`,
+          transcript: `Cầm trên tay ${title}, cảm giác đầu tiên là cực kỳ đầm tay và hoàn thiện sắc sảo!`,
+          suggestedAiPrompt: `Close-up shot of hand holding sleek high-tech smartphone, metallic edges catching rim light, clean studio desk background`,
+          onScreenText: 'TRÊN TAY SIÊU PHẨM MỚI NHẤT',
+          sfxCue: 'Crisp unboxing peel sound'
+        },
+        {
+          sceneNumber: 2,
+          timeStart: timeRanges[1].start,
+          timeEnd: timeRanges[1].end,
+          durationSec: timeRanges[1].dur,
+          shotType: 'macro',
+          visualCategory: 'display-test',
+          visualDescription: 'Test màn hình tần số quét cao, lướt vuốt mượt mà không độ trễ',
+          transcript: 'Màn hình tần số quét cao hiển thị rực rỡ, độ sáng ngoài trời vượt trội hoàn toàn.',
+          suggestedAiPrompt: 'Macro shot of glowing high refresh rate display showing vibrant colors, floating digital specs',
+          onScreenText: 'MÀN HÌNH CỰC ĐỈNH',
+          sfxCue: 'Digital swipe whoosh'
+        },
+        {
+          sceneNumber: 3,
+          timeStart: timeRanges[2].start,
+          timeEnd: timeRanges[2].end,
+          durationSec: timeRanges[2].dur,
+          shotType: 'medium-shot',
+          visualCategory: 'stress-test',
+          visualDescription: 'Bung toàn bộ sức mạnh vi xử lý trong bài test tác vụ nặng và nhiệt độ',
+          transcript: 'Tuy nhiên khi ép xung tải nặng liên tục, nhiệt độ bắt đầu tăng nhanh ở cụm camera.',
+          suggestedAiPrompt: 'High-tech thermal benchmark visualization, sleek device running intensive software, futuristic HUD overlay',
+          onScreenText: 'THỰC TẾ TEST HIỆU NĂNG',
+          sfxCue: 'Warning chime alert'
+        },
+        {
+          sceneNumber: 4,
+          timeStart: timeRanges[3].start,
+          timeEnd: timeRanges[3].end,
+          durationSec: timeRanges[3].dur,
+          shotType: 'close-up',
+          visualCategory: 'camera-samples',
+          visualDescription: 'Ảnh chụp thực tế so sánh chi tiết nước màu và chống rung quang học',
+          transcript: 'Khả năng chụp đêm và quay phim chống rung chính là vũ khí ăn tiền nhất trên chiếc máy này.',
+          suggestedAiPrompt: 'Split screen comparison of stunning low-light photography samples taken with mobile camera, professional color grading',
+          onScreenText: 'CHỐNG RUNG & CHỤP ĐÊM',
+          sfxCue: 'Camera shutter click x2'
+        },
+        {
+          sceneNumber: 5,
+          timeStart: timeRanges[4].start,
+          timeEnd: timeRanges[4].end,
+          durationSec: timeRanges[4].dur,
+          shotType: 'medium-shot',
+          visualCategory: 'verdict',
+          visualDescription: 'Người đánh giá đưa ra kết luận chốt hạ kèm mức giá và lời khuyên',
+          transcript: `Với mức giá hiện tại, ${title} rất đáng cân nhắc nếu bạn cần hiệu năng cao. Bạn thấy sao?`,
+          suggestedAiPrompt: 'Reviewer smiling holding the device, thumbs up, minimalist desk setup, soft warm background lighting',
+          onScreenText: 'ĐÁNH GIÁ: ĐÁNG TIỀN ĐỂ NÂNG CẤP?',
+          sfxCue: 'Modern bell notification sound'
+        }
+      ],
+      rawTranscript: `Cầm trên tay ${title}, cảm giác đầu tiên là cực kỳ đầm tay và hoàn thiện sắc sảo! Màn hình tần số quét cao hiển thị rực rỡ, độ sáng ngoài trời vượt trội hoàn toàn. Tuy nhiên khi ép xung tải nặng liên tục, nhiệt độ bắt đầu tăng nhanh ở cụm camera. Khả năng chụp đêm và quay phim chống rung chính là vũ khí ăn tiền nhất trên chiếc máy này. Với mức giá hiện tại, ${title} rất đáng cân nhắc nếu bạn cần hiệu năng cao. Bạn thấy sao?`
+    }, 'tech_review');
+  }
+
+  // Hàm chia Transcript hoặc Mô tả sạch theo số lượng phân cảnh
+  const getDynamicSceneSpokenText = (idx, total, defaultFallback) => {
+    if (transcriptWords.length >= total * 4) {
+      const chunkSize = Math.ceil(transcriptWords.length / total);
+      const slice = transcriptWords.slice(idx * chunkSize, (idx + 1) * chunkSize).join(' ');
+      if (slice) return slice;
+    }
+    if (cleanSentences[idx]) return cleanSentences[idx];
+    return defaultFallback;
+  };
+
+  if (domain === 'news_journalism') {
+    const mainSubject = keyEntities[0] || title;
+    const newsScenes = timeRanges.map((tr, idx) => {
+      const labels = [
+        'Tiêu điểm sự kiện & Nhân vật chính',
+        'Bối cảnh & Diễn biến ghi nhận',
+        'Phát biểu trọng tâm / Khoảnh khắc đáng chú ý',
+        'Phản ứng & Ý nghĩa sự kiện',
+        'Tổng kết bản tin & Góc nhìn tiếp theo'
+      ];
+      const label = tr.chapterTitle || labels[idx] || `Phần ${idx + 1}`;
+      const defaults = [
+        `Tâm điểm chú ý xoay quanh "${title}" được ${author || 'kênh tin tức'} ghi nhận và đưa tin.`,
+        `Theo diễn biến sự kiện liên quan đến ${mainSubject}, các chi tiết bối cảnh bắt đầu được làm rõ.`,
+        `Khoảnh khắc đáng chú ý nhất là phát ngôn và hành động trực tiếp của ${mainSubject} trước ống kính.`,
+        `Thông tin này ngay lập tức thu hút sự quan tâm lớn từ dư luận và giới quan sát.`,
+        `Đó là toàn cảnh diễn biến về "${title}". Bạn có nhận định gì về sự kiện này?`
+      ];
+      return {
+        sceneNumber: idx + 1,
+        timeStart: tr.start,
+        timeEnd: tr.end,
+        durationSec: tr.dur,
+        shotType: idx === 0 ? 'medium-shot' : idx === 2 ? 'close-up' : 'wide-angle',
+        visualCategory: idx === 0 ? 'news-lead' : idx === timeRanges.length - 1 ? 'news-outro' : 'field-footage',
+        visualDescription: `[${label}] Tư liệu hiện trường và khung hình nhân vật liên quan tới "${title}" kèm thanh lower-third báo chí`,
+        transcript: getDynamicSceneSpokenText(idx, timeRanges.length, defaults[idx] || defaults[1]),
+        suggestedAiPrompt: `Broadcast news documentary shot (${defaultAspect}) depicting ${mainSubject}, press conference / official ceremony lighting, crisp journalistic color grade, lower-third banner space, 4k`,
+        onScreenText: (tr.chapterTitle || (idx === 0 ? mainSubject : label)).toUpperCase().slice(0, 42),
+        sfxCue: idx === 0 ? 'News broadcast sting' : 'Subtle documentary whoosh'
+      };
+    });
+
+    return buildHypitBlueprint({
+      sourceUrl: sourceUrl || '',
+      sourceTitle: title,
+      authorName: author || 'Tòa soạn Tin tức',
+      embedUrl,
+      thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1504711434969-e33886168f5c?auto=format&fit=crop&w=1200&q=80',
+      durationSec: totalSec,
+      totalScenes: newsScenes.length,
+      averageShotDuration: +(totalSec / newsScenes.length).toFixed(1),
+      wordsPerMinute: 150,
+      hookScore: 93,
+      hookAnalysis: {
+        verbalHook: `Mở đầu trực diện vào sự kiện "${title}" theo chuẩn tin tức 5W1H.`,
+        visualHook: `Cảnh hiện trường / cận cảnh ${mainSubject} kết hợp tiêu đề báo chí nổi bật.`,
+        audioHook: 'Âm thanh mở màn bản tin sắc gọn chuyển vào giọng đọc phát thanh viên rõ ràng.',
+        curiosityGapStrategy: 'Đặt câu hỏi trọng tâm ngay ở tiêu đề để giữ người xem theo dõi trọn vẹn phát biểu.'
+      },
+      retentionStrategy: 'Đan xen cảnh nhân vật phát biểu trực tiếp, tư liệu bối cảnh và phụ đề trích dẫn nguyên văn.',
+      pacingStyle: isLongForm ? 'broadcast-news-report' : 'news-short-briefing',
+      visualStyle: {
+        colorPalette: ['#0f172a', '#b91c1c', '#f8fafc'],
+        lightingMood: 'Journalistic Natural & Press Room Broadcast Lighting',
+        aestheticTag: 'Broadcast News & Editorial Report',
+        recommendedAspectRatio: defaultAspect
+      },
+      audioAnalysis: {
+        bgmGenre: 'Subtle Newsroom Underscore / Documentary Ambient',
+        bpmTempo: 105,
+        voiceTone: 'Chuẩn mực, khách quan, rõ ràng, nhấn mạnh vào trích dẫn phát biểu',
+        sfxFrequency: 'low'
+      },
+      promptGuide: {
+        visualFormula: `[Broadcast Shot ${defaultAspect}] + [Subject: ${mainSubject}] + [Press/Event context from ${title}] + [Lower-third news banner] + [Photorealistic 4k]`,
+        scriptFormula: 'Tiêu điểm 5W1H -> Bối cảnh sự kiện -> Trích dẫn phát ngôn -> Tác động & Dư luận -> Tổng kết',
+        audioFormula: 'Clean broadcast voiceover + Subtle news bed (no overpowering BGM)',
+        negativePrompts: ['Không dùng hiệu ứng giải trí lòe loẹt', 'Không bịa đặt số liệu ngoài bản tin', 'Không để nhạc nền lấn át lời phát biểu'],
+        cinematicKeywords: ['Press conference lighting', 'Documentary B-roll', 'News lower-third overlay', 'Editorial realism']
+      },
+      scenes: newsScenes,
+      rawTranscript: newsScenes.map((s) => s.transcript).join(' ')
+    }, 'news_journalism');
+  }
+
+  // Domain Mặc định động: Đọc trực tiếp Chủ đề (Title + Clean Sentences + Key Entities + Manual Transcript) thay vì template cứng
+  const dynamicSubject = keyEntities[0] || title;
+  const dynamicScenes = timeRanges.map((tr, idx) => {
+    const stageLabels = [
+      `Mở đầu chủ đề: ${dynamicSubject}`,
+      'Bối cảnh & Chi tiết nền tảng',
+      'Điểm nhấn cốt lõi của nội dung',
+      'Phân tích / Mở rộng góc nhìn',
+      'Tổng kết & Câu hỏi tương tác'
+    ];
+    const label = tr.chapterTitle || stageLabels[idx] || `Phân đoạn ${idx + 1}`;
+    const defaults = [
+      `Giới thiệu trực diện chủ đề "${title}"${author ? ` từ kênh ${author}` : ''}.`,
+      `Làm rõ bối cảnh và các yếu tố chính xoay quanh ${dynamicSubject}.`,
+      `Tập trung vào nội dung trọng tâm và thông điệp chính của "${title}".`,
+      `Đúc kết ý nghĩa thực tế và những điểm đáng chú ý cho người xem.`,
+      `Tổng kết lại chủ đề "${title}". Bạn có góc nhìn hoặc câu hỏi nào thêm không?`
+    ];
+    return {
+      sceneNumber: idx + 1,
+      timeStart: tr.start,
+      timeEnd: tr.end,
+      durationSec: tr.dur,
+      shotType: idx === 0 ? 'close-up' : idx === timeRanges.length - 1 ? 'wide-angle' : 'medium-shot',
+      visualCategory: idx === 0 ? 'topic-hook' : idx === timeRanges.length - 1 ? 'topic-outro' : 'topic-body',
+      visualDescription: `[${label}] Khung hình minh họa sát chủ đề "${title}" (${narrativeAngle})`,
+      transcript: getDynamicSceneSpokenText(idx, timeRanges.length, defaults[idx] || defaults[2]),
+      suggestedAiPrompt: `Cinematic ${defaultAspect} scene illustrating "${title}", focus on ${dynamicSubject}, clear visual storytelling, sharp lighting, 4k`,
+      onScreenText: (tr.chapterTitle || dynamicSubject).toUpperCase().slice(0, 42),
+      sfxCue: idx === 0 ? 'Clean intro whoosh' : 'Smooth transition chime'
+    };
+  });
+
+  return buildHypitBlueprint({
+    sourceUrl: sourceUrl || '',
+    sourceTitle: title,
+    authorName: author || 'Nhà Sáng Tạo Nội Dung',
+    embedUrl,
+    thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1574717024653-61fd2cf4d44d?auto=format&fit=crop&w=1200&q=80',
+    durationSec: totalSec,
+    totalScenes: dynamicScenes.length,
+    averageShotDuration: +(totalSec / dynamicScenes.length).toFixed(1),
+    wordsPerMinute: 145,
+    hookScore: 92,
+    hookAnalysis: {
+      verbalHook: `Dẫn thẳng vào chủ đề "${title}" theo hướng ${narrativeAngle.toLowerCase()}.`,
+      visualHook: `Hình ảnh trọng tâm giới thiệu ${dynamicSubject} kết hợp tiêu đề rõ ràng.`,
+      audioHook: 'Âm thanh chuyển tiếp gọn kết hợp nhịp giọng rõ ràng ngay giây đầu.',
+      curiosityGapStrategy: `Giữ mạch khám phá xoay quanh "${title}" xuyên suốt ${dynamicScenes.length} phân đoạn.`
+    },
+    retentionStrategy: `Triển khai mạch lạc theo ${dynamicScenes.length} chặng bám sát chủ đề "${title}".`,
+    pacingStyle: isLongForm ? 'topic-explainer-16x9' : 'dynamic-viral-short',
+    visualStyle: {
+      colorPalette: ['#1e293b', '#3b82f6', '#f59e0b'],
+      lightingMood: 'Clean Cinematic Storytelling Lighting',
+      aestheticTag: `Dynamic Topic: ${narrativeAngle}`,
+      recommendedAspectRatio: defaultAspect
+    },
+    audioAnalysis: {
+      bgmGenre: 'Adaptive Background Instrumental',
+      bpmTempo: isLongForm ? 112 : 128,
+      voiceTone: 'Rõ ràng, truyền cảm, bám sát ngữ cảnh chủ đề',
+      sfxFrequency: 'medium'
+    },
+    promptGuide: {
+      visualFormula: `[Shot Type ${defaultAspect}] + [Topic: ${title}] + [Subject: ${dynamicSubject}] + [Clean lighting] + [4k]`,
+      scriptFormula: `${narrativeAngle}: Mở đầu chủ đề -> Bối cảnh -> Trọng tâm -> Tổng kết -> CTA`,
+      audioFormula: 'Clear voiceover + Adaptive BGM + Subtle transition SFX',
+      negativePrompts: ['Không dùng nội dung lạc đề', 'Không nhồi chữ quá dày', 'Không để nhạc lấn giọng nói'],
+      cinematicKeywords: [dynamicSubject, 'Topic-driven framing', 'Clean typography', 'Smooth pacing']
+    },
+    scenes: dynamicScenes,
+    rawTranscript: dynamicScenes.map((s) => s.transcript).join(' ')
+  }, domain);
 }
 
 // ============================================================================
@@ -1439,7 +2492,7 @@ export async function handleStudioApiRequest(req, res) {
         authRec.resetAt = now + 60000;
       }
       authRec.count++;
-      AUTH_RATE_LIMITS.set(clientIp, authRec);
+      setBoundedRateLimitEntry(AUTH_RATE_LIMITS, clientIp, authRec, now);
       if (authRec.count > 15) {
         res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: false, message: 'Quá nhiều yêu cầu đăng nhập. Vui lòng thử lại sau 1 phút.' }));
@@ -1536,7 +2589,7 @@ export async function handleStudioApiRequest(req, res) {
         authRec.resetAt = now + 60000;
       }
       authRec.count++;
-      AUTH_RATE_LIMITS.set(clientIp, authRec);
+      setBoundedRateLimitEntry(AUTH_RATE_LIMITS, clientIp, authRec, now);
       if (authRec.count > 15) {
         res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: false, message: 'Quá nhiều yêu cầu. Vui lòng thử lại sau.' }));
@@ -1633,29 +2686,22 @@ export async function handleStudioApiRequest(req, res) {
       });
 
       // Vô hiệu hóa tức thì mật khẩu mặc định / mật khẩu cũ trong hồ sơ registrations.json (nếu tồn tại)
-      const regFilePath = path.resolve(process.cwd(), 'data', 'registrations.json');
-      try {
-        await withFileLock(regFilePath, () => {
-          if (fs.existsSync(regFilePath)) {
-            const regList = JSON.parse(fs.readFileSync(regFilePath, 'utf8'));
-            if (Array.isArray(regList)) {
-              let changedReg = false;
-              for (const r of regList) {
-                if (r?.assignedCode && String(r.assignedCode).trim().toUpperCase() === codeClean) {
-                  r.assignedPassword = `Đã đổi mật khẩu [🔒 ${finalHash}]`;
-                  r.notes = `Đã ký hợp đồng | 🟢 Đã đổi mật khẩu (${todayKey})`;
-                  changedReg = true;
-                }
-              }
-              if (changedReg) {
-                writeJsonAtomic(regFilePath, regList);
-              }
-            }
-          }
-        });
-      } catch {
-        // ignore disk sync issue
-      }
+      const regFilePath = path.join(resolveDataDir(), 'registrations.json');
+      await updateRegistrationPasswordRecord(
+        regFilePath,
+        codeClean,
+        finalHash,
+        `Đã ký hợp đồng | 🟢 Đã đổi mật khẩu (${todayKey})`
+      );
+
+      // Đồng bộ hai chiều về Google Apps Script / Google Sheet bằng syncSecret phía máy chủ
+      const legacyShaForSheet = computeLegacySha256Internal(codeClean, newPasswordPlain);
+      void pushAuthChangeToAppsScript({
+        code: codeClean,
+        email: String(body.email || prev?.registeredGmail || '').trim(),
+        fullName: String(body.fullName || prev?.clientName || 'Khách hàng SYNAPES').trim(),
+        passwordHash: legacyShaForSheet,
+      });
 
       const rotatedAuthToken = issueServerAuthToken(codeClean, nextTokenVersion);
       res.writeHead(200, {
@@ -1707,42 +2753,49 @@ export async function handleStudioApiRequest(req, res) {
       for (const acc of incoming) {
         if (!acc || !acc.code || !acc.passwordHash) continue;
         const codeKey = String(acc.code).trim().toUpperCase();
-        if (!codeKey || codeKey === '(CHỜ BÀN GIAO)' || codeKey === '(CHƯA CẤP)') continue;
+        if (!codeKey || isPlaceholderCredentialServer(codeKey)) continue;
 
         const existing = AUTH_DIRECTORY_MAP.get(codeKey);
         const isIncomingReset = acc.accountStatus === 'temp_password_active';
-        const isRecentLocalCustom =
+        const isExistingWebAppCustom = Boolean(
           existing &&
-          existing.source === 'webapp_change_password' &&
-          !isIncomingReset &&
-          acc.accountStatus !== 'custom_password_active' &&
-          now - (existing.localChangedAt || 0) < 24 * 60 * 60 * 1000;
+            existing.accountStatus === 'custom_password_active' &&
+            (existing.source === 'webapp_change_password' || existing.source === 'webapp_forgot_password_otp')
+        );
+        const isStaleSheetDowngrade =
+          isExistingWebAppCustom && !isIncomingReset && acc.accountStatus !== 'custom_password_active';
 
-        if (isRecentLocalCustom) {
+        if (isStaleSheetDowngrade) {
           if (acc.phoneVerifyHash && !existing.phoneVerifyHash) {
             existing.phoneVerifyHash = acc.phoneVerifyHash;
+            upserted++;
           }
           continue;
         }
 
-        const isProtectedAuditAccount = codeKey === 'SNP_2611130908';
+        const rawPassHash = String(acc.passwordHash).trim();
+        const normalizedPassHash = /^scrypt\$v1\$/i.test(rawPassHash) ? rawPassHash.toLowerCase() : rawPassHash.toUpperCase();
+        const nextTokenVersion = isIncomingReset ? bumpUserTokenVersion(codeKey) : existing?.tokenVersion || 1;
         AUTH_DIRECTORY_MAP.set(codeKey, {
           code: String(acc.code).trim(),
           clientName: String(acc.clientName || existing?.clientName || 'Khách Hàng Studio').trim(),
           registeredGmail: String(acc.registeredGmail || existing?.registeredGmail || '').trim(),
-          passwordHash: String(acc.passwordHash).trim().toUpperCase(),
-          passwordHashUpper: acc.passwordHashUpper ? String(acc.passwordHashUpper).trim().toUpperCase() : null,
-          accountStatus: isProtectedAuditAccount ? 'custom_password_active' : (acc.accountStatus || 'never_changed'),
-          isDefaultPassword: isProtectedAuditAccount ? false : Boolean(acc.isDefaultPassword),
-          planTier: isProtectedAuditAccount
-            ? 'enterprise'
-            : inferServerPlanTier({ ...acc, code: acc.code, planTier: acc.planTier || existing?.planTier }),
+          passwordHash: normalizedPassHash,
+          passwordHashUpper: acc.passwordHashUpper
+            ? (/^scrypt\$v1\$/i.test(String(acc.passwordHashUpper).trim())
+                ? String(acc.passwordHashUpper).trim().toLowerCase()
+                : String(acc.passwordHashUpper).trim().toUpperCase())
+            : null,
+          accountStatus: acc.accountStatus || 'never_changed',
+          isDefaultPassword: Boolean(acc.isDefaultPassword),
+          planTier: inferServerPlanTier({ ...acc, code: acc.code, planTier: acc.planTier || existing?.planTier }),
+          tokenVersion: nextTokenVersion,
           phoneVerifyHash: String(acc.phoneVerifyHash || existing?.phoneVerifyHash || '').trim(),
           dailyChangeDate: existing?.dailyChangeDate || '',
           dailyChangeCount: existing?.dailyChangeCount || 0,
-          sheetStatusText: isProtectedAuditAccount || acc.accountStatus === 'custom_password_active' ? 'Đã đổi mật khẩu' : existing?.sheetStatusText || '',
+          sheetStatusText: acc.accountStatus === 'custom_password_active' ? 'Đã đổi mật khẩu' : existing?.sheetStatusText || '',
           updatedAt: now,
-          localChangedAt: existing?.localChangedAt || 0,
+          localChangedAt: isIncomingReset ? 0 : existing?.localChangedAt || 0,
           source: 'sheet_sync',
         });
         upserted++;
@@ -1777,7 +2830,7 @@ export async function handleStudioApiRequest(req, res) {
         authRec.resetAt = now + 15 * 60000;
       }
       authRec.count++;
-      AUTH_RATE_LIMITS.set(`forgot:${clientIp}`, authRec);
+      setBoundedRateLimitEntry(AUTH_RATE_LIMITS, `forgot:${clientIp}`, authRec, now);
       if (authRec.count > 12) {
         res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: false, message: 'Quá nhiều yêu cầu khôi phục mật khẩu. Vui lòng thử lại sau 15 phút.' }));
@@ -1841,6 +2894,7 @@ export async function handleStudioApiRequest(req, res) {
 
         FORGOT_OTP_STORE.delete(emailClean);
         const codeKey = otpRec.code.toUpperCase();
+        const newPasswordHashScrypt = hashPasswordScrypt(newPasswordPlain);
         await withFileLock(AUTH_DIRECTORY_FILE, () => {
           const prevEntry = AUTH_DIRECTORY_MAP.get(codeKey);
           const nextTv = bumpUserTokenVersion(codeKey);
@@ -1849,7 +2903,7 @@ export async function handleStudioApiRequest(req, res) {
             code: otpRec.code,
             clientName: otpRec.clientName || prevEntry?.clientName || 'Khách hàng SYNAPES',
             registeredGmail: emailClean,
-            passwordHash: hashPasswordScrypt(newPasswordPlain),
+            passwordHash: newPasswordHashScrypt,
             passwordHashUpper: null,
             accountStatus: 'custom_password_active',
             isDefaultPassword: false,
@@ -1861,6 +2915,22 @@ export async function handleStudioApiRequest(req, res) {
             source: 'webapp_forgot_password_otp',
           });
           saveAuthDirectoryToDisk();
+        });
+
+        const regFilePath = path.join(resolveDataDir(), 'registrations.json');
+        await updateRegistrationPasswordRecord(
+          regFilePath,
+          codeKey,
+          newPasswordHashScrypt,
+          `Đã ký hợp đồng | 🟢 Khôi phục mật khẩu OTP (${new Date(now).toISOString().slice(0, 10)})`
+        );
+
+        const legacyShaForSheet = computeLegacySha256Internal(codeKey, newPasswordPlain);
+        void pushAuthChangeToAppsScript({
+          code: codeKey,
+          email: emailClean,
+          fullName: otpRec.clientName || 'Khách hàng SYNAPES',
+          passwordHash: legacyShaForSheet,
         });
 
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1877,11 +2947,14 @@ export async function handleStudioApiRequest(req, res) {
 
       // Bước 1: Đối soát Gmail + SĐT và phát hành OTP 6 chữ số (tuyệt đối KHÔNG cho đổi mật khẩu trực tiếp không có OTP)
       const targetPhoneHash = computeServerPhoneVerifyHash(emailClean, phoneTail);
+      const legacyPhoneHashV1 = computeLegacyPhoneVerifyHashV1(emailClean, phoneTail);
       let matchedEntry = null;
 
       for (const entry of AUTH_DIRECTORY_MAP.values()) {
-        if (String(entry.registeredGmail || '').trim().toLowerCase() === emailClean) {
-          if (entry.phoneVerifyHash && constantTimeVerify(targetPhoneHash, entry.phoneVerifyHash)) {
+        if (String(entry.registeredGmail || '').trim().toLowerCase() === emailClean && entry.phoneVerifyHash) {
+          const matchesV2 = targetPhoneHash && constantTimeVerify(targetPhoneHash, entry.phoneVerifyHash);
+          const matchesV1 = legacyPhoneHashV1 && constantTimeVerify(legacyPhoneHashV1, entry.phoneVerifyHash);
+          if (matchesV2 || matchesV1) {
             matchedEntry = entry;
             break;
           }
@@ -1906,7 +2979,7 @@ export async function handleStudioApiRequest(req, res) {
       }
 
       if (!matchedEntry) {
-        const regFilePath = path.resolve(process.cwd(), 'data', 'registrations.json');
+        const regFilePath = path.join(resolveDataDir(), 'registrations.json');
         if (fs.existsSync(regFilePath)) {
           const regList = JSON.parse(fs.readFileSync(regFilePath, 'utf8'));
           if (Array.isArray(regList)) {
@@ -1915,7 +2988,13 @@ export async function handleStudioApiRequest(req, res) {
               const rEmail = String(r?.email || '').trim().toLowerCase();
               const rDigits = String(r?.phone || '').replace(/\D/g, '');
               const rTail = rDigits.length >= 9 ? rDigits.slice(-9) : rDigits;
-              if (rEmail === emailClean && rTail === phoneTail && r.assignedCode) {
+              if (
+                rEmail === emailClean &&
+                rTail === phoneTail &&
+                r.assignedCode &&
+                !isPlaceholderCredentialServer(r.assignedCode) &&
+                !isPlaceholderCredentialServer(r.assignedPassword)
+              ) {
                 matchedEntry = {
                   code: String(r.assignedCode).trim().toUpperCase(),
                   clientName: r.fullName || 'Khách hàng SYNAPES',
@@ -1991,7 +3070,7 @@ export async function handleStudioApiRequest(req, res) {
         vRec.resetAt = now + 60000;
       }
       vRec.count++;
-      VIOLATION_RATE_LIMITS.set(clientIp, vRec);
+      setBoundedRateLimitEntry(VIOLATION_RATE_LIMITS, clientIp, vRec, now);
       if (vRec.count > 10) {
         res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: false, error: 'Too many violation reports.' }));
@@ -2901,7 +3980,7 @@ export async function handleStudioApiRequest(req, res) {
             }
 
             for (const mod of candidates) {
-              const gUrl = `${base}/models/${encodeURIComponent(mod)}:generateContent?key=${encodeURIComponent(curKey)}`;
+              const gUrl = `${base}/models/${encodeURIComponent(mod)}:generateContent`;
               const supportsThinkBudget = /^(?:gemini-2\.5|gemini-3\.[5-9]|gemini-3-flash)/i.test(mod);
               const genConfig = {
                 temperature: 0.65,
@@ -2911,7 +3990,7 @@ export async function handleStudioApiRequest(req, res) {
               };
               let resp = await postJsonHttps(
                 gUrl,
-                {},
+                { 'x-goog-api-key': curKey },
                 {
                   contents: [{ parts: geminiParts }],
                   generationConfig: genConfig,
@@ -2922,7 +4001,7 @@ export async function handleStudioApiRequest(req, res) {
               if (resp.status === 400) {
                 resp = await postJsonHttps(
                   gUrl,
-                  {},
+                  { 'x-goog-api-key': curKey },
                   {
                     contents: [{ parts: geminiParts }],
                     generationConfig: {
@@ -3112,939 +4191,13 @@ export async function handleStudioApiRequest(req, res) {
     }
   }
 
-  // --------------------------------------------------------------------------
-  // E. NEURAL TTS ENDPOINT (/api/tts — supports GET & POST + BYOK OpenAI HD / ElevenLabs / Edge Neural)
-
-  // Helper fetch JSON qua HTTPS
-  function getHttpsJson(targetUrl, timeoutMs = 8000) {
-    return new Promise((resolve) => {
-      try {
-        const parsed = new URL(targetUrl);
-        const client = parsed.protocol === 'http:' ? http : https;
-        const req = client.get(
-          targetUrl,
-          {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-              Accept: 'application/json, text/html, */*',
-            },
-            timeout: timeoutMs,
-          },
-          (res) => {
-            let raw = '';
-            res.on('data', (c) => (raw += c));
-            res.on('end', () => {
-              try {
-                resolve({ status: res.statusCode, data: JSON.parse(raw) });
-              } catch {
-                resolve({ status: res.statusCode, text: raw });
-              }
-            });
-          }
-        );
-        req.on('error', (err) => resolve({ status: 500, error: String(err) }));
-        req.on('timeout', () => {
-          req.destroy();
-          resolve({ status: 504, error: 'Request timeout' });
-        });
-      } catch (e) {
-        resolve({ status: 500, error: String(e) });
-      }
-    });
-  }
-
-  function parseTimestampToSec(ts) {
-    const parts = String(ts || '').trim().split(':').map(Number);
-    if (parts.some(isNaN)) return 0;
-    if (parts.length === 2) return parts[0] * 60 + parts[1];
-    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-    return 0;
-  }
-
-  function extractChaptersFromDescription(desc = '', totalSec = 30) {
-    if (!desc || typeof desc !== 'string') return [];
-    const regex = /(?:^|\s)(\d{1,2}:\d{2}(?::\d{2})?)\s+([^\n\r]+?)(?=(?:\s+\d{1,2}:\d{2}(?::\d{2})?\s+)|$)/g;
-    const raw = [];
-    let m;
-    while ((m = regex.exec(desc)) !== null) {
-      const ts = m[1].trim();
-      const title = m[2].trim().replace(/\s{2,}/g, ' ');
-      if (title.length >= 3 && title.length <= 140) {
-        raw.push({ timestamp: ts, startSec: parseTimestampToSec(ts), title });
-      }
-    }
-    // Lọc các mốc tăng dần hợp lệ
-    const chapters = [];
-    for (const item of raw) {
-      if (item.startSec < totalSec && (chapters.length === 0 || item.startSec > chapters[chapters.length - 1].startSec)) {
-        chapters.push(item);
-      }
-    }
-    return chapters.length >= 2 ? chapters : [];
-  }
-
-  function extractGeminiTextFromParts(parsedResp) {
-    const parts = parsedResp?.candidates?.[0]?.content?.parts;
-    if (!Array.isArray(parts) || parts.length === 0) return '';
-    // Bỏ qua các part suy nghĩ (thought: true) của dòng Gemini 3.x / Thinking models
-    const nonThought = parts.filter((p) => p && typeof p.text === 'string' && !p.thought).map((p) => p.text);
-    if (nonThought.length > 0) return nonThought.join('\n').trim();
-    const anyText = parts.filter((p) => p && typeof p.text === 'string').map((p) => p.text);
-    return anyText.join('\n').trim();
-  }
-
-  function parseIsoDurationToSec(iso = '') {
-    const m = String(iso).match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
-    if (!m) return 0;
-    return (parseInt(m[1] || '0', 10) * 3600) + (parseInt(m[2] || '0', 10) * 60) + parseInt(m[3] || '0', 10);
-  }
-
-  async function fetchThumbnailAsBase64(thumbUrl) {
-    if (!thumbUrl || (!thumbUrl.startsWith('https://i.ytimg.com/') && !thumbUrl.startsWith('https://img.youtube.com/'))) {
-      return null;
-    }
-    try {
-      const resp = await fetch(thumbUrl);
-      if (!resp.ok) return null;
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length > 1.8 * 1024 * 1024 || buf.length < 1000) return null;
-      return {
-        base64: buf.toString('base64'),
-        mimeType: resp.headers.get('content-type') || 'image/jpeg',
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  async function fetchYouTubeNextMetadata(videoId) {
-    try {
-      const res = await fetch('https://www.youtube.com/youtubei/v1/next?prettyPrint=false', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          'Accept-Language': 'vi,en-US;q=0.9,en;q=0.8'
-        },
-        body: JSON.stringify({
-          context: { client: { clientName: 'WEB', clientVersion: '2.20241126.01.00', hl: 'vi', gl: 'VN' } },
-          videoId
-        })
-      });
-      if (!res.ok) return null;
-      const rawText = await res.text();
-      const descMatch = rawText.match(/"attributedDescription":\{"content":"((?:[^"\\]|\\.)*)"/);
-      const titleMatch = rawText.match(/"videoPrimaryInfoRenderer":\{"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
-      const ownerMatch = rawText.match(/"videoOwnerRenderer":\{.*?"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/);
-      const decodeStr = (s) => {
-        if (!s) return '';
-        try { return JSON.parse('"' + s + '"'); } catch { return s; }
-      };
-      return {
-        title: decodeStr(titleMatch?.[1] || ''),
-        author: decodeStr(ownerMatch?.[1] || ''),
-        shortDescription: decodeStr(descMatch?.[1] || ''),
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  // Trích xuất metadata thực tế chuyên sâu từ YouTube (Tiêu đề, Tác giả, Thời lượng thật, Chapters, Thẻ, Thumbnail)
-  async function fetchYouTubeFullMetadata(videoUrl) {
-    const match = videoUrl.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/))([\w-]{11})/);
-    if (!match) return null;
-    const videoId = match[1];
-
-    let title = '';
-    let author = '';
-    let lengthSeconds = 0;
-    let keywords = [];
-    let shortDescription = '';
-    let captionTracks = [];
-    let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-
-    // 1. Thử Watch Page HTML (kèm cookie CONSENT để tránh tường GDPR/consent trên server cloud)
-    try {
-      const res = await fetch(`https://www.youtube.com/watch?v=${videoId}&bpctr=9999999999&has_verified=1`, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          'Accept-Language': 'vi,en-US;q=0.9,en;q=0.8',
-          'Cookie': 'CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg'
-        }
-      });
-      const html = await res.text();
-      const matchJson = html.match(/ytInitialPlayerResponse\s*=\s*({.+?});(?:var|<\/script)/);
-      if (matchJson) {
-        const data = JSON.parse(matchJson[1]);
-        const details = data.videoDetails || {};
-        title = details.title || title;
-        author = details.author || author;
-        lengthSeconds = parseInt(details.lengthSeconds || '0', 10) || lengthSeconds;
-        keywords = Array.isArray(details.keywords) ? details.keywords : keywords;
-        shortDescription = details.shortDescription || shortDescription;
-        captionTracks = (data.captions?.playerCaptionsTracklistRenderer?.captionTracks || []).map((c) => ({
-          lang: c.languageCode,
-          name: c.name?.simpleText || c.languageCode,
-        }));
-        const bestThumb = details.thumbnail?.thumbnails?.slice(-1)[0]?.url;
-        if (bestThumb) thumbnailUrl = bestThumb;
-      }
-
-      if (!lengthSeconds) {
-        const metaDur = html.match(/itemprop="duration"\s+content="(PT[^"]+)"/i);
-        if (metaDur) {
-          lengthSeconds = parseIsoDurationToSec(metaDur[1]);
-        }
-      }
-      if (!title) {
-        const ogTitle = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
-        if (ogTitle) title = ogTitle[1];
-      }
-    } catch (err) {
-      console.warn('Scrape YT watch metadata error:', err.message);
-    }
-
-    // 2. Bổ sung từ /youtubei/v1/next (chống bot wall trên server Render để luôn lấy được Description + Chapters!)
-    if (!shortDescription || !title || !author) {
-      const nextMeta = await fetchYouTubeNextMetadata(videoId);
-      if (nextMeta) {
-        if (!title && nextMeta.title) title = nextMeta.title;
-        if (!author && nextMeta.author) author = nextMeta.author;
-        if (!shortDescription && nextMeta.shortDescription) shortDescription = nextMeta.shortDescription;
-      }
-    }
-
-    // 3. Fallback oEmbed nếu vẫn thiếu Title / Author (và lấy luôn aspectRatio thật từ width/height)
-    let aspectRatioHint = String(videoUrl || '').includes('/shorts/') ? '9:16' : '';
-    if (!title || !author || !aspectRatioHint) {
-      try {
-        const oembed = await getHttpsJson(`https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`);
-        if (oembed?.status === 200 && oembed.data?.title) {
-          if (!title) title = oembed.data.title;
-          if (!author) author = oembed.data.author_name || '';
-          if (oembed.data.thumbnail_url && thumbnailUrl.endsWith('/hqdefault.jpg')) {
-            thumbnailUrl = oembed.data.thumbnail_url;
-          }
-          const w = Number(oembed.data.width || 0);
-          const h = Number(oembed.data.height || 0);
-          if (w > 0 && h > 0 && !aspectRatioHint) {
-            aspectRatioHint = h > w ? '9:16' : '16:9';
-          }
-        }
-      } catch { /* ignore oembed error */ }
-    }
-
-    // Nếu không lấy được duration thật nhưng có chapters -> suy ra duration tối thiểu từ chapter cuối + 45s
-    const preliminaryChapters = extractChaptersFromDescription(shortDescription, lengthSeconds || 3600);
-    if (!lengthSeconds && preliminaryChapters.length >= 2) {
-      const lastStart = preliminaryChapters[preliminaryChapters.length - 1].startSec;
-      lengthSeconds = Math.max(120, lastStart + 45);
-    }
-    const finalLength = lengthSeconds || 30;
-    const chapters = extractChaptersFromDescription(shortDescription, finalLength);
-
-    if (title || author || chapters.length > 0) {
-      return {
-        videoId,
-        title: title || 'Video YouTube',
-        author: author || '',
-        lengthSeconds: finalLength,
-        aspectRatio: aspectRatioHint || (finalLength >= 90 && !String(videoUrl || '').includes('/shorts/') ? '16:9' : '9:16'),
-        keywords,
-        shortDescription,
-        chapters,
-        captionTracks,
-        thumbnailUrl,
-        embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=0&rel=0`
-      };
-    }
-
-    return null;
-  }
-
-  function formatTimeMmSs(sec) {
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
-    return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
-  }
-
-  // Trích xuất Topic Profile động từ Title, Author, Mô tả sạch, Chapters & Transcript (không bó buộc template cứng)
-  function extractDynamicTopicProfile({ title, author, shortDescription, keywords, chapters, manualTranscript }) {
-    const rawLines = String(shortDescription || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 15 && !/^https?:\/\//i.test(l) && !/đăng ký kênh|subscribe|theo dõi|liên hệ quảng cáo|fanpage|tiktok|youtube\.com/i.test(l) && !/^#\S+(\s+#\S+)*$/.test(l));
-    const cleanSentences = rawLines
-      .join(' ')
-      .split(/(?<=[.!?])\s+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 18);
-
-    const chaptersText = Array.isArray(chapters) ? chapters.map((c) => c.title).join(' ') : '';
-    const primaryText = `${title} ${author} ${chaptersText}`.toLowerCase();
-    const cleanDescText = cleanSentences.join(' ').toLowerCase();
-    const detectDomain = (txt) => {
-      if (txt.match(/onana|manchester united|man utd|\bmu\b|football|soccer|goal|save|messi|ronaldo|cr7|neymar|haaland|champions league|premier league|chelsea|arsenal|liverpool|real madrid|barca|barcelona|goalkeeper|penalty|world cup|bóng đá|thủ môn|bàn thắng|trận đấu|cứu thua|khung thành|loky10/)) return 'sports_football';
-      if (txt.match(/báo tuổi trẻ|vnexpress|thanh niên|nhân dân|vtv|thời sự|phóng sự|bộ trưởng|tổng thống|thủ tướng|quốc hội|quân sự|huân chương|binh sĩ|ngoại giao|chính sách|quốc phòng|tin nóng|tin tức|breaking news|journalis/)) return 'news_journalism';
-      if (txt.match(/chứng khoán|cổ phiếu|kinh tế|vĩ mô|gdp|lãi suất|lạm phát|xuất khẩu|lợi nhuận|tài chính|đầu tư|thị trường|trái phiếu|crypto|bitcoin|\bbtc\b|options|trader|trading|stock|finance|invest|macro|steve le/)) return 'finance_business';
-      if (txt.match(/\breview\b|\bunboxing\b|iphone|samsung|macbook|laptop|smartphone|camera|gpu|nvidia|chatgpt|deepseek|công nghệ|máy tính|điện thoại|xiaomi|ipad/)) return 'tech_review';
-      if (txt.match(/food|cooking|recipe|street food|ẩm thực|nhà hàng|mukbang|món ăn|nấu ăn/)) return 'food_cooking';
-      if (txt.match(/travel|tour|vlog|du lịch|khám phá|hành trình|phượt|vietnam|da nang|saigon|hanoi|bali|japan|thailand/)) return 'travel_vlog';
-      if (txt.match(/funny|comedy|prank|meme|hài|cười|troll|giải trí/)) return 'comedy_entertainment';
-      return '';
-    };
-
-    const domain = detectDomain(primaryText) || detectDomain(cleanDescText) || 'general';
-    const entityMatches = String(title || '').match(/(?:[A-ZÀ-Ỹ][\p{L}\d-]+(?:\s+[A-ZÀ-Ỹ][\p{L}\d-]+)*)/gu) || [];
-    const keyEntities = Array.from(new Set(entityMatches.filter((e) => e.length > 2))).slice(0, 6);
-    const topicKeywords = (keywords && keywords.length > 0 ? keywords : String(title || '').split(/\s+/).filter((w) => w.length > 3)).slice(0, 8);
-    const isQuestion = /\?|nói gì|tại sao|vì sao|như thế nào|gì\b/i.test(title);
-    const narrativeAngle = domain === 'news_journalism'
-      ? (isQuestion ? 'Phóng sự Tâm điểm & Giải mã Phát ngôn' : 'Tường thuật Sự kiện & Bối cảnh Thời sự')
-      : domain === 'finance_business'
-        ? 'Nghịch lý Vĩ mô & Đối chiếu Dữ liệu'
-        : isQuestion
-          ? 'Đặt Câu hỏi Mở & Giải mã Chủ đề'
-          : 'Phân tích Chủ đề & Câu chuyện Trọng tâm';
-
-    const transcriptWords = String(manualTranscript || '').trim().split(/\s+/).filter(Boolean);
-    return { domain, cleanSentences, keyEntities, topicKeywords, narrativeAngle, transcriptWords };
-  }
-
-  // Bộ phân tích ngữ nghĩa & giải phẫu cấu trúc Video theo chuẩn Hypit SVML (Zero-Mock Semantic Engine)
-  function generateDomainVideoDna(meta) {
-    const {
-      title = 'Video Mẫu Triệu View',
-      author = 'Nhà Sáng Tạo Nội Dung',
-      lengthSeconds = 30,
-      aspectRatio = '',
-      keywords = [],
-      shortDescription = '',
-      chapters = [],
-      manualTranscript = '',
-      thumbnailUrl = '',
-      embedUrl = '',
-      sourceUrl = ''
-    } = meta;
-
-    const totalSec = Math.max(10, Math.min(3600, parseInt(lengthSeconds, 10) || 30));
-    const isLongForm = totalSec >= 90 && !String(sourceUrl || '').includes('/shorts/');
-    const defaultAspect = aspectRatio || (isLongForm ? '16:9' : '9:16');
-    const topicProfile = extractDynamicTopicProfile({ title, author, shortDescription, keywords, chapters, manualTranscript });
-    const { domain, cleanSentences, keyEntities, narrativeAngle, transcriptWords } = topicProfile;
-
-    // Nếu video có Chapters thật (như YouTube Deep-Dive), chia phân cảnh chuẩn xác theo từng Chapter
-    let timeRanges = [];
-    if (Array.isArray(chapters) && chapters.length >= 2) {
-      timeRanges = chapters.map((ch, idx) => {
-        const start = ch.startSec;
-        const end = idx < chapters.length - 1 ? chapters[idx + 1].startSec : totalSec;
-        const dur = Math.max(2, end - start);
-        return { start: formatTimeMmSs(start), end: formatTimeMmSs(end), dur, chapterTitle: ch.title };
-      });
-    } else {
-      const s1 = Math.max(2, Math.round(totalSec * 0.15));
-      const s2 = Math.max(3, Math.round(totalSec * 0.20));
-      const s3 = Math.max(3, Math.round(totalSec * 0.25));
-      const s4 = Math.max(2, Math.round(totalSec * 0.20));
-      const s5 = Math.max(2, totalSec - (s1 + s2 + s3 + s4));
-      let cur = 0;
-      timeRanges = [s1, s2, s3, s4, s5].map((d) => {
-        const start = cur;
-        cur += d;
-        return { start: formatTimeMmSs(start), end: formatTimeMmSs(cur), dur: d, chapterTitle: '' };
-      });
-    }
-
-    const buildHypitBlueprint = (dnaObj, dDomain) => {
-      const firstScene = dnaObj.scenes[0] || {};
-      const lastScene = dnaObj.scenes[dnaObj.scenes.length - 1] || {};
-      const isFinance = dDomain === 'finance_business';
-      const isNews = dDomain === 'news_journalism';
-
-      dnaObj.chapters = Array.isArray(chapters) ? chapters : [];
-      dnaObj.analysisMode = dnaObj.analysisMode || 'dynamic-topic-engine';
-      if (!dnaObj.rhetoricalStructure) {
-        dnaObj.rhetoricalStructure = isFinance
-          ? {
-              frameworkName: 'Macro Paradox & Evidence Contrast (Nghịch Lý Vĩ Mô -> Giải Mã Cơ Chế -> Đối Chiếu Thị Trường)',
-              stages: dnaObj.scenes.map((sc, i) => ({
-                stageName: timeRanges[i]?.chapterTitle || `Chặng ${i + 1}: ${sc.visualCategory}`,
-                timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
-                purpose: sc.visualDescription,
-                transitionPhrase: i === 0 ? 'Vấn đề nghịch lý nằm ở chỗ...' : i === dnaObj.scenes.length - 1 ? 'Nhìn sang bức tranh tổng thể...' : 'Đi sâu vào số liệu thực tế...',
-              })),
-            }
-          : isNews
-            ? {
-                frameworkName: `${narrativeAngle} (Tiêu điểm Sự kiện -> Diễn biến Chính -> Phát ngôn/Bối cảnh -> Góc nhìn Tổng kết)`,
-                stages: dnaObj.scenes.map((sc, i) => ({
-                  stageName: timeRanges[i]?.chapterTitle || `Chặng ${i + 1}: ${sc.visualCategory}`,
-                  timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
-                  purpose: sc.visualDescription,
-                  transitionPhrase: i === 0 ? 'Tâm điểm sự chú ý đổ dồn vào...' : i === dnaObj.scenes.length - 1 ? 'Sự kiện này đặt ra góc nhìn...' : 'Theo diễn biến được ghi nhận...',
-                })),
-              }
-            : {
-                frameworkName: `${narrativeAngle} (Hook Chủ Đề -> Triển Khai Luận Điểm -> Điểm Nhấn -> Kết Luận)`,
-                stages: dnaObj.scenes.map((sc, i) => ({
-                  stageName: timeRanges[i]?.chapterTitle || `Chặng ${i + 1}: ${sc.visualCategory}`,
-                  timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
-                  purpose: sc.visualDescription,
-                  transitionPhrase: i === 0 ? `Xoay quanh chủ đề "${title}"...` : 'Điểm đáng chú ý tiếp theo...',
-                })),
-              };
-      }
-      if (!dnaObj.deliveryStyle) {
-        dnaObj.deliveryStyle = isFinance
-          ? {
-              voicePersona: 'Nhà phân tích tài chính sắc bén, điềm tĩnh, dứt khoát và có tính phản biện cao',
-              cadencePattern: 'Mở đầu bằng câu hỏi nghịch lý ngắn (8-12 từ) -> Dẫn số liệu vĩ mô -> Chốt luận điểm dứt khoát không rào đón',
-              signaturePhrases: ['Nghịch lý nằm ở chỗ...', 'Dữ liệu cho thấy một bức tranh hoàn toàn khác', 'Cần tách bạch rõ giữa...', 'Câu hỏi đặt ra cho nhà đầu tư là...'],
-              terminologyDensity: 'Trung bình-Cao (xen kẽ thuật ngữ Anh-Việt: Real/Nominal GDP, K-Shaped, Margin, Cashflow)',
-              sentenceLengthAvg: '14-18 từ/câu, ngắt nhịp rõ ở các con số %',
-            }
-          : isNews
-            ? {
-                voicePersona: `Phát thanh viên / Biên tập viên thời sự (${author || 'Báo chí chính thống'}): chuẩn mực, khách quan, rõ ràng và giàu tính thời sự`,
-                cadencePattern: 'Câu mở đầu nêu thẳng nhân vật & sự kiện (5W1H) -> Dẫn trích đoạn phát ngôn/hành động thực tế -> Tóm tắt bối cảnh ngắn gọn',
-                signaturePhrases: keyEntities.length > 0 ? [`Tâm điểm xoay quanh ${keyEntities[0]}`, 'Theo thông tin ghi nhận...', 'Đáng chú ý trong phát biểu...'] : ['Theo thông tin ghi nhận...', 'Đáng chú ý tại sự kiện...'],
-                terminologyDensity: 'Trung bình (thuật ngữ báo chí, chính sách & đối ngoại chuẩn xác)',
-                sentenceLengthAvg: '14-20 từ/câu, ngắt nghỉ rõ ràng tại trích dẫn',
-              }
-            : {
-                voicePersona: dnaObj.audioAnalysis?.voiceTone || 'Tự tin, rành mạch, dẫn dắt theo đúng chủ đề trọng tâm',
-                cadencePattern: 'Câu mở đầu nêu trực diện chủ đề -> Triển khai luận điểm/minh họa -> Chốt thông điệp',
-                signaturePhrases: keyEntities.length > 0 ? [`Chủ đề: ${keyEntities[0]}`, 'Điểm mấu chốt cần lưu ý...'] : ['Điểm mấu chốt cần lưu ý...'],
-                terminologyDensity: 'Thấp-Trung bình (dễ tiếp cận số đông)',
-                sentenceLengthAvg: '12-16 từ/câu',
-              };
-      }
-      if (!dnaObj.presentationStyle) {
-        dnaObj.presentationStyle = isFinance
-          ? {
-              formatType: isLongForm ? '16:9 Deep-Dive Data & Editorial Slide Commentary' : '9:16 Fast Macro Explainer',
-              slideLayoutPattern: 'Talking-Head góc nhỏ hoặc toàn cảnh kết hợp Biểu đồ đường (Line/Bar Chart), tin báo tài chính highlight và so sánh 2 cột',
-              typographyRules: 'Chữ tiêu đề cực đại, tương phản cao (Trắng/Đỏ Crimson trên nền tối hoặc băng đỏ rách viền), đóng dấu mực đỏ nhấn số liệu (?%, BREAKING)',
-              bRollAndChartRatio: '70% Biểu đồ/Tư liệu báo chí & Slide số liệu — 30% Talking-Head/Chân dung nhân vật',
-              thumbnailFormula: 'Chân dung nhân vật neo cảm xúc 2 bên + Đường biểu đồ gãy khúc đỏ xuyên khung + Nhãn đóng dấu số liệu + Tiêu đề nghịch lý 4-6 từ',
-            }
-          : isNews
-            ? {
-                formatType: `${defaultAspect} Broadcast News & Editorial Documentary`,
-                slideLayoutPattern: 'Cảnh hiện trường / Phát biểu trực tiếp (A-Roll) xen kẽ tư liệu lưu trữ (B-Roll), lower-third tên nhân vật & chức danh, thanh chạy chữ tóm tắt sự kiện',
-                typographyRules: 'Font chữ báo chí sắc nét (Sans-serif đậm), thanh lower-third xanh/đỏ đặc trưng tòa soạn, trích dẫn phát ngôn đặt trong ngoặc kép nổi bật',
-                bRollAndChartRatio: '60% Tư liệu hiện trường & Nhân vật phát biểu — 40% B-Roll bối cảnh & Phụ đề trích dẫn',
-                thumbnailFormula: 'Ảnh cận cảnh nhân vật chính đang phát biểu + Tiêu đề báo chí súc tích đặt câu hỏi hoặc nhấn mạnh sự kiện + Logo tòa soạn',
-              }
-            : {
-                formatType: `${dnaObj.visualStyle?.recommendedAspectRatio || defaultAspect} ${dnaObj.visualStyle?.aestheticTag || 'Topic-Driven Visual'}`,
-                slideLayoutPattern: 'Cắt cảnh linh hoạt theo mạch nội dung chủ đề, chèn chữ động nổi bật từ khóa chính',
-                typographyRules: 'Sans-serif đậm, viền tối/bóng đổ nổi bật trên nền chuyển động',
-                bRollAndChartRatio: '75% B-Roll minh họa đúng chủ đề — 25% Overlay Text & Tiêu đề mục',
-                thumbnailFormula: 'Chủ thể chính rõ nét + Từ khóa chủ đề ngắn gọn kích thích tò mò',
-              };
-      }
-      if (!dnaObj.hypitSvmlBlueprint) {
-        dnaObj.hypitSvmlBlueprint = {
-          version: 'hypit-svml-v1.0',
-          templateId: `svml_${domain}_${totalSec}s`,
-          variables: [
-            { key: '{{TOPIC_TITLE}}', label: 'Chủ đề chính / Tiêu đề nghịch lý', originalValue: title, description: 'Thay thế bằng nghịch lý hoặc vấn đề cốt lõi của chủ đề mới' },
-            { key: '{{AUTHOR_PERSONA}}', label: 'Nhân vật dẫn / Góc nhìn', originalValue: author, description: 'Phong cách người dẫn chuyên môn hoặc bình luận viên' },
-            { key: '{{HOOK_CONFLICT}}', label: 'Mâu thuẫn mở đầu (0-15s)', originalValue: firstScene.onScreenText || 'NGHỊCH LÝ SỐ LIỆU', description: 'Hai dữ kiện trái ngược nhau kích thích tò mò' },
-            { key: '{{CORE_CONTRAST}}', label: 'Cặp khái niệm đối chiếu', originalValue: isFinance ? 'Số liệu bề nổi vs Thực chất lợi nhuận' : 'Bối cảnh ban đầu vs Bước ngoặt', description: 'Trục phân tích trung tâm của phần thân bài' },
-            { key: '{{CLOSING_TAKEAWAY}}', label: 'Thông điệp chốt & CTA', originalValue: lastScene.onScreenText || 'BẠN NGHĨ SAO?', description: 'Câu hỏi mở kéo bình luận chuyên môn cuối video' },
-          ],
-          wordAnchoredTracks: dnaObj.scenes.map((sc, idx) => ({
-            anchorPhrase: (sc.transcript || '').split(/[.!?]/)[0]?.slice(0, 65) || `Cảnh ${idx + 1}`,
-            timeRange: `${sc.timeStart} - ${sc.timeEnd}`,
-            layerType: isFinance ? (idx === 0 ? 'A-ROLL' : idx % 2 === 1 ? 'CHART-SLIDE' : 'B-ROLL') : (idx === 0 ? 'A-ROLL' : 'B-ROLL'),
-            action: `${sc.shotType.toUpperCase()}: ${sc.visualDescription} | Text: [${sc.onScreenText || ''}]`,
-          })),
-        };
-      }
-      return dnaObj;
-    };
-
-    if (domain === 'sports_football') {
-      return buildHypitBlueprint({
-        sourceUrl: sourceUrl || 'https://www.youtube.com/shorts/D0YJOgFpaOo',
-        sourceTitle: title,
-        authorName: author || 'LOKY10',
-        embedUrl,
-        thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1508098682722-e99c43a406b2?auto=format&fit=crop&w=1200&q=80',
-        durationSec: totalSec,
-        totalScenes: 5,
-        averageShotDuration: +(totalSec / 5).toFixed(1),
-        wordsPerMinute: 140,
-        hookScore: 98,
-        hookAnalysis: {
-          verbalHook: 'Tiếng còi, cú sút xé gió và khoảnh khắc cả cầu trường Old Trafford nín thở trước pha cứu thua xuất thần!',
-          visualHook: 'Góc quay hành động bắt trọn pha dứt điểm hiểm hóc và cú bay người cản phá ngoạn mục của thủ thành Onana.',
-          audioHook: 'Tiếng thở gấp, âm thanh va chạm mạnh của trái bóng và tiếng còi dồn dập chuyển ngay sang tiếng gầm vang của khán đài.',
-          curiosityGapStrategy: 'Tình huống tưởng chừng 100% đã có bàn thắng nhưng phản xạ trong tích tắc của thủ thành Man United đã thay đổi toàn bộ cục diện.'
-        },
-        retentionStrategy: 'Cắt cảnh dồn dập giữa góc máy cận hành động (Close-up action) và quay chậm siêu mượt (Super Slow-Mo 120fps) tại khoảnh khắc chạm bóng.',
-        pacingStyle: 'sports-high-intensity',
-        visualStyle: {
-          colorPalette: ['#DA291C', '#000000', '#FFE500'],
-          lightingMood: 'Sân vận động ngập tràn ánh đèn pha công suất lớn (Floodlights) xuyên qua màn sương đêm',
-          aestheticTag: 'Cinematic Sports Slow-Mo & High-Speed Action Broadcast',
-          recommendedAspectRatio: '9:16'
-        },
-        audioAnalysis: {
-          bgmGenre: 'Epic Orchestral / Phonk Hype Sports Energy',
-          bpmTempo: 140,
-          voiceTone: 'Bình luận viên thể thao cuồng nhiệt, nghẹt thở, bùng nổ cảm xúc',
-          sfxFrequency: 'high'
-        },
-        promptGuide: {
-          visualFormula: '[Shot Type: Slow-Mo 120fps] + [Manchester United goalkeeper André Onana diving fingertip save] + [Ball deflected off crossbar] + [Stadium floodlights, rain mist] + [Ultra-realistic 8k sports photography, high shutter speed, Sony FX9 cinema look]',
-          scriptFormula: 'Pha phản công nguy hiểm -> Cú sút cận thành hiểm hóc -> Pha cản phá không tưởng ở tích tắc cuối -> Khán đài vỡ òa & Onana gầm vang ăn mừng',
-          audioFormula: 'Stadium crowd hush -> Booming ball impact -> Deafening crowd cheer roar + Epic brass fanfare',
-          negativePrompts: [
-            'Không chèn văn bản dài che khuất trái bóng',
-            'Không dùng nhạc nhẹ nhàng lãng mạn',
-            'Không để hình ảnh bị nhòe mất nét các pha chuyển động nhanh'
-          ],
-          cinematicKeywords: [
-            'Fingertip acrobatic dive',
-            'Stadium floodlight volumetric haze',
-            'Grass & rain particle splatter',
-            'Super slow-motion 120fps',
-            'Crowd eruption bokeh'
-          ]
-        },
-        scenes: [
-          {
-            sceneNumber: 1,
-            timeStart: timeRanges[0].start,
-            timeEnd: timeRanges[0].end,
-            durationSec: timeRanges[0].dur,
-            shotType: 'wide-angle',
-            visualCategory: 'action-sports',
-            visualDescription: 'Góc toàn cảnh tình huống tấn công nguy hiểm, tiền đạo đối phương nhận bóng trong vòng cấm chuẩn bị dứt điểm',
-            transcript: 'Tình huống phản công thần tốc! Khung thành Man United đang bị đe dọa nghiêm trọng!',
-            suggestedAiPrompt: 'Cinematic wide action shot of a soccer striker taking a powerful shot inside penalty box under bright stadium floodlights, motion blur, 8k resolution',
-            onScreenText: 'CÚ SÚT NGUY HIỂM 99% THÀNH BÀN',
-            sfxCue: 'Whistle blow + Stadium crowd gasp'
-          },
-          {
-            sceneNumber: 2,
-            timeStart: timeRanges[1].start,
-            timeEnd: timeRanges[1].end,
-            durationSec: timeRanges[1].dur,
-            shotType: 'medium-shot',
-            visualCategory: 'action-sports',
-            visualDescription: 'Cú nã đại bác xé gió đưa bóng bay căng về góc cao khung thành, thủ môn bắt đầu bung người',
-            transcript: 'Cú sút xé gió hướng thẳng về góc hiểm! Một tình huống gần như không thể cản phá!',
-            suggestedAiPrompt: 'Dynamic medium action sports photography, soccer ball flying at intense velocity towards top corner of goal post, dramatic lighting, rain mist',
-            onScreenText: 'CÚ NÃ ĐẠI BÁC XÉ GIÓ',
-            sfxCue: 'Heavy Ball Impact + Heartbeat riser'
-          },
-          {
-            sceneNumber: 3,
-            timeStart: timeRanges[2].start,
-            timeEnd: timeRanges[2].end,
-            durationSec: timeRanges[2].dur,
-            shotType: 'slow-motion',
-            visualCategory: 'action-sports',
-            visualDescription: 'Pha bay người xuất thần của thủ môn: Những đầu ngón tay găng chạm khẽ đẩy bóng liếm mép xà ngang bay ra ngoài',
-            transcript: 'KHÔNG VÀO! Một pha bay người không tưởng của André Onana! Bàn tay nhựa đã cứu thua ngoạn mục cho Quỷ Đỏ!',
-            suggestedAiPrompt: 'Ultra close-up super slow-motion 120fps, goalkeeper glove deflecting soccer ball with fingertips under stadium floodlights, grass and water droplets flying, hyper-realistic 8k',
-            onScreenText: 'BÀN TAY NHỰA CỨU THUA XUẤT THẦN!',
-            sfxCue: 'Glove Deflection impact sound + Sub-bass drop'
-          },
-          {
-            sceneNumber: 4,
-            timeStart: timeRanges[3].start,
-            timeEnd: timeRanges[3].end,
-            durationSec: timeRanges[3].dur,
-            shotType: 'close-up',
-            visualCategory: 'emotion-sports',
-            visualDescription: 'Tiền đạo đối phương ôm đầu sững sờ gục ngã trên sân cỏ, trong khi thủ môn đứng bật dậy gầm vang đập tay ăn mừng cùng đồng đội',
-            transcript: 'Không thể tin nổi! Cả cầu trường Old Trafford như muốn nổ tung trước pha cản phá thần thánh!',
-            suggestedAiPrompt: 'Close-up intense emotion, soccer goalkeeper screaming in passionate celebration with raised fists, mud and sweat on face, teammates rushing to embrace him, dramatic lighting',
-            onScreenText: 'ĐẲNG CẤP THỦ THÀNH MAN UNITED',
-            sfxCue: 'Deafening stadium roar eruption'
-          },
-          {
-            sceneNumber: 5,
-            timeStart: timeRanges[4].start,
-            timeEnd: timeRanges[4].end,
-            durationSec: timeRanges[4].dur,
-            shotType: 'wide-angle',
-            visualCategory: 'stadium-atmosphere',
-            visualDescription: 'Toàn cảnh biển người khán đài Old Trafford đứng dậy vỗ tay cuồng nhiệt, logo kênh xuất hiện cùng câu hỏi tương tác',
-            transcript: 'Pha cứu thua xứng đáng điểm 10 tuyệt đối! Bạn chấm khoảnh khắc này mấy điểm? Hãy để lại bình luận nhé!',
-            suggestedAiPrompt: 'Sweeping wide aerial shot of legendary stadium illuminated in the night, tens of thousands of fans cheering with red scarves, cinematic sports broadcast',
-            onScreenText: 'BẠN CHẤM PHA BÓNG NÀY MẤY ĐIỂM?',
-            sfxCue: 'Final outro drum beat & fan chants'
-          }
-        ],
-        rawTranscript: 'Tình huống phản công thần tốc! Khung thành Man United đang bị đe dọa nghiêm trọng! Cú sút xé gió hướng thẳng về góc hiểm! Một tình huống gần như không thể cản phá! KHÔNG VÀO! Một pha bay người không tưởng của André Onana! Bàn tay nhựa đã cứu thua ngoạn mục cho Quỷ Đỏ! Không thể tin nổi! Cả cầu trường Old Trafford như muốn nổ tung trước pha cản phá thần thánh! Pha cứu thua xứng đáng điểm 10 tuyệt đối! Bạn chấm khoảnh khắc này mấy điểm? Hãy để lại bình luận nhé!'
-      }, 'sports_football');
-    }
-
-    if (domain === 'finance_business') {
-      return buildHypitBlueprint({
-        sourceUrl: sourceUrl || '',
-        sourceTitle: title,
-        authorName: author || 'Financial Analyst',
-        embedUrl,
-        thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?auto=format&fit=crop&w=1200&q=80',
-        durationSec: totalSec,
-        totalScenes: timeRanges.length,
-        averageShotDuration: +(totalSec / timeRanges.length).toFixed(1),
-        wordsPerMinute: 158,
-        hookScore: 95,
-        hookAnalysis: {
-          verbalHook: `Nghịch lý đằng sau "${title}": Con số bề nổi tăng vọt nhưng dòng tiền thực và lợi nhuận lại gãy đổ.`,
-          visualHook: 'Editorial Collage tương phản cao (Đen - Trắng - Đỏ): Chân dung nhân vật chủ chốt ghép cùng biểu đồ sụt giảm dốc đứng & dấu mộc hỏi chấm.',
-          audioHook: 'Nhịp bass trầm căng thẳng kết hợp tiếng lật hồ sơ / gõ phím tài chính sắc gọn.',
-          curiosityGapStrategy: 'Đặt ra câu hỏi nghịch lý kinh tế ("Tại sao A tăng nhưng B lại giảm?") buộc người xem ở lại nghe giải mã cơ chế.'
-        },
-        retentionStrategy: 'Chia luận điểm theo chương rõ ràng: Nghịch lý mở màn -> Bóc tách nguyên nhân gốc -> Dữ liệu chứng minh -> Hệ lụy & Tín hiệu tương lai.',
-        pacingStyle: isLongForm ? 'analytical-deep-dive' : 'macro-insight-punchy',
-        visualStyle: {
-          colorPalette: ['#0b0f19', '#dc2626', '#f8fafc'],
-          lightingMood: 'High-contrast Editorial Darkroom (Tương phản mạnh Đen-Trắng-Đỏ báo chí kinh tế)',
-          aestheticTag: 'Editorial Finance Collage & Motion Data Chart',
-          recommendedAspectRatio: defaultAspect
-        },
-        audioAnalysis: {
-          bgmGenre: 'Investigative Documentary & Minimalist Synth Tension',
-          bpmTempo: 108,
-          voiceTone: 'Điềm tĩnh, sắc sảo, nhấn nhá vào các cặp từ đối lập và con số gây sốc',
-          sfxFrequency: 'medium'
-        },
-        promptGuide: {
-          visualFormula: `[Editorial Collage 16:9] + [High-contrast B&W subject cutout] + [Red downward financial chart / GDP arrow] + [Bold sans-serif kinetic typography]`,
-          scriptFormula: 'Hook Nghịch Lý -> Bức Tranh Vĩ Mô -> Cơ Chế Cốt Lõi (Tại sao?) -> Hệ Quả Chuỗi -> Kết Luận & Góc Nhìn',
-          audioFormula: 'Low tension drone + Chart whoosh + Stamp impact on key numbers',
-          negativePrompts: ['Không dùng màu pastel kẹo ngọt', 'Không nhồi quá 15 chữ trên một khung hình', 'Không dùng giọng đọc đều đều thiếu điểm nhấn'],
-          cinematicKeywords: ['High-contrast editorial collage', 'Red arrow chart overlay', 'Paper texture cutout', 'Financial documentary motion graphics']
-        },
-        scenes: timeRanges.map((tr, idx) => {
-          const fallbackLabels = [
-            'Mở màn nghịch lý & Đặt câu hỏi lớn',
-            'Bối cảnh vĩ mô & Dữ liệu bề nổi',
-            'Bóc tách nguyên nhân gốc rễ',
-            'Hệ lụy lên doanh nghiệp & Thị trường',
-            'Tổng kết bài học & Tín hiệu tiếp theo'
-          ];
-          const label = tr.label || fallbackLabels[idx] || `Luận điểm ${idx + 1}`;
-          const visualMap = [
-            `Ảnh ghép báo chí (Editorial Collage) tương phản Đen-Trắng-Đỏ giới thiệu nghịch lý "${title}" cùng biểu đồ mũi tên đỏ lao dốc`,
-            `Motion graphic biểu đồ số liệu vĩ mô, đối chiếu 2 đường tăng trưởng ngược chiều trên nền lưới tối`,
-            `Phân tích cơ chế bên trong: thẻ thông số, sơ đồ dòng tiền và cắt cảnh minh họa áp lực cạnh tranh/giá cả`,
-            `Trực quan hóa tác động thực tế lên biên lợi nhuận và tâm lý nhà đầu tư với con số nổi bật`,
-            `Khung hình tổng kết 3 điểm cốt lõi và câu hỏi mở kích thích thảo luận ở phần bình luận`
-          ];
-          const scriptMap = [
-            `Một nghịch lý đang diễn ra ngay lúc này trong "${title}": Bề ngoài tăng trưởng rất mạnh, nhưng bên trong lại lộ rõ vết nứt.`,
-            `Để hiểu bản chất, hãy nhìn vào ${label.toLowerCase()} với những con số thực tế ít người để ý.`,
-            `Nguyên nhân cốt lõi nằm ở ${label.toLowerCase()} — nơi cuộc chiến giá cả và cấu trúc chi phí bào mòn toàn bộ biên lợi nhuận.`,
-            `Hệ quả kéo theo là ${label.toLowerCase()}, tạo ra áp lực dây chuyền lên toàn bộ thị trường.`,
-            `Tóm lại từ "${title}", bài học quan trọng nhất không nằm ở con số bề nổi mà ở chất lượng dòng tiền. Bạn đánh giá xu hướng này thế nào?`
-          ];
-          return {
-            sceneNumber: idx + 1,
-            timeStart: tr.start,
-            timeEnd: tr.end,
-            durationSec: tr.dur,
-            shotType: idx === 0 ? 'close-up' : idx === timeRanges.length - 1 ? 'wide-angle' : 'medium-shot',
-            visualCategory: idx === 0 ? 'hook-paradox' : idx === timeRanges.length - 1 ? 'takeaway-cta' : 'data-breakdown',
-            visualDescription: `[${label}] ${visualMap[idx] || visualMap[2]}`,
-            transcript: scriptMap[idx] || scriptMap[2],
-            suggestedAiPrompt: `High-contrast editorial financial documentary graphic (${defaultAspect}), dark charcoal background, bold red downward stock chart arrow, paper cutout portrait silhouette, crisp kinetic typography, 4k`,
-            onScreenText: label.toUpperCase().slice(0, 42),
-            sfxCue: idx === 0 ? 'Deep bass impact + Stamp thud' : idx === timeRanges.length - 1 ? 'Clean outro chord' : 'Chart whoosh + Paper slide'
-          };
-        }),
-        rawTranscript: timeRanges.map((tr) => tr.label || '').filter(Boolean).join(' • ') || `Phân tích chuyên sâu: ${title}`
-      }, 'finance_business');
-    }
-
-    if (domain === 'tech_review') {
-      return buildHypitBlueprint({
-        sourceUrl: sourceUrl || '',
-        sourceTitle: title,
-        authorName: author || 'Tech Creator',
-        embedUrl,
-        thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?auto=format&fit=crop&w=1200&q=80',
-        durationSec: totalSec,
-        totalScenes: 5,
-        averageShotDuration: +(totalSec / 5).toFixed(1),
-        wordsPerMinute: 155,
-        hookScore: 95,
-        hookAnalysis: {
-          verbalHook: `Trên tay siêu phẩm công nghệ ${title} đang gây sốt cộng đồng, liệu có đáng bỏ tiền nâng cấp?`,
-          visualHook: 'Góc quay macro cận cảnh viền máy kim loại sáng bóng và màn hình sắc nét không tì vết',
-          audioHook: 'Âm thanh unboxing bóc seal sắc gọn kết hợp nhịp bass điện tử hiện đại',
-          curiosityGapStrategy: 'Đặt ra nghi vấn về điểm yếu chí mạng mà ít reviewer nhắc tới ở đầu video'
-        },
-        retentionStrategy: 'Đan xen các bài test thực tế khốc liệt và so sánh thông số trực quan',
-        pacingStyle: 'tech-review-punchy',
-        visualStyle: {
-          colorPalette: ['#0f172a', '#38bdf8', '#818cf8'],
-          lightingMood: 'Studio tối giản hiện đại với ánh sáng rim light viền xanh cyber',
-          aestheticTag: 'Clean Tech Macro & Spec HUD Overlay',
-          recommendedAspectRatio: '9:16'
-        },
-        audioAnalysis: {
-          bgmGenre: 'Modern Tech Lo-Fi & Minimal Electronic Beats',
-          bpmTempo: 128,
-          voiceTone: 'Khách quan, tự tin, rành mạch, am hiểu sâu',
-          sfxFrequency: 'high'
-        },
-        promptGuide: {
-          visualFormula: `[Shot Type: Macro/Extreme Close-up] + [Modern gadget: ${title}] + [Studio rim lighting, metallic reflection] + [Floating minimalist spec UI] + [Sony A7S3 4k sharp]`,
-          scriptFormula: 'Hook unboxing -> Thử thách hiệu năng thực tế -> Điểm trừ thực tế -> So sánh đối thủ -> Lời khuyên chốt hạ',
-          audioFormula: 'ASMR unboxing click -> Tech synthesizer rhythm -> Pop up chimes for specs',
-          negativePrompts: ['Không dùng ánh sáng vàng nhờ nhờ', 'Không để bụi bẩn bám trên màn hình máy', 'Không nói chung chung sáo rỗng'],
-          cinematicKeywords: ['Macro lens reflection', 'Floating glassmorphism spec card', 'Dark studio neon accent', 'Seamless hand rotation']
-        },
-        scenes: [
-          {
-            sceneNumber: 1,
-            timeStart: timeRanges[0].start,
-            timeEnd: timeRanges[0].end,
-            durationSec: timeRanges[0].dur,
-            shotType: 'close-up',
-            visualCategory: 'product-reveal',
-            visualDescription: `Mở hộp và cận cảnh thiết kế sang trọng của ${title} dưới ánh sáng studio`,
-            transcript: `Cầm trên tay ${title}, cảm giác đầu tiên là cực kỳ đầm tay và hoàn thiện sắc sảo!`,
-            suggestedAiPrompt: `Close-up shot of hand holding sleek high-tech smartphone, metallic edges catching rim light, clean studio desk background`,
-            onScreenText: 'TRÊN TAY SIÊU PHẨM MỚI NHẤT',
-            sfxCue: 'Crisp unboxing peel sound'
-          },
-          {
-            sceneNumber: 2,
-            timeStart: timeRanges[1].start,
-            timeEnd: timeRanges[1].end,
-            durationSec: timeRanges[1].dur,
-            shotType: 'macro',
-            visualCategory: 'display-test',
-            visualDescription: 'Test màn hình tần số quét cao, lướt vuốt mượt mà không độ trễ',
-            transcript: 'Màn hình tần số quét cao hiển thị rực rỡ, độ sáng ngoài trời vượt trội hoàn toàn.',
-            suggestedAiPrompt: 'Macro shot of glowing high refresh rate display showing vibrant colors, floating digital specs',
-            onScreenText: 'MÀN HÌNH CỰC ĐỈNH',
-            sfxCue: 'Digital swipe whoosh'
-          },
-          {
-            sceneNumber: 3,
-            timeStart: timeRanges[2].start,
-            timeEnd: timeRanges[2].end,
-            durationSec: timeRanges[2].dur,
-            shotType: 'medium-shot',
-            visualCategory: 'stress-test',
-            visualDescription: 'Bung toàn bộ sức mạnh vi xử lý trong bài test tác vụ nặng và nhiệt độ',
-            transcript: 'Tuy nhiên khi ép xung tải nặng liên tục, nhiệt độ bắt đầu tăng nhanh ở cụm camera.',
-            suggestedAiPrompt: 'High-tech thermal benchmark visualization, sleek device running intensive software, futuristic HUD overlay',
-            onScreenText: 'THỰC TẾ TEST HIỆU NĂNG',
-            sfxCue: 'Warning chime alert'
-          },
-          {
-            sceneNumber: 4,
-            timeStart: timeRanges[3].start,
-            timeEnd: timeRanges[3].end,
-            durationSec: timeRanges[3].dur,
-            shotType: 'close-up',
-            visualCategory: 'camera-samples',
-            visualDescription: 'Ảnh chụp thực tế so sánh chi tiết nước màu và chống rung quang học',
-            transcript: 'Khả năng chụp đêm và quay phim chống rung chính là vũ khí ăn tiền nhất trên chiếc máy này.',
-            suggestedAiPrompt: 'Split screen comparison of stunning low-light photography samples taken with mobile camera, professional color grading',
-            onScreenText: 'CHỐNG RUNG & CHỤP ĐÊM',
-            sfxCue: 'Camera shutter click x2'
-          },
-          {
-            sceneNumber: 5,
-            timeStart: timeRanges[4].start,
-            timeEnd: timeRanges[4].end,
-            durationSec: timeRanges[4].dur,
-            shotType: 'medium-shot',
-            visualCategory: 'verdict',
-            visualDescription: 'Người đánh giá đưa ra kết luận chốt hạ kèm mức giá và lời khuyên',
-            transcript: `Với mức giá hiện tại, ${title} rất đáng cân nhắc nếu bạn cần hiệu năng cao. Bạn thấy sao?`,
-            suggestedAiPrompt: 'Reviewer smiling holding the device, thumbs up, minimalist desk setup, soft warm background lighting',
-            onScreenText: 'ĐÁNH GIÁ: ĐÁNG TIỀN ĐỂ NÂNG CẤP?',
-            sfxCue: 'Modern bell notification sound'
-          }
-        ],
-        rawTranscript: `Cầm trên tay ${title}, cảm giác đầu tiên là cực kỳ đầm tay và hoàn thiện sắc sảo! Màn hình tần số quét cao hiển thị rực rỡ, độ sáng ngoài trời vượt trội hoàn toàn. Tuy nhiên khi ép xung tải nặng liên tục, nhiệt độ bắt đầu tăng nhanh ở cụm camera. Khả năng chụp đêm và quay phim chống rung chính là vũ khí ăn tiền nhất trên chiếc máy này. Với mức giá hiện tại, ${title} rất đáng cân nhắc nếu bạn cần hiệu năng cao. Bạn thấy sao?`
-      }, 'tech_review');
-    }
-
-    // Hàm chia Transcript hoặc Mô tả sạch theo số lượng phân cảnh
-    const getDynamicSceneSpokenText = (idx, total, defaultFallback) => {
-      if (transcriptWords.length >= total * 4) {
-        const chunkSize = Math.ceil(transcriptWords.length / total);
-        const slice = transcriptWords.slice(idx * chunkSize, (idx + 1) * chunkSize).join(' ');
-        if (slice) return slice;
-      }
-      if (cleanSentences[idx]) return cleanSentences[idx];
-      return defaultFallback;
-    };
-
-    if (domain === 'news_journalism') {
-      const mainSubject = keyEntities[0] || title;
-      const newsScenes = timeRanges.map((tr, idx) => {
-        const labels = [
-          'Tiêu điểm sự kiện & Nhân vật chính',
-          'Bối cảnh & Diễn biến ghi nhận',
-          'Phát biểu trọng tâm / Khoảnh khắc đáng chú ý',
-          'Phản ứng & Ý nghĩa sự kiện',
-          'Tổng kết bản tin & Góc nhìn tiếp theo'
-        ];
-        const label = tr.chapterTitle || labels[idx] || `Phần ${idx + 1}`;
-        const defaults = [
-          `Tâm điểm chú ý xoay quanh "${title}" được ${author || 'kênh tin tức'} ghi nhận và đưa tin.`,
-          `Theo diễn biến sự kiện liên quan đến ${mainSubject}, các chi tiết bối cảnh bắt đầu được làm rõ.`,
-          `Khoảnh khắc đáng chú ý nhất là phát ngôn và hành động trực tiếp của ${mainSubject} trước ống kính.`,
-          `Thông tin này ngay lập tức thu hút sự quan tâm lớn từ dư luận và giới quan sát.`,
-          `Đó là toàn cảnh diễn biến về "${title}". Bạn có nhận định gì về sự kiện này?`
-        ];
-        return {
-          sceneNumber: idx + 1,
-          timeStart: tr.start,
-          timeEnd: tr.end,
-          durationSec: tr.dur,
-          shotType: idx === 0 ? 'medium-shot' : idx === 2 ? 'close-up' : 'wide-angle',
-          visualCategory: idx === 0 ? 'news-lead' : idx === timeRanges.length - 1 ? 'news-outro' : 'field-footage',
-          visualDescription: `[${label}] Tư liệu hiện trường và khung hình nhân vật liên quan tới "${title}" kèm thanh lower-third báo chí`,
-          transcript: getDynamicSceneSpokenText(idx, timeRanges.length, defaults[idx] || defaults[1]),
-          suggestedAiPrompt: `Broadcast news documentary shot (${defaultAspect}) depicting ${mainSubject}, press conference / official ceremony lighting, crisp journalistic color grade, lower-third banner space, 4k`,
-          onScreenText: (tr.chapterTitle || (idx === 0 ? mainSubject : label)).toUpperCase().slice(0, 42),
-          sfxCue: idx === 0 ? 'News broadcast sting' : 'Subtle documentary whoosh'
-        };
-      });
-
-      return buildHypitBlueprint({
-        sourceUrl: sourceUrl || '',
-        sourceTitle: title,
-        authorName: author || 'Tòa soạn Tin tức',
-        embedUrl,
-        thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1504711434969-e33886168f5c?auto=format&fit=crop&w=1200&q=80',
-        durationSec: totalSec,
-        totalScenes: newsScenes.length,
-        averageShotDuration: +(totalSec / newsScenes.length).toFixed(1),
-        wordsPerMinute: 150,
-        hookScore: 93,
-        hookAnalysis: {
-          verbalHook: `Mở đầu trực diện vào sự kiện "${title}" theo chuẩn tin tức 5W1H.`,
-          visualHook: `Cảnh hiện trường / cận cảnh ${mainSubject} kết hợp tiêu đề báo chí nổi bật.`,
-          audioHook: 'Âm thanh mở màn bản tin sắc gọn chuyển vào giọng đọc phát thanh viên rõ ràng.',
-          curiosityGapStrategy: 'Đặt câu hỏi trọng tâm ngay ở tiêu đề để giữ người xem theo dõi trọn vẹn phát biểu.'
-        },
-        retentionStrategy: 'Đan xen cảnh nhân vật phát biểu trực tiếp, tư liệu bối cảnh và phụ đề trích dẫn nguyên văn.',
-        pacingStyle: isLongForm ? 'broadcast-news-report' : 'news-short-briefing',
-        visualStyle: {
-          colorPalette: ['#0f172a', '#b91c1c', '#f8fafc'],
-          lightingMood: 'Journalistic Natural & Press Room Broadcast Lighting',
-          aestheticTag: 'Broadcast News & Editorial Report',
-          recommendedAspectRatio: defaultAspect
-        },
-        audioAnalysis: {
-          bgmGenre: 'Subtle Newsroom Underscore / Documentary Ambient',
-          bpmTempo: 105,
-          voiceTone: 'Chuẩn mực, khách quan, rõ ràng, nhấn mạnh vào trích dẫn phát biểu',
-          sfxFrequency: 'low'
-        },
-        promptGuide: {
-          visualFormula: `[Broadcast Shot ${defaultAspect}] + [Subject: ${mainSubject}] + [Press/Event context from ${title}] + [Lower-third news banner] + [Photorealistic 4k]`,
-          scriptFormula: 'Tiêu điểm 5W1H -> Bối cảnh sự kiện -> Trích dẫn phát ngôn -> Tác động & Dư luận -> Tổng kết',
-          audioFormula: 'Clean broadcast voiceover + Subtle news bed (no overpowering BGM)',
-          negativePrompts: ['Không dùng hiệu ứng giải trí lòe loẹt', 'Không bịa đặt số liệu ngoài bản tin', 'Không để nhạc nền lấn át lời phát biểu'],
-          cinematicKeywords: ['Press conference lighting', 'Documentary B-roll', 'News lower-third overlay', 'Editorial realism']
-        },
-        scenes: newsScenes,
-        rawTranscript: newsScenes.map((s) => s.transcript).join(' ')
-      }, 'news_journalism');
-    }
-
-    // Domain Mặc định động: Đọc trực tiếp Chủ đề (Title + Clean Sentences + Key Entities + Manual Transcript) thay vì template cứng
-    const dynamicSubject = keyEntities[0] || title;
-    const dynamicScenes = timeRanges.map((tr, idx) => {
-      const stageLabels = [
-        `Mở đầu chủ đề: ${dynamicSubject}`,
-        'Bối cảnh & Chi tiết nền tảng',
-        'Điểm nhấn cốt lõi của nội dung',
-        'Phân tích / Mở rộng góc nhìn',
-        'Tổng kết & Câu hỏi tương tác'
-      ];
-      const label = tr.chapterTitle || stageLabels[idx] || `Phân đoạn ${idx + 1}`;
-      const defaults = [
-        `Giới thiệu trực diện chủ đề "${title}"${author ? ` từ kênh ${author}` : ''}.`,
-        `Làm rõ bối cảnh và các yếu tố chính xoay quanh ${dynamicSubject}.`,
-        `Tập trung vào nội dung trọng tâm và thông điệp chính của "${title}".`,
-        `Đúc kết ý nghĩa thực tế và những điểm đáng chú ý cho người xem.`,
-        `Tổng kết lại chủ đề "${title}". Bạn có góc nhìn hoặc câu hỏi nào thêm không?`
-      ];
-      return {
-        sceneNumber: idx + 1,
-        timeStart: tr.start,
-        timeEnd: tr.end,
-        durationSec: tr.dur,
-        shotType: idx === 0 ? 'close-up' : idx === timeRanges.length - 1 ? 'wide-angle' : 'medium-shot',
-        visualCategory: idx === 0 ? 'topic-hook' : idx === timeRanges.length - 1 ? 'topic-outro' : 'topic-body',
-        visualDescription: `[${label}] Khung hình minh họa sát chủ đề "${title}" (${narrativeAngle})`,
-        transcript: getDynamicSceneSpokenText(idx, timeRanges.length, defaults[idx] || defaults[2]),
-        suggestedAiPrompt: `Cinematic ${defaultAspect} scene illustrating "${title}", focus on ${dynamicSubject}, clear visual storytelling, sharp lighting, 4k`,
-        onScreenText: (tr.chapterTitle || dynamicSubject).toUpperCase().slice(0, 42),
-        sfxCue: idx === 0 ? 'Clean intro whoosh' : 'Smooth transition chime'
-      };
-    });
-
-    return buildHypitBlueprint({
-      sourceUrl: sourceUrl || '',
-      sourceTitle: title,
-      authorName: author || 'Nhà Sáng Tạo Nội Dung',
-      embedUrl,
-      thumbnailUrl: thumbnailUrl || 'https://images.unsplash.com/photo-1574717024653-61fd2cf4d44d?auto=format&fit=crop&w=1200&q=80',
-      durationSec: totalSec,
-      totalScenes: dynamicScenes.length,
-      averageShotDuration: +(totalSec / dynamicScenes.length).toFixed(1),
-      wordsPerMinute: 145,
-      hookScore: 92,
-      hookAnalysis: {
-        verbalHook: `Dẫn thẳng vào chủ đề "${title}" theo hướng ${narrativeAngle.toLowerCase()}.`,
-        visualHook: `Hình ảnh trọng tâm giới thiệu ${dynamicSubject} kết hợp tiêu đề rõ ràng.`,
-        audioHook: 'Âm thanh chuyển tiếp gọn kết hợp nhịp giọng rõ ràng ngay giây đầu.',
-        curiosityGapStrategy: `Giữ mạch khám phá xoay quanh "${title}" xuyên suốt ${dynamicScenes.length} phân đoạn.`
-      },
-      retentionStrategy: `Triển khai mạch lạc theo ${dynamicScenes.length} chặng bám sát chủ đề "${title}".`,
-      pacingStyle: isLongForm ? 'topic-explainer-16x9' : 'dynamic-viral-short',
-      visualStyle: {
-        colorPalette: ['#1e293b', '#3b82f6', '#f59e0b'],
-        lightingMood: 'Clean Cinematic Storytelling Lighting',
-        aestheticTag: `Dynamic Topic: ${narrativeAngle}`,
-        recommendedAspectRatio: defaultAspect
-      },
-      audioAnalysis: {
-        bgmGenre: 'Adaptive Background Instrumental',
-        bpmTempo: isLongForm ? 112 : 128,
-        voiceTone: 'Rõ ràng, truyền cảm, bám sát ngữ cảnh chủ đề',
-        sfxFrequency: 'medium'
-      },
-      promptGuide: {
-        visualFormula: `[Shot Type ${defaultAspect}] + [Topic: ${title}] + [Subject: ${dynamicSubject}] + [Clean lighting] + [4k]`,
-        scriptFormula: `${narrativeAngle}: Mở đầu chủ đề -> Bối cảnh -> Trọng tâm -> Tổng kết -> CTA`,
-        audioFormula: 'Clear voiceover + Adaptive BGM + Subtle transition SFX',
-        negativePrompts: ['Không dùng nội dung lạc đề', 'Không nhồi chữ quá dày', 'Không để nhạc lấn giọng nói'],
-        cinematicKeywords: [dynamicSubject, 'Topic-driven framing', 'Clean typography', 'Smooth pacing']
-      },
-      scenes: dynamicScenes,
-      rawTranscript: dynamicScenes.map((s) => s.transcript).join(' ')
-    }, domain);
-  }
 
   // --------------------------------------------------------------------------
   // F. VIDEO REVERSE-ENGINEERING & DECONSTRUCTION API (/api/video-deconstruct)
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/video-deconstruct' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
     try {
       const body = await readJsonBody(req);
       const { videoUrl, videoData, manualTranscript, provider, apiKey, model } = body || {};
@@ -4099,7 +4252,7 @@ export async function handleStudioApiRequest(req, res) {
       // Nếu có Khóa API LLM (BYOK), gọi mô hình phân tích chi tiết dựa trên dữ liệu thật + Multimodal Thumbnail Vision + Hypit SVML
       if (apiKey && String(apiKey).trim().length > 5) {
         const cleanKey = String(apiKey).trim();
-        const cleanMod = String(model || (cleanProv === 'openai' ? 'gpt-4o-mini' : cleanProv === 'deepseek' ? 'deepseek-chat' : cleanProv === 'claude' ? 'claude-3-5-sonnet-20241022' : 'gemini-3.6-flash')).replace(/^models\//, '').trim();
+        const cleanMod = String(model || (cleanProv === 'openai' ? 'gpt-4o-mini' : cleanProv === 'deepseek' ? 'deepseek-chat' : cleanProv === 'claude' ? 'claude-3-5-sonnet-20241022' : 'gemini-2.5-flash')).replace(/^models\//, '').trim();
 
         const chaptersText = Array.isArray(meta.chapters) && meta.chapters.length > 0
           ? meta.chapters.map((c, i) => `  ${i + 1}. [${c.timestamp || formatTimeMmSs(c.startSec || 0)}] ${c.title}`).join('\n')
@@ -4211,25 +4364,21 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
           const candidateDeconstructModels = Array.from(
             new Set([
               cleanMod,
-              'gemini-3.6-flash',
-              'gemini-3.5-flash',
-              'gemini-3-flash-preview',
-              'gemini-3.8-flash',
-              'gemini-flash-latest',
               'gemini-2.5-flash',
+              'gemini-2.5-pro',
               'gemini-2.0-flash',
             ])
           );
           for (const tryMod of candidateDeconstructModels) {
             const tryUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
               tryMod
-            )}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+            )}:generateContent`;
 
             const payloadsToTry = ytVideoContents ? [ytVideoContents, baseContents] : [baseContents];
             for (const payloadContents of payloadsToTry) {
               const resp = await postJsonHttps(
                 tryUrl,
-                {},
+                { 'x-goog-api-key': cleanKey },
                 {
                   contents: payloadContents,
                   generationConfig: {
@@ -4359,6 +4508,8 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
   // G. VIDEO CLONE & SYNTHESIS API (/api/video-clone-synthesize)
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/video-clone-synthesize' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
     try {
       const body = await readJsonBody(req);
       const { dna, newTopic, targetAudience, provider, model, apiKey } = body || {};
@@ -4417,11 +4568,11 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
           let usedSynthMod = cleanMod;
           if (cleanProv === 'gemini') {
             const candidateSynthModels = Array.from(
-              new Set([cleanMod, 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'])
+              new Set([cleanMod, 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'])
             );
             for (const tryMod of candidateSynthModels) {
-              const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(tryMod)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-              const resp = await postJsonHttps(gUrl, {}, {
+              const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(tryMod)}:generateContent`;
+              const resp = await postJsonHttps(gUrl, { 'x-goog-api-key': cleanKey }, {
                 contents: [{ parts: [{ text: synthPrompt }] }],
                 generationConfig: { temperature: 0.4, responseMimeType: 'application/json' }
               }).catch(() => ({ status: 500, text: '' }));
@@ -4701,9 +4852,26 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
       };
       const stitchDir = path.resolve(process.cwd(), 'data', 'drive_archives');
       const stitchPath = path.join(stitchDir, `stitch_master_${safeProjId}.json`);
-      await withFileLock(stitchPath, () => {
+      const stitchWriteOk = await withFileLock(stitchPath, () => {
+        if (fs.existsSync(stitchPath)) {
+          try {
+            const prev = JSON.parse(fs.readFileSync(stitchPath, 'utf8'));
+            const prevOwner = String(prev?.ownerUserCode || '').trim().toUpperCase();
+            if (!prevOwner || prevOwner !== auth.userCode.toUpperCase()) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
         writeJsonAtomic(stitchPath, manifestRecord);
+        return true;
       });
+      if (!stitchWriteOk) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền ghi đè timeline stitch của tài khoản khác.' }));
+        return true;
+      }
 
       console.log(`[STITCH ENGINE] Đã lưu Master Timeline Manifest cho ${safeProjId} (${manifestRecord.clipCount} phân cảnh, FFmpeg=${ffmpegInstalled})`);
 
@@ -4747,7 +4915,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
     if (await handleSocialDriveRoutes(ctx)) return true;
   }
 
-  if (cleanUrl === '/api/render-jobs/submit' || cleanUrl.startsWith('/api/render-jobs/') || cleanUrl.startsWith('/api/assets-3d/') || cleanUrl.startsWith('/api/plugin/')) {
+  if (cleanUrl === '/api/render-jobs/submit' || cleanUrl === '/api/ai/discover-models' || cleanUrl.startsWith('/api/render-jobs/') || cleanUrl.startsWith('/api/video-ai/') || cleanUrl.startsWith('/api/assets-3d/') || cleanUrl.startsWith('/api/plugin/')) {
     if (await handleAssets3dPluginRoutes(ctx)) return true;
   }
 

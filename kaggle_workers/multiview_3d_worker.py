@@ -17,10 +17,12 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import struct
 import subprocess
 import sys
@@ -164,9 +166,16 @@ def decode_data_url_image(data_url: str) -> Tuple[bytes, "Any"]:
     if not isinstance(data_url, str) or ";base64," not in data_url:
         raise ValueError("Invalid image Data URL payload.")
     b64_part = data_url.split(";base64,", 1)[1].strip()
+    if len(b64_part) > 20 * 1024 * 1024:
+        raise ValueError("Image payload exceeds 15MB limit.")
     raw_bytes = base64.b64decode(b64_part)
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-    return raw_bytes, img
+    if len(raw_bytes) > 15 * 1024 * 1024:
+        raise ValueError("Decoded image exceeds 15MB limit.")
+    Image.MAX_IMAGE_PIXELS = 4096 * 4096
+    img = Image.open(io.BytesIO(raw_bytes))
+    if img.width > 4096 or img.height > 4096:
+        raise ValueError("Image dimensions exceed 4096x4096 limit.")
+    return raw_bytes, img.convert("RGBA")
 
 
 def compute_laplacian_sharpness(pil_img: "Any") -> float:
@@ -501,7 +510,7 @@ def _execute_reconstruct_pipeline(
 
 
 def build_fastapi_app() -> "Any":
-    from fastapi import BackgroundTasks, FastAPI, HTTPException
+    from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import FileResponse
     from pydantic import BaseModel, Field
@@ -509,12 +518,38 @@ def build_fastapi_app() -> "Any":
     artifacts_dir = Path(os.environ.get("SYNAPES_ARTIFACTS_DIR", "./artifacts_3d")).resolve()
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
+    configured_token = os.environ.get("SYNAPES_3D_WORKER_TOKEN", "").strip()
+    worker_auth_token = configured_token or secrets.token_urlsafe(32)
+    if not configured_token:
+        print(
+            f"[SYNAPES 3D WORKER SECURITY] Generated ephemeral worker token (set SYNAPES_3D_WORKER_TOKEN to override): {worker_auth_token}",
+            flush=True,
+        )
+
+    allowed_origins_raw = os.environ.get(
+        "SYNAPES_ALLOWED_ORIGINS",
+        "https://synapes-auto-tool-web-service.onrender.com,http://localhost:5173,http://localhost:10000",
+    )
+    allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+
+    def require_worker_auth(
+        authorization: Optional[str] = Header(default=None),
+        x_synapes_worker_token: Optional[str] = Header(default=None),
+    ) -> None:
+        token = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        elif x_synapes_worker_token:
+            token = x_synapes_worker_token.strip()
+        if not token or not hmac.compare_digest(token, worker_auth_token):
+            raise HTTPException(status_code=401, detail="Unauthorized: Invalid or missing worker Bearer token")
+
     app = FastAPI(title="SYNAPES Multi-View 3D Worker (1-5 Views)", version=WORKER_VERSION)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=allowed_origins,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Synapes-Worker-Token"],
     )
 
     class ViewItem(BaseModel):
@@ -559,14 +594,14 @@ def build_fastapi_app() -> "Any":
             "max_views": 5,
         }
 
-    @app.get("/api/jobs/{job_id}")
+    @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_worker_auth)])
     def get_job_status(job_id: str) -> Dict[str, Any]:
         rec = JOBS_STORE.get(job_id)
         if not rec:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
         return rec
 
-    @app.get("/api/artifacts/{filename}")
+    @app.get("/api/artifacts/{filename}", dependencies=[Depends(require_worker_auth)])
     def download_glb_artifact(filename: str) -> "Any":
         if not re.match(r"^[A-Za-z0-9_.-]+\.glb$", filename):
             raise HTTPException(status_code=400, detail="Invalid artifact filename")
@@ -590,7 +625,7 @@ def build_fastapi_app() -> "Any":
         except Exception as exc:
             _set_job_state(payload.job_id, status="failed", stage="error", error=str(exc))
 
-    @app.post("/api/reconstruct-3d")
+    @app.post("/api/reconstruct-3d", dependencies=[Depends(require_worker_auth)])
     def reconstruct_endpoint(payload: ReconstructPayload, background_tasks: BackgroundTasks) -> Dict[str, Any]:
         if payload.style_id not in VALID_3D_STYLES:
             raise HTTPException(status_code=400, detail=f"Invalid style_id: {payload.style_id}")

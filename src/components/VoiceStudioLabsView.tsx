@@ -280,6 +280,28 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recognitionRef = useRef<{ stop?: () => void } | null>(null);
+  const ownedBlobUrlsRef = useRef<Set<string>>(new Set());
+
+  const trackOwnedBlobUrl = (url: string): string => {
+    if (url && url.startsWith('blob:')) {
+      ownedBlobUrlsRef.current.add(url);
+    }
+    return url;
+  };
+
+  useEffect(() => {
+    const blobSet = ownedBlobUrlsRef.current;
+    return () => {
+      for (const u of blobSet) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          /* ignore */
+        }
+      }
+      blobSet.clear();
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -380,12 +402,18 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
   };
 
   const handleInspectReferenceBlob = async (fileOrBlob: Blob, name: string) => {
-    const url = URL.createObjectURL(fileOrBlob);
-    setRefAudioFile({
-      name,
-      url,
-      sizeKb: Math.max(1, Math.round(fileOrBlob.size / 1024)),
-      blob: fileOrBlob,
+    const url = trackOwnedBlobUrl(URL.createObjectURL(fileOrBlob));
+    setRefAudioFile((prev) => {
+      if (prev?.url && prev.url.startsWith('blob:') && prev.url !== url) {
+        URL.revokeObjectURL(prev.url);
+        ownedBlobUrlsRef.current.delete(prev.url);
+      }
+      return {
+        name,
+        url,
+        sizeKb: Math.max(1, Math.round(fileOrBlob.size / 1024)),
+        blob: fileOrBlob,
+      };
     });
     try {
       const analysis = await analyzeReferenceAudioBuffer(fileOrBlob);
@@ -666,7 +694,14 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
 
       // Đồng bộ phát duy nhất trên chính <audio ref={cloneAudioRef}> hiển thị ở UI để tránh chồng 2 luồng tiếng khi bấm Play/Pause
       stopVoiceAudition();
-      setCloneOutputUrl(generatedUrl);
+      trackOwnedBlobUrl(generatedUrl);
+      setCloneOutputUrl((prev) => {
+        if (prev && prev.startsWith('blob:') && prev !== generatedUrl) {
+          URL.revokeObjectURL(prev);
+          ownedBlobUrlsRef.current.delete(prev);
+        }
+        return generatedUrl;
+      });
       setTimeout(() => {
         if (cloneAudioRef.current) {
           bindExclusiveAudioElement(cloneAudioRef.current);
@@ -946,10 +981,12 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
       )
       .join('\n');
     const blob = new Blob([srt], { type: 'text/plain;charset=utf-8' });
+    const srtUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = srtUrl;
     a.download = 'VoiceStudio_Subtitles.srt';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(srtUrl), 5000);
   };
 
   const handleRenderAudiobookMaster = async () => {
@@ -959,7 +996,14 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
     try {
       const customProfiles = customVoices.map((c) => buildVoiceProfileFromCustom(c));
       const renderedMaster = await synthesizeMultiSpeakerAudiobookToWav(audiobookLines, customProfiles);
-      setAudiobookMasterUrl(renderedMaster.url);
+      trackOwnedBlobUrl(renderedMaster.url);
+      setAudiobookMasterUrl((prev) => {
+        if (prev && prev.startsWith('blob:') && prev !== renderedMaster.url) {
+          URL.revokeObjectURL(prev);
+          ownedBlobUrlsRef.current.delete(prev);
+        }
+        return renderedMaster.url;
+      });
       setAudiobookMasterDuration(renderedMaster.durationSec);
       setAudiobookMasterPeaks(renderedMaster.waveformPeaks);
       setStatusMessage(

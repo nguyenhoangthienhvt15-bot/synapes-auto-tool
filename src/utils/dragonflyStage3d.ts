@@ -625,6 +625,28 @@ function getOrCreateDragonflyRig(width: number, height: number): DragonflyWorldR
 }
 
 /**
+ * Releases the cached Three.js WebGL context and GPU resources for the dragonfly stage.
+ */
+export function disposeDragonfly3dStage(): void {
+  if (!cachedDragonflyRig) return;
+  try {
+    cachedDragonflyRig.scene.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) mesh.geometry.dispose();
+      const mat = mesh.material;
+      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+      else if (mat) mat.dispose();
+    });
+    cachedDragonflyRig.renderer.dispose();
+    cachedDragonflyRig.renderer.forceContextLoss?.();
+  } catch {
+    // ignore WebGL context teardown errors
+  } finally {
+    cachedDragonflyRig = null;
+  }
+}
+
+/**
  * Sân khấu WebGL 3D thực thụ cho dự án "Chuồn chuồn bay thấp bay cao (dự báo mưa nắng)"
  * với 3 nhân vật chuồn chuồn PBR đa khớp cánh trong suốt vỗ nhịp thực, ao sen nổi,
  * mưa 3D + sóng vòng đồng tâm và cầu vồng 7 sắc biến thiên theo từng phân cảnh lời hát.

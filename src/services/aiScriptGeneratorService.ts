@@ -1247,7 +1247,7 @@ async function callGeminiDirectBrowser(
   for (const mod of candidateModels) {
     throwIfAborted(externalSignal);
     try {
-      const url = `${base}/models/${encodeURIComponent(mod)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const url = `${base}/models/${encodeURIComponent(mod)}:generateContent`;
       const contents = [{ parts }];
 
       const supportsThinkBudget = /^(?:gemini-2\.5|gemini-3\.[5-9]|gemini-3-flash)/i.test(mod);
@@ -1255,7 +1255,7 @@ async function callGeminiDirectBrowser(
         url,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify({
             contents,
             generationConfig: {
@@ -1275,7 +1275,7 @@ async function callGeminiDirectBrowser(
           url,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
             body: JSON.stringify({
               contents,
               generationConfig: { temperature: 0.65, maxOutputTokens: 2500 },

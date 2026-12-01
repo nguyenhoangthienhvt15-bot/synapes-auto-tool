@@ -62,7 +62,11 @@ function getCachedFile(filePath, ext) {
     const stat = fs.statSync(filePath);
     const cacheKey = `${filePath}:${stat.mtimeMs}`;
     const cached = fileCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      fileCache.delete(cacheKey);
+      fileCache.set(cacheKey, cached);
+      return cached;
+    }
 
     // Read and pre-compress if within 5MB
     if (stat.size <= 5 * 1024 * 1024) {
@@ -78,8 +82,10 @@ function getCachedFile(filePath, ext) {
         mtime: stat.mtimeMs,
       };
       // Keep cache size bounded
-      if (fileCache.size > 200) {
-        fileCache.clear();
+      while (fileCache.size >= 200) {
+        const oldestKey = fileCache.keys().next().value;
+        if (oldestKey !== undefined) fileCache.delete(oldestKey);
+        else break;
       }
       fileCache.set(cacheKey, item);
       return item;
@@ -433,10 +439,10 @@ const server = http.createServer(async (req, res) => {
     decodedPath = cleanUrl;
   }
 
-  let filePath = path.normalize(path.join(DIST_DIR, decodedPath));
+  let filePath = path.resolve(DIST_DIR, decodedPath.replace(/^[/\\]+/, ''));
 
   // Security: prevent path traversal attacks
-  if (!filePath.startsWith(DIST_DIR)) {
+  if (filePath !== path.resolve(DIST_DIR) && !filePath.startsWith(path.resolve(DIST_DIR) + path.sep)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('403 Forbidden');
     return;

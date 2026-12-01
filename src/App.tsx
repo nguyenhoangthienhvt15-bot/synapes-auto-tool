@@ -8,7 +8,7 @@ import {
 import {
   fetchGoogleSheetLive, getCachedSheetRows, cacheSheetRows,
   changePasswordSecureWithQuota, getStoredRegistrations, verifyAccountLogin,
-  verifyLoginViaAppsScriptWebhook, resolveUserPlanTier
+  verifyLoginViaAppsScriptWebhook, resolveUserPlanTier, isPlaceholderCredential
 } from './services/googleSheetService';
 import {
   getActiveSession, setActiveSession, clearActiveSession,
@@ -355,6 +355,10 @@ export function App() {
     const codeClean = code.trim().toUpperCase();
     const passClean = pass.trim();
 
+    if (!codeClean || !passClean || isPlaceholderCredential(codeClean) || isPlaceholderCredential(passClean)) {
+      return false;
+    }
+
     // 0. Xác thực bảo mật phía máy chủ qua Server API (Zero-Exposure Authentication)
     try {
       const serverAuthRes = await fetch('/api/auth/login', {
@@ -403,9 +407,19 @@ export function App() {
           setIsAuthModalOpen(false);
           return true;
         }
+      } else if (
+        serverAuthRes.status === 400 ||
+        serverAuthRes.status === 401 ||
+        serverAuthRes.status === 403 ||
+        serverAuthRes.status === 429
+      ) {
+        if (serverAuthRes.status === 429) {
+          showToast('Bạn thử đăng nhập quá nhiều lần. Vui lòng đợi 1 phút rồi thử lại.');
+        }
+        return false;
       }
     } catch {
-      // Tiếp tục cơ chế xác thực nội bộ nếu offline
+      // Tiếp tục cơ chế xác thực nội bộ nếu máy chủ chưa khả dụng / offline
     }
 
     // 1. Đồng bộ nếu máy chủ chưa cung cấp auth endpoint
@@ -427,7 +441,12 @@ export function App() {
     }
     if (!row) {
       const approved = getStoredRegistrations().find(
-        (r) => r.isApproved && r.assignedCode && r.assignedCode.toUpperCase() === codeClean
+        (r) =>
+          r.isApproved &&
+          r.assignedCode &&
+          r.assignedCode.toUpperCase() === codeClean &&
+          !isPlaceholderCredential(r.assignedCode) &&
+          !isPlaceholderCredential(r.assignedPassword)
       );
       if (approved && approved.assignedCode) {
         row = {
@@ -791,6 +810,9 @@ export function App() {
                   introOverlayState.userName ? ` (${introOverlayState.userName})` : ''
                 }!`
               );
+              if (currentUser?.isLoggedIn && currentUser?.isDefaultPassword) {
+                setIsChangePasswordModalOpen(true);
+              }
             }
             setIntroOverlayState((prev) => ({
               ...prev,
@@ -929,6 +951,7 @@ export function App() {
                   activeView === 'review') ? (
                 <ProjectReviewWorkspace
                   project={selectedProject}
+                  aiConfig={aiConfig}
                   onUpdateProject={handleUpdateProject}
                   onDeleteProject={handleDeleteProject}
                   onOpenStitcherStudio={(p) => setStitcherProject(p)}
@@ -1049,8 +1072,18 @@ export function App() {
                   onOpenLogin={() => setIsAuthModalOpen(true)}
                   onOpenRegister={() => setIsRegisterModalOpen(true)}
                   onProjectCreated={(newProj) => {
-                    setProjects([newProj, ...projects]);
+                    const updated = [newProj, ...projects];
+                    setProjects(updated);
                     setSelectedProject(newProj);
+                    if (currentUser?.code) {
+                      saveUserProfile(currentUser.code, {
+                        aiConfig,
+                        projects: updated,
+                        channels,
+                        driveEmail,
+                        driveConnected: isDriveConnected,
+                      });
+                    }
                     showToast(`Đã thêm dự án nhân bản [${newProj.title}] vào hàng đợi!`);
                   }}
                   onNavigateToReview={() => setActiveView('pending-approval')}

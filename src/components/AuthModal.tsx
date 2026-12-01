@@ -1,13 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense } from 'react';
 import { UserAccount, EngineerSheetRow } from '../types';
 import { Lock, User, KeyRound, AlertCircle, ArrowRight, CheckCircle2, X, RefreshCw, Eye, EyeOff, ExternalLink } from 'lucide-react';
-import { RegisterModal } from './RegisterModal';
 import {
   saveCustomPassword,
   syncForgotPasswordWithServer,
   getLocalPasswordDailyQuota,
 } from '../services/googleSheetService';
 import { getAuthHeaders } from '../services/userProfileService';
+
+const RegisterModal = React.lazy(() =>
+  import('./RegisterModal').then((m) => ({ default: m.RegisterModal }))
+);
 
 interface AuthModalProps {
   currentUser: UserAccount | null;
@@ -819,12 +822,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         </div>
       )}
 
-      {/* Registration Modal */}
-      <RegisterModal
-        isOpen={showRegisterModal}
-        onClose={() => setShowRegisterModal(false)}
-        onSwitchToLogin={() => setShowRegisterModal(false)}
-      />
+      {/* Registration Modal (Lazy-loaded on demand) */}
+      {showRegisterModal && (
+        <Suspense fallback={null}>
+          <RegisterModal
+            isOpen={showRegisterModal}
+            onClose={() => setShowRegisterModal(false)}
+            onSwitchToLogin={() => setShowRegisterModal(false)}
+          />
+        </Suspense>
+      )}
     </>
   );
 };

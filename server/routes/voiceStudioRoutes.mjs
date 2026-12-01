@@ -1,5 +1,6 @@
 import https from 'https';
 import crypto from 'crypto';
+import { CIRCUIT_BREAKERS } from '../incidentReporter.mjs';
 
 const _EDGE_SHA256_INITIAL = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
 const _EDGE_SHA256_STATE = [0xFD9FBEA2, 0x91243CE7, 0xBE499094, 0xCD2E1E0A, 0x6C006F49, 0x04BD35AB, 0xFEB0A7E4, 0x03EFFBD2];
@@ -719,11 +720,13 @@ export async function handleVoiceStudioRoutes(ctx) {
       let mp3Buffer = null;
       let engineUsed = 'edge-neural';
 
-      if (elevenlabsKey.length > 10 && preferredEngine !== 'google-neural-dsp') {
+      if (elevenlabsKey.length > 10 && preferredEngine !== 'google-neural-dsp' && !CIRCUIT_BREAKERS.elevenlabs.isOpen()) {
         try {
           mp3Buffer = await fetchElevenLabsSpeech(elevenlabsKey, text, elevenlabsVoiceId);
           engineUsed = 'elevenlabs-studio';
+          CIRCUIT_BREAKERS.elevenlabs.recordSuccess();
         } catch {
+          CIRCUIT_BREAKERS.elevenlabs.recordFailure();
           mp3Buffer = null;
         }
       }

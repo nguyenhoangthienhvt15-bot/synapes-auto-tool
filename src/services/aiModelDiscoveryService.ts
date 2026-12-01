@@ -1,4 +1,10 @@
-import type { AIProviderId, AIProviderConfig, Byok3DEngineProvider } from '../types';
+import type {
+  AIProviderId,
+  AIProviderConfig,
+  Byok3DEngineProvider,
+  VideoAiEngineProvider,
+} from '../types';
+import { getAuthHeaders } from './userProfileService';
 
 export interface DiscoveredModel {
   id: string;
@@ -46,6 +52,12 @@ export function detectPluginBrand(endpointUrl?: string, name?: string, apiKey?: 
   if (/^sk-(proj-|svcacct-)/i.test(cleanKey)) return 'openai';
   if (/^AIza[A-Za-z0-9_-]{20,}$/.test(cleanKey)) return 'gemini';
   const text = `${endpointUrl || ''} ${name || ''}`.toLowerCase();
+  if (text.includes('zhipu') || text.includes('cogvideo') || text.includes('bigmodel.cn')) return 'zhipu-cogvideox';
+  if (text.includes('wavespeed')) return 'wavespeed';
+  if (text.includes('siliconflow')) return 'siliconflow';
+  if (text.includes('fal.run') || text.includes('fal-ai')) return 'fal-ai';
+  if (text.includes('veo') || text.includes('generativelanguage.googleapis.com')) return 'google-veo';
+  if (text.includes('comfyui') || text.includes('trycloudflare')) return 'comfyui-kaggle-gpu';
   if (text.includes('kling')) return 'kling';
   if (text.includes('runway')) return 'runway';
   if (text.includes('luma')) return 'luma';
@@ -58,6 +70,72 @@ export function detectPluginBrand(endpointUrl?: string, name?: string, apiKey?: 
 }
 
 export const PLUGIN_PRESETS: PluginPreset[] = [
+  {
+    id: 'zhipu-cogvideox',
+    name: 'Zhipu CogVideoX-Flash (Miễn Phí $0)',
+    vendor: 'BigModel Open Platform',
+    brand: 'zhipu-cogvideox',
+    endpointUrl: 'https://open.bigmodel.cn/api/paas/v4/videos/generations',
+    defaultModel: 'cogvideox-flash',
+    inputMapping: '{\n  "model": "cogvideox-flash",\n  "prompt": "{{prompt}}",\n  "image_url": "{{image_url}}",\n  "with_audio": false\n}',
+    outputMapping: 'video_result[0].url',
+    description: 'Sinh Video AI miễn phí $0 không cần thẻ tín dụng qua API Key BigModel'
+  },
+  {
+    id: 'wavespeed',
+    name: 'WaveSpeedAI (Free $1.00 Credit)',
+    vendor: 'WaveSpeedAI (Wan 2.2 / Kling)',
+    brand: 'wavespeed',
+    endpointUrl: 'https://api.wavespeed.ai/api/v3/wavespeed-ai/wan-2.2/i2v-480p',
+    defaultModel: 'wavespeed-ai/wan-2.2/i2v-480p',
+    inputMapping: '{\n  "prompt": "{{prompt}}",\n  "image": "{{image_url}}",\n  "duration": 5\n}',
+    outputMapping: 'data.outputs[0]',
+    description: 'Tặng $1.00 miễn phí dùng thử chạy Wan 2.2 I2V / T2V / Kling'
+  },
+  {
+    id: 'siliconflow',
+    name: 'SiliconFlow (Free $1 / ¥16)',
+    vendor: 'SiliconFlow Cloud (Wan 2.2)',
+    brand: 'siliconflow',
+    endpointUrl: 'https://api.siliconflow.com/v1/video/submit',
+    defaultModel: 'Wan-AI/Wan2.2-I2V-A14B',
+    inputMapping: '{\n  "model": "Wan-AI/Wan2.2-I2V-A14B",\n  "prompt": "{{prompt}}",\n  "image": "{{image_url}}"\n}',
+    outputMapping: 'results.videos[0].url',
+    description: 'Tặng credit miễn phí chạy Wan 2.2 / Wan 2.1 GPU'
+  },
+  {
+    id: 'fal-ai',
+    name: 'fal.ai (Kling / Veo 3 / Wan)',
+    vendor: 'fal.ai Queue API',
+    brand: 'fal-ai',
+    endpointUrl: 'https://queue.fal.run/fal-ai/kling-video/v1.6/standard/image-to-video',
+    defaultModel: 'fal-ai/kling-video/v1.6/standard/image-to-video',
+    inputMapping: '{\n  "prompt": "{{prompt}}",\n  "image_url": "{{image_url}}",\n  "duration": "5"\n}',
+    outputMapping: 'video.url',
+    description: '1 Key gọi toàn bộ Kling, Hailuo, Veo 3 và Wan 2.2 qua hàng đợi fal.ai'
+  },
+  {
+    id: 'google-veo',
+    name: 'Google Veo (Gemini Paid API)',
+    vendor: 'Google AI Studio Paid Tier',
+    brand: 'google-veo',
+    endpointUrl: 'https://generativelanguage.googleapis.com/v1beta/models/veo-2.0-generate-001:predictLongRunning',
+    defaultModel: 'veo-2.0-generate-001',
+    inputMapping: '{\n  "prompt": "{{prompt}}",\n  "aspect_ratio": "{{aspect_ratio}}",\n  "duration": 5\n}',
+    outputMapping: 'video_url',
+    description: 'Sinh video Veo 2 / Veo 3 qua Gemini API Key đã bật Billing'
+  },
+  {
+    id: 'comfyui-kaggle-gpu',
+    name: 'ComfyUI GPU Worker (HTTPS)',
+    vendor: 'Kaggle 30h GPU/tuần • Self-Host',
+    brand: 'comfyui-kaggle-gpu',
+    endpointUrl: 'https://your-comfyui-worker.trycloudflare.com',
+    defaultModel: 'wan2.2-i2v-comfyui',
+    inputMapping: '{\n  "prompt": "{{prompt}}",\n  "image_url": "{{image_url}}"\n}',
+    outputMapping: 'video_url',
+    description: 'Worker ComfyUI miễn phí chạy Wan 2.2 / LTX-Video qua tunnel HTTPS'
+  },
   {
     id: 'kling',
     name: 'Kling AI (Kuaishou)',
@@ -251,6 +329,237 @@ export const BYOK_3D_ENGINE_PRESETS: Byok3DEnginePreset[] = [
   },
 ];
 
+export interface VideoAiEnginePreset {
+  id: VideoAiEngineProvider;
+  tier: 1 | 3;
+  name: string;
+  vendor: string;
+  freeBadge: string;
+  freeDetail: string;
+  requiresCard: boolean;
+  requiresWorkerUrl: boolean;
+  requiresApiKey: boolean;
+  defaultEndpoint: string;
+  defaultModel: string;
+  models: Array<{ id: string; name: string; tag: string }>;
+  keyPlaceholder: string;
+  consoleUrl: string;
+  description: string;
+}
+
+export const VIDEO_AI_ENGINE_PRESETS: VideoAiEnginePreset[] = [
+  {
+    id: 'zhipu-cogvideox',
+    tier: 1,
+    name: 'Zhipu AI CogVideoX-Flash',
+    vendor: 'BigModel Open Platform (open.bigmodel.cn)',
+    freeBadge: 'MIỄN PHÍ $0',
+    freeDetail: '$0/lượt gọi (T2V & I2V tới 10s, hỗ trợ SĐT quốc tế)',
+    requiresCard: false,
+    requiresWorkerUrl: false,
+    requiresApiKey: true,
+    defaultEndpoint: 'https://open.bigmodel.cn/api/paas/v4/videos/generations',
+    defaultModel: 'cogvideox-flash',
+    models: [
+      { id: 'cogvideox-flash', name: 'CogVideoX-Flash (Miễn phí $0)', tag: 'I2V & T2V • Tự retry 429' },
+      { id: 'cogvideox-2', name: 'CogVideoX-2 (Paid Upgrade)', tag: 'Nét cao 60fps nếu nâng cấp' },
+    ],
+    keyPlaceholder: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.xxxxxxxxxxxxxxxx',
+    consoleUrl: 'https://open.bigmodel.cn/usercenter/apikeys',
+    description: 'Model Video AI miễn phí thực sự qua API Key (không cần thẻ). Studio tự chạy tuần tự & retry khi gặp 429.',
+  },
+  {
+    id: 'wavespeed',
+    tier: 1,
+    name: 'WaveSpeedAI (Wan 2.2 / Kling)',
+    vendor: 'WaveSpeedAI Aggregator',
+    freeBadge: 'FREE $1.00',
+    freeDetail: '$1.00 Credit miễn phí khi đăng ký (~5–15 clip Wan 2.2)',
+    requiresCard: false,
+    requiresWorkerUrl: false,
+    requiresApiKey: true,
+    defaultEndpoint: 'https://api.wavespeed.ai/api/v3',
+    defaultModel: 'wavespeed-ai/wan-2.2/i2v-480p',
+    models: [
+      { id: 'wavespeed-ai/wan-2.2/i2v-480p', name: 'Wan 2.2 I2V 480p (Siêu rẻ)', tag: 'Hoạt hình 3D I2V ~$0.05/clip' },
+      { id: 'wavespeed-ai/wan-2.2/i2v-720p', name: 'Wan 2.2 I2V 720p HD', tag: 'Chuyển động mượt từ ảnh gốc' },
+      { id: 'wavespeed-ai/wan-2.2/t2v-480p', name: 'Wan 2.2 T2V 480p', tag: 'Text-to-Video không cần ảnh' },
+    ],
+    keyPlaceholder: 'ws_live_xxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    consoleUrl: 'https://wavespeed.ai/accesskey',
+    description: 'Tặng $1.00 dùng thử không cần thẻ để chạy Wan 2.2 / Kling / Hailuo qua 1 API thống nhất.',
+  },
+  {
+    id: 'siliconflow',
+    tier: 1,
+    name: 'SiliconFlow (Wan 2.2 / 2.1)',
+    vendor: 'SiliconFlow Cloud',
+    freeBadge: 'FREE $1 / ¥16',
+    freeDetail: '$1.00 (Global) hoặc ¥16 (CN) free signup credit (~4–10 clip)',
+    requiresCard: false,
+    requiresWorkerUrl: false,
+    requiresApiKey: true,
+    defaultEndpoint: 'https://api.siliconflow.com',
+    defaultModel: 'Wan-AI/Wan2.2-I2V-A14B',
+    models: [
+      { id: 'Wan-AI/Wan2.2-I2V-A14B', name: 'Wan 2.2 I2V A14B', tag: 'Image-to-Video 3D ổn định' },
+      { id: 'Wan-AI/Wan2.2-T2V-A14B', name: 'Wan 2.2 T2V A14B', tag: 'Text-to-Video chi tiết' },
+      { id: 'Wan-AI/Wan2.1-I2V-14B-720P', name: 'Wan 2.1 I2V 720p', tag: 'HD Tương thích rộng' },
+    ],
+    keyPlaceholder: 'sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    consoleUrl: 'https://cloud.siliconflow.com/account/ak',
+    description: 'Cung cấp GPU Wan 2.2 với credit dùng thử khi tạo tài khoản mới.',
+  },
+  {
+    id: 'comfyui-kaggle-gpu',
+    tier: 1,
+    name: 'ComfyUI GPU Worker',
+    vendor: 'Kaggle 30h/tuần • Colab • Self-Host',
+    freeBadge: 'FREE KAGGLE GPU',
+    freeDetail: 'Chạy Wan 2.2 I2V trên Kaggle 2×T4 miễn phí qua Tunnel HTTPS',
+    requiresCard: false,
+    requiresWorkerUrl: true,
+    requiresApiKey: false,
+    defaultEndpoint: 'https://your-comfyui-worker.trycloudflare.com',
+    defaultModel: 'wan2.2-i2v-comfyui',
+    models: [
+      { id: 'wan2.2-i2v-comfyui', name: 'ComfyUI Wan 2.2 I2V Workflow', tag: 'Self-host HTTPS không giới hạn clip' },
+      { id: 'ltx-video-comfyui', name: 'ComfyUI LTX-Video Fast', tag: 'Render nhanh 8–15s/cảnh' },
+    ],
+    keyPlaceholder: 'Worker Bearer Token (tùy chọn)',
+    consoleUrl: 'https://www.kaggle.com/code',
+    description: 'Kết nối Worker ComfyUI chạy scripts/kaggle_comfyui_worker.py qua URL HTTPS công khai.',
+  },
+  {
+    id: 'fal-ai',
+    tier: 3,
+    name: 'fal.ai (Kling 2.1 / Veo 3 / Wan)',
+    vendor: 'fal.ai Queue API',
+    freeBadge: 'BYOK TRẢ PHÍ',
+    freeDetail: '1 Key gọi Kling 2.1, Veo 3, Hailuo-02, Wan 2.2 theo giây',
+    requiresCard: true,
+    requiresWorkerUrl: false,
+    requiresApiKey: true,
+    defaultEndpoint: 'https://queue.fal.run',
+    defaultModel: 'fal-ai/kling-video/v1.6/standard/image-to-video',
+    models: [
+      { id: 'fal-ai/kling-video/v1.6/standard/image-to-video', name: 'Kling v1.6 I2V Standard', tag: '3D mượt • Chuyển động tự nhiên' },
+      { id: 'fal-ai/minimax/hailuo-02/standard/image-to-video', name: 'Hailuo-02 I2V', tag: 'Biểu cảm nhân vật sống động' },
+      { id: 'fal-ai/veo3/image-to-video', name: 'Google Veo 3 I2V (fal.ai)', tag: 'Chất lượng Pixar cao cấp' },
+      { id: 'fal-ai/wan-i2v', name: 'Wan 2.1/2.2 I2V (fal.ai)', tag: 'Tiết kiệm nhất trên fal' },
+    ],
+    keyPlaceholder: 'key_id:key_secret',
+    consoleUrl: 'https://fal.ai/dashboard/keys',
+    description: 'Nạp $5–$10 trên fal.ai hoặc dùng gói Builder Grant ($25–$250) để render video Pixar 3D hàng loạt.',
+  },
+  {
+    id: 'google-veo',
+    tier: 3,
+    name: 'Google Gemini API (Veo)',
+    vendor: 'Google AI Studio Paid Tier',
+    freeBadge: 'BYOK PAID TIER',
+    freeDetail: 'Gọi trực tiếp Veo 2 / Veo 3 bằng Gemini API Key đã bật Billing',
+    requiresCard: true,
+    requiresWorkerUrl: false,
+    requiresApiKey: true,
+    defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'veo-2.0-generate-001',
+    models: [
+      { id: 'veo-2.0-generate-001', name: 'Google Veo 2.0', tag: 'Bảo mật proxy không lộ Key' },
+      { id: 'veo-3.0-generate-preview', name: 'Google Veo 3.0 Preview', tag: 'Hoạt hình 3D cao cấp' },
+    ],
+    keyPlaceholder: 'AIzaSy...',
+    consoleUrl: 'https://aistudio.google.com/apikey',
+    description: 'Yêu cầu Project đã bật Paid Billing. Video được stream qua /api/render-jobs/media bảo mật Key.',
+  },
+  {
+    id: 'runway',
+    tier: 3,
+    name: 'RunwayML (Gen-4 / Gen-3)',
+    vendor: 'Runway Dev API',
+    freeBadge: 'BYOK RUNWAY',
+    freeDetail: 'Runway Dev API Credits (hỗ trợ gói Startup Runway Builders)',
+    requiresCard: true,
+    requiresWorkerUrl: false,
+    requiresApiKey: true,
+    defaultEndpoint: 'https://api.dev.runwayml.com/v1',
+    defaultModel: 'gen4_turbo',
+    models: [
+      { id: 'gen4_turbo', name: 'Runway Gen-4 Turbo', tag: 'I2V & T2V tốc độ cao' },
+      { id: 'gen3a_turbo', name: 'Runway Gen-3 Alpha Turbo', tag: 'I2V ổn định' },
+    ],
+    keyPlaceholder: 'key_xxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    consoleUrl: 'https://dev.runwayml.com/',
+    description: 'Kết nối trực tiếp API chính thức của Runway AI bằng Developer Key.',
+  },
+  {
+    id: 'kling-official',
+    tier: 3,
+    name: 'Kling AI Chính Chủ',
+    vendor: 'Kuaishou Technology API',
+    freeBadge: 'BYOK JWT HS256',
+    freeDetail: 'Tự động ký JWT HS256 từ cặp AccessKey:SecretKey',
+    requiresCard: true,
+    requiresWorkerUrl: false,
+    requiresApiKey: true,
+    defaultEndpoint: 'https://api.klingai.com/v1/videos',
+    defaultModel: 'kling-v1-6',
+    models: [
+      { id: 'kling-v1-6', name: 'Kling v1.6', tag: 'Chuẩn điện ảnh I2V/T2V' },
+      { id: 'kling-v2-master', name: 'Kling v2 Master', tag: 'Cử động nhân vật phức tạp' },
+    ],
+    keyPlaceholder: 'AccessKey:SecretKey',
+    consoleUrl: 'https://app.klingai.com/global/dev/api-key',
+    description: 'Nhập AccessKey:SecretKey (cách nhau dấu hai chấm), Backend tự ký token JWT chuẩn HS256.',
+  },
+];
+
+export interface HybridWebAiTool {
+  id: 'google-flow' | 'kling-web' | 'pixverse-web' | 'hailuo-web' | 'chatgpt-sora';
+  name: string;
+  freeQuotaNote: string;
+  url: string;
+  promptStyleHint: string;
+}
+
+export const HYBRID_WEB_AI_TOOLS: HybridWebAiTool[] = [
+  {
+    id: 'kling-web',
+    name: 'Kling AI Web',
+    freeQuotaNote: 'Credit miễn phí mỗi ngày trên web (I2V mượt)',
+    url: 'https://app.klingai.com/',
+    promptStyleHint: 'Motion-first 3D Pixar action, expressive blinking eyes, smooth camera motion',
+  },
+  {
+    id: 'pixverse-web',
+    name: 'PixVerse Web',
+    freeQuotaNote: '60 credit đầu + 30 credit mỗi ngày miễn phí',
+    url: 'https://app.pixverse.ai/',
+    promptStyleHint: 'Vibrant 3D CGI animation, playful bounce, soft bounce lighting',
+  },
+  {
+    id: 'hailuo-web',
+    name: 'Hailuo AI Web',
+    freeQuotaNote: 'Credit miễn phí khởi tạo + dùng gói web',
+    url: 'https://hailuoai.video/',
+    promptStyleHint: 'Natural character articulation, cheerful kid-friendly motion',
+  },
+  {
+    id: 'google-flow',
+    name: 'Google Flow / Veo',
+    freeQuotaNote: 'Dùng credit có sẵn trong gói Google AI Pro / Ultra',
+    url: 'https://labs.google/flow',
+    promptStyleHint: 'Cinematic Pixar 3D character animation, natural motion continuity, 24fps filmic',
+  },
+  {
+    id: 'chatgpt-sora',
+    name: 'ChatGPT Sora Web',
+    freeQuotaNote: 'Dùng quota video có sẵn trong gói ChatGPT Plus / Pro',
+    url: 'https://sora.com/',
+    promptStyleHint: 'Playful 3D animated scene, dynamic storytelling framing, smooth camera glide',
+  },
+];
+
 export const PROVIDERS: ProviderMeta[] = [
   {
     id: 'gemini',
@@ -258,13 +567,12 @@ export const PROVIDERS: ProviderMeta[] = [
     vendor: 'Google DeepMind',
     description: 'Động cơ đa phương thức mạnh mẽ: phân rã kịch bản siêu tốc, tích hợp trực tiếp giọng đọc TTS tự nhiên tiếng Việt.',
     defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta',
-    defaultModel: 'gemini-3-flash-preview',
+    defaultModel: 'gemini-2.5-flash',
     models: [
-      { id: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview', tag: 'Khuyên dùng 2026 • Siêu tốc ~2.3s' },
-      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', tag: 'Nhanh & Ổn định đa phương thức' },
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', tag: 'Khuyên dùng • Siêu tốc đa phương thức' },
       { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tag: 'Suy luận & Kịch bản chuyên sâu' },
-      { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro Preview', tag: 'Suy luận kịch bản & Đạo diễn chuyên sâu' },
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash (Legacy)', tag: 'Tương thích dự phòng' },
+      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', tag: 'Nhanh & Ổn định' },
+      { id: 'gemini-1.5-pro', name: 'Gemini 1.5 Pro (Legacy)', tag: 'Tương thích dự phòng ngữ cảnh dài' },
     ],
     keyPrefix: 'AIzaSy / AQ.',
     keyPlaceholder: 'AIzaSy... hoặc AQ.Ab8R...',
@@ -603,6 +911,56 @@ function sortModels(models: DiscoveredModel[]): DiscoveredModel[] {
   });
 }
 
+async function tryServerAiDiscoveryProxy(
+  provider: AIProviderId,
+  apiKey: string,
+  endpointUrl?: string
+): Promise<{
+  success: boolean;
+  models: DiscoveredModel[];
+  message: string;
+  rawCount?: number;
+} | null> {
+  try {
+    const resp = await fetch('/api/ai/discover-models', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify({
+        provider,
+        apiKey,
+        endpoint: endpointUrl || '',
+      }),
+    });
+    const data = (await resp.json().catch(() => null)) as {
+      success?: boolean;
+      models?: DiscoveredModel[];
+      message?: string;
+      rawCount?: number;
+    } | null;
+    if (!data) return null;
+    if (resp.ok && data.success && Array.isArray(data.models) && data.models.length > 0) {
+      const sorted = sortModels(dedupeModelsById(data.models));
+      cacheDiscoveredModels(provider, sorted, apiKey);
+      return {
+        success: true,
+        models: sorted,
+        message: data.message || `Đã đọc thành công ${sorted.length} mô hình qua máy chủ proxy.`,
+        rawCount: data.rawCount,
+      };
+    }
+    if (data.message) {
+      return { success: false, models: [], message: String(data.message) };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Đọc trực tiếp danh sách Model AI từ Key của nhà cung cấp (Live API Discovery)
  */
@@ -619,11 +977,17 @@ export async function discoverModelsFromKey(
   detectedEndpoint?: string;
 }> {
   const cleanKey = (apiKey || '').trim();
-  if (!cleanKey) {
+  const cleanPluginEndpoint = (endpointUrl || '').trim();
+  const hasRealPluginUrl =
+    provider === 'plugin' &&
+    /^https:\/\//i.test(cleanPluginEndpoint) &&
+    !cleanPluginEndpoint.includes('your-custom-api.com') &&
+    !cleanPluginEndpoint.includes('your-comfyui-worker.trycloudflare.com');
+  if (!cleanKey && !hasRealPluginUrl) {
     return {
       success: false,
       models: [],
-      message: 'Vui lòng nhập API Key để đọc danh sách mô hình AI.',
+      message: 'Vui lòng nhập API Key (hoặc HTTPS Plugin URL hợp lệ) để đọc danh sách mô hình AI.',
     };
   }
 
@@ -638,16 +1002,32 @@ export async function discoverModelsFromKey(
         .replace(/\/+$/, '');
       const url = `${baseEndpoint}/models`;
 
-      const resp = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'x-goog-api-key': cleanKey,
-        },
-        signal: controller.signal,
-      });
+      let resp: Response | null = null;
+      try {
+        resp = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'x-goog-api-key': cleanKey,
+          },
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        resp = null;
+      }
 
       clearTimeout(timeoutId);
+
+      if (!resp) {
+        const proxyResult = await tryServerAiDiscoveryProxy('gemini', cleanKey, baseEndpoint);
+        if (proxyResult) return proxyResult;
+        return {
+          success: false,
+          models: [],
+          message: 'Không thể kết nối tới Google Gemini API từ trình duyệt hoặc máy chủ.',
+        };
+      }
 
       if (!resp.ok) {
         const errJson = await resp.json().catch(() => null);
@@ -724,13 +1104,12 @@ export async function discoverModelsFromKey(
           message: `Đã nạp thành công ${sorted.length} mô hình AI khả dụng từ Google Gemini API Key của bạn!`,
           rawCount: rawList.length,
         };
-      } else {
-        return {
-          success: false,
-          models: [],
-          message: 'API Key hợp lệ nhưng không tìm thấy mô hình generateContent nào tương thích.',
-        };
       }
+      return {
+        success: false,
+        models: [],
+        message: 'API Key hợp lệ nhưng không tìm thấy mô hình generateContent nào tương thích.',
+      };
     }
 
     // 2. OPENAI API
@@ -740,16 +1119,32 @@ export async function discoverModelsFromKey(
         .replace(/\/+$/, '');
       const url = `${baseEndpoint}/models`;
 
-      const resp = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${cleanKey}`,
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
+      let resp: Response | null = null;
+      try {
+        resp = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${cleanKey}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        resp = null;
+      }
 
       clearTimeout(timeoutId);
+
+      if (!resp) {
+        const proxyResult = await tryServerAiDiscoveryProxy('openai', cleanKey, baseEndpoint);
+        if (proxyResult) return proxyResult;
+        return {
+          success: false,
+          models: [],
+          message: 'Không thể kết nối tới OpenAI API (lỗi mạng hoặc CORS).',
+        };
+      }
 
       if (!resp.ok) {
         const errJson = await resp.json().catch(() => null);
@@ -769,7 +1164,7 @@ export async function discoverModelsFromKey(
         const id = String(m.id || '');
         const lower = id.toLowerCase();
 
-        // Chỉ lấy các model GPT, o1, o3, chatgpt
+        // Chỉ lấy các model GPT, o1, o3, o4, chatgpt
         if (
           (lower.startsWith('gpt-') ||
             lower.startsWith('o1') ||
@@ -808,6 +1203,11 @@ export async function discoverModelsFromKey(
           rawCount: rawList.length,
         };
       }
+      return {
+        success: false,
+        models: [],
+        message: 'API Key OpenAI hợp lệ nhưng không tìm thấy mô hình GPT/Reasoning (gpt-4o/o1/o3/o4) tương thích.',
+      };
     }
 
     // 3. ANTHROPIC CLAUDE API
@@ -829,11 +1229,17 @@ export async function discoverModelsFromKey(
           },
           signal: controller.signal,
         });
-      } catch {
-        // Có thể bị chặn CORS ở một số proxy
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        resp = null;
       }
 
       clearTimeout(timeoutId);
+
+      if (!resp) {
+        const proxyResult = await tryServerAiDiscoveryProxy('claude', cleanKey, baseEndpoint);
+        if (proxyResult) return proxyResult;
+      }
 
       if (resp && resp.ok) {
         const json = (await resp.json()) as { data?: Array<{ id?: string; display_name?: string }> };
@@ -844,7 +1250,7 @@ export async function discoverModelsFromKey(
           const id = String(m.id || '');
           const displayName = m.display_name || id;
           let tag = 'Mô hình Claude';
-          if (id.includes('3-7-sonnet')) tag = 'Mới nhất 2026 • Hybrid Reasoning';
+          if (id.includes('3-7-sonnet')) tag = 'Mới nhất • Hybrid Reasoning';
           else if (id.includes('3-5-sonnet')) tag = 'Văn phong kịch bản tự nhiên hàng đầu';
           else if (id.includes('3-5-haiku')) tag = 'Siêu tốc cho kịch bản ngắn';
           else if (id.includes('3-opus')) tag = 'Sáng tạo ngôn từ chiều sâu';
@@ -874,8 +1280,8 @@ export async function discoverModelsFromKey(
         success: false,
         models: [],
         message: resp
-          ? `Anthropic Claude API từ chối Key (HTTP ${resp.status}). Vui lòng kiểm tra lại API Key hoặc CORS/Proxy.`
-          : 'Không thể kết nối trực tiếp tới Anthropic Claude API từ trình duyệt (lỗi mạng hoặc CORS).',
+          ? `Anthropic Claude API từ chối Key (HTTP ${resp.status}). Vui lòng kiểm tra lại API Key hoặc Proxy.`
+          : 'Không thể kết nối tới Anthropic Claude API từ trình duyệt hoặc máy chủ.',
       };
     }
 
@@ -896,11 +1302,17 @@ export async function discoverModelsFromKey(
           },
           signal: controller.signal,
         });
-      } catch {
-        /* ignore network/CORS error */
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        resp = null;
       }
 
       clearTimeout(timeoutId);
+
+      if (!resp) {
+        const proxyResult = await tryServerAiDiscoveryProxy('deepseek', cleanKey, baseEndpoint);
+        if (proxyResult) return proxyResult;
+      }
 
       if (resp && resp.ok) {
         const json = (await resp.json()) as { data?: Array<{ id?: string; display_name?: string }> };
@@ -958,11 +1370,17 @@ export async function discoverModelsFromKey(
           },
           signal: controller.signal,
         });
-      } catch {
-        /* ignore network/CORS error */
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        resp = null;
       }
 
       clearTimeout(timeoutId);
+
+      if (!resp) {
+        const proxyResult = await tryServerAiDiscoveryProxy('grok', cleanKey, baseEndpoint);
+        if (proxyResult) return proxyResult;
+      }
 
       if (resp && resp.ok) {
         const json = (await resp.json()) as { data?: Array<{ id?: string; display_name?: string }> };
@@ -1010,7 +1428,8 @@ export async function discoverModelsFromKey(
     try {
       const pluginRes = await fetch('/api/plugin/discover-models', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
         body: JSON.stringify({
           apiKey: cleanKey,
           endpoint: cleanEndpoint,

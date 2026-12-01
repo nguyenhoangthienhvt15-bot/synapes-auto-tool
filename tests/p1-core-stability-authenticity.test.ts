@@ -432,4 +432,65 @@ describe('P1 Core Stability, Security & Authenticity Remediation Suite', () => {
     expect(guideSrc).toContain('180 phút');
     expect(guideSrc).toContain("id: 'voice-studio-guide'");
   });
+
+  it('P1-AUDIT-CONTINUATION: Persists render jobs across restart without leaking secrets, disposes WebGL rigs, & fixes Stitcher/Docker/GAS', async () => {
+    const token = issueServerAuthToken('P1_TEST_01');
+    const renderJobsPath = path.join(dataDir, 'render_jobs.json');
+    const prevRenderJobs = fs.existsSync(renderJobsPath) ? fs.readFileSync(renderJobsPath, 'utf8') : null;
+
+    try {
+      const submitRes = await callEndpoint(
+        port,
+        'POST',
+        '/api/render-jobs/submit',
+        { prompt: 'P1 persistent render job test' },
+        { Authorization: `Bearer ${token}` }
+      );
+      expect(submitRes.status).toBe(202);
+      const jobId = String(submitRes.json?.jobId || '');
+      expect(jobId).toBeTruthy();
+
+      expect(fs.existsSync(renderJobsPath)).toBe(true);
+      const persistedRaw = fs.readFileSync(renderJobsPath, 'utf8');
+      expect(persistedRaw).toContain(jobId);
+      expect(persistedRaw).not.toContain('_internalAuth');
+
+      // Simulate server restart by clearing in-memory job cache
+      delete (globalThis as Record<string, unknown>).__SYNAPES_RENDER_JOBS;
+      const statusAfterRestart = await callEndpoint(
+        port,
+        'GET',
+        `/api/render-jobs/status?jobId=${encodeURIComponent(jobId)}`,
+        undefined,
+        { Authorization: `Bearer ${token}` }
+      );
+      expect(statusAfterRestart.status).toBe(200);
+      expect(statusAfterRestart.json?.jobId).toBe(jobId);
+
+      // WebGL disposal helpers exist and execute safely in Node
+      const { disposeAll3dStageRenderers, disposeDragonfly3dStage } = await import('../src/utils/threeDStageRenderer');
+      const { disposeGlTransitionCompositor } = await import('../src/utils/glTransitionCompositor');
+      expect(() => {
+        disposeAll3dStageRenderers();
+        disposeDragonfly3dStage();
+        disposeGlTransitionCompositor();
+      }).not.toThrow();
+
+      // MultiClipStitcherStudio 600s export cap & immutable transition update
+      const stitcherSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/MultiClipStitcherStudio.tsx'), 'utf8');
+      expect(stitcherSrc).toContain('Math.min(Math.max(2, totalDurationSec), 600)');
+      expect(stitcherSrc).not.toContain('next[index].transition =');
+
+      // Docker Compose secrets/volume + Nginx reverse proxy
+      const composeSrc = fs.readFileSync(path.resolve(process.cwd(), 'docker-compose.yml'), 'utf8');
+      expect(composeSrc).toContain('JWT_SECRET:');
+      expect(composeSrc).toContain('WEBHOOK_SECRET:');
+      expect(composeSrc).toContain('SYNAPES_SYNC_SECRET:');
+      expect(composeSrc).toContain('synapes_data:/app/data');
+      expect(fs.existsSync(path.resolve(process.cwd(), 'nginx.frontend.conf'))).toBe(true);
+    } finally {
+      if (prevRenderJobs !== null) fs.writeFileSync(renderJobsPath, prevRenderJobs, 'utf8');
+      else if (fs.existsSync(renderJobsPath)) fs.unlinkSync(renderJobsPath);
+    }
+  });
 });

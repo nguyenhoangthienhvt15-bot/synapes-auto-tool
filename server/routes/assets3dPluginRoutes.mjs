@@ -1,5 +1,5 @@
+import fs from 'node:fs';
 import path from 'path';
-import crypto from 'crypto';
 import {
   MODEL_3D_STYLE_CATALOG_SERVER,
   validateMultiViewRequestServer,
@@ -7,6 +7,14 @@ import {
   dispatchByok3DReconstructionServer,
   pollAsset3DJobStatusServer,
 } from '../multiview3dOrchestrator.mjs';
+import {
+  VIDEO_AI_PROVIDER_CATALOG,
+  submitVideoAiJobServer,
+  pollVideoAiJobServer,
+  persistRenderedVideoServer,
+  resolveNormalizedVideoProvider,
+  sanitizePublicRenderJobRecord,
+} from '../videoAiOrchestrator.mjs';
 
 export async function handleAssets3dPluginRoutes(ctx) {
   const {
@@ -16,85 +24,134 @@ export async function handleAssets3dPluginRoutes(ctx) {
     cleanUrl,
     requireUserAuth,
     readJsonBody,
+    writeJsonAtomic,
+    withFileLock,
     sanitizePayloadValue,
     isSafeExternalUrl,
     resolveAndValidateSafeUrl,
     safeOutboundFetch,
   } = ctx;
 
+  const dataDir = path.resolve(process.cwd(), 'data');
+  const renderJobsFile = path.join(dataDir, 'render_jobs.json');
+  const assets3dFile = path.join(dataDir, 'assets_3d_manifests.json');
+
+  const persistRenderJobsToDisk = async (jobsMap) => {
+    try {
+      const sanitizedList = Array.from(jobsMap.values())
+        .slice(-300)
+        .map((rec) => {
+          if (!rec || typeof rec !== 'object') return null;
+          const { _internalAuth: _ia, apiKey: _ak, workerToken: _wt, ...safeRec } = rec;
+          return safeRec;
+        })
+        .filter(Boolean);
+      const writeFn = () => {
+        if (typeof writeJsonAtomic === 'function') {
+          writeJsonAtomic(renderJobsFile, sanitizedList);
+        } else {
+          fs.mkdirSync(dataDir, { recursive: true });
+          fs.writeFileSync(renderJobsFile, JSON.stringify(sanitizedList, null, 2), 'utf8');
+        }
+      };
+      if (typeof withFileLock === 'function') {
+        await withFileLock(renderJobsFile, writeFn);
+      } else {
+        writeFn();
+      }
+    } catch {
+      // ignore non-fatal render job persistence errors
+    }
+  };
+
   if (!globalThis.__SYNAPES_RENDER_JOBS) {
-    globalThis.__SYNAPES_RENDER_JOBS = new Map();
+    const initialRenderJobs = new Map();
+    try {
+      if (fs.existsSync(renderJobsFile)) {
+        const parsed = JSON.parse(fs.readFileSync(renderJobsFile, 'utf8'));
+        if (Array.isArray(parsed)) {
+          for (const rec of parsed.slice(-300)) {
+            if (rec && typeof rec === 'object' && rec.jobId) {
+              initialRenderJobs.set(String(rec.jobId), rec);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt render_jobs.json on boot
+    }
+    globalThis.__SYNAPES_RENDER_JOBS = initialRenderJobs;
   }
   const RENDER_JOBS_MAP = globalThis.__SYNAPES_RENDER_JOBS;
+
+  if (cleanUrl === '/api/video-ai/providers' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ success: true, providers: VIDEO_AI_PROVIDER_CATALOG }));
+    return true;
+  }
 
   if (cleanUrl === '/api/render-jobs/submit' && req.method === 'POST') {
     const auth = requireUserAuth(req, res, '', rawUrl);
     if (!auth) return true;
     try {
-      const body = sanitizePayloadValue((await readJsonBody(req)) || {}) || {};
-      const prompt = String(body.prompt || '').trim();
-      const workerUrl = String(body.workerUrl || process.env.COMFYUI_WORKER_URL || '').trim();
-      if (!prompt) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ success: false, error: 'Prompt render không được để trống.' }));
+      const body = sanitizePayloadValue((await readJsonBody(req, 12 * 1024 * 1024)) || {}) || {};
+      const outcome = await submitVideoAiJobServer({
+        provider: body.provider,
+        modelId: body.modelId,
+        prompt: body.prompt,
+        imageUrl: body.imageUrl,
+        aspectRatio: body.aspectRatio,
+        durationSec: body.durationSec,
+        apiKey: body.apiKey,
+        workerUrl: body.workerUrl,
+        workerToken: body.workerToken,
+        endpointUrl: body.endpointUrl,
+        inputMapping: body.inputMapping,
+        outputMapping: body.outputMapping,
+        workflow: body.workflow,
+        requireKey: Boolean(body.requireKey),
+        ownerUserCode: auth.userCode,
+        resolveAndValidateSafeUrl,
+        safeOutboundFetch,
+      });
+
+      if (!outcome.ok) {
+        res.writeHead(outcome.httpStatus || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: outcome.code || 'RENDER_SUBMIT_ERROR',
+            error: outcome.error || 'Không thể khởi tạo tác vụ render video.',
+          })
+        );
         return true;
       }
-      if (workerUrl) {
-        const safety = await resolveAndValidateSafeUrl(workerUrl);
-        if (!safety.ok) {
-          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ success: false, code: 'SSRF_BLOCKED_WORKER_URL', error: `Worker URL bị chặn bởi SSRF Guard (${safety.reason}).` }));
-          return true;
-        }
-      }
-      const jobId = `job_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-      const jobRecord = {
-        jobId,
-        ownerUserCode: auth.userCode,
-        status: 'queued',
-        provider: body.provider || (workerUrl ? 'comfyui-kaggle-gpu' : 'async-queue'),
-        prompt,
-        workerUrl,
-        createdAt: new Date().toISOString(),
-        videoUrl: '',
-      };
 
-      if (workerUrl && /^https:\/\//i.test(workerUrl)) {
-        try {
-          const workerToken = String(body.workerToken || '').trim();
-          const wRes = await safeOutboundFetch(`${workerUrl.replace(/\/$/, '')}/prompt`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(workerToken ? { Authorization: `Bearer ${workerToken}` } : {}),
-            },
-            body: JSON.stringify({ prompt: body.workflow || { text: prompt }, client_id: jobId }),
-            timeoutMs: 30000,
-          });
-          if (wRes.ok) {
-            const wJson = await wRes.json().catch(() => ({}));
-            jobRecord.status = 'processing';
-            jobRecord.upstreamPromptId = wJson.prompt_id || '';
-          }
-        } catch (workerErr) {
-          const errMsg = String(workerErr?.message || workerErr);
-          if (errMsg.includes('SSRF_BLOCKED')) {
-            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: false, code: 'SSRF_BLOCKED_WORKER_URL', error: errMsg }));
-            return true;
-          }
-          jobRecord.workerError = errMsg;
-        }
+      if (outcome.jobRecord.status === 'completed' && !outcome.jobRecord.savedFilePath) {
+        await persistRenderedVideoServer({
+          record: outcome.jobRecord,
+          dataDir: path.resolve(process.cwd(), 'data'),
+          resolveAndValidateSafeUrl,
+          safeOutboundFetch,
+        });
       }
 
-      RENDER_JOBS_MAP.set(jobId, jobRecord);
-      const { workerUrl: _internalWorkerUrl, ...publicRecord } = jobRecord;
-      res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: true, ...publicRecord }));
+      while (RENDER_JOBS_MAP.size >= 300) {
+        const oldest = RENDER_JOBS_MAP.keys().next().value;
+        if (oldest !== undefined) RENDER_JOBS_MAP.delete(oldest);
+        else break;
+      }
+
+      RENDER_JOBS_MAP.set(outcome.jobRecord.jobId, outcome.jobRecord);
+      await persistRenderJobsToDisk(RENDER_JOBS_MAP);
+      res.writeHead(outcome.httpStatus || 202, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, ...sanitizePublicRenderJobRecord(outcome.jobRecord) }));
       return true;
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      const msg = String(err?.message || err);
+      const status = msg.includes('Payload Too Large') ? 413 : 500;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: msg }));
       return true;
     }
   }
@@ -115,46 +172,190 @@ export async function handleAssets3dPluginRoutes(ctx) {
       res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền xem tiến độ render của tài khoản khác.' }));
       return true;
     }
-    if (record.workerUrl && record.upstreamPromptId && record.status === 'processing' && /^https:\/\//i.test(record.workerUrl)) {
-      try {
-        const histRes = await safeOutboundFetch(
-          `${record.workerUrl.replace(/\/$/, '')}/history/${encodeURIComponent(record.upstreamPromptId)}`,
-          { method: 'GET', timeoutMs: 5000 }
-        );
-        if (histRes.ok) {
-          const histJson = await histRes.json().catch(() => ({}));
-          const entry = histJson?.[record.upstreamPromptId];
-          const outputs = entry?.outputs && typeof entry.outputs === 'object' ? Object.values(entry.outputs) : [];
-          for (const out of outputs) {
-            const mediaList = [...(out?.gifs || []), ...(out?.videos || []), ...(out?.images || [])];
-            const firstMedia = mediaList[0];
-            if (firstMedia?.filename) {
-              const q = new URLSearchParams({
-                filename: String(firstMedia.filename),
-                ...(firstMedia.subfolder ? { subfolder: String(firstMedia.subfolder) } : {}),
-                ...(firstMedia.type ? { type: String(firstMedia.type) } : {}),
-              });
-              record.status = 'completed';
-              record.videoUrl = `${record.workerUrl.replace(/\/$/, '')}/view?${q.toString()}`;
-              break;
-            }
-          }
-        }
-      } catch {
-        // keep current processing state on transient worker poll error
-      }
+
+    await pollVideoAiJobServer({
+      record,
+      resolveAndValidateSafeUrl,
+      safeOutboundFetch,
+    });
+
+    if (record.status === 'completed' && !record.savedFilePath) {
+      await persistRenderedVideoServer({
+        record,
+        dataDir,
+        resolveAndValidateSafeUrl,
+        safeOutboundFetch,
+      });
     }
-    const { workerUrl: _internalWorkerUrl, ...publicRecord } = record;
+    await persistRenderJobsToDisk(RENDER_JOBS_MAP);
+
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ success: true, ...publicRecord }));
+    res.end(JSON.stringify({ success: true, ...sanitizePublicRenderJobRecord(record) }));
     return true;
+  }
+
+  if (cleanUrl === '/api/render-jobs/saved' && req.method === 'GET') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    try {
+      const parsed = new URL(rawUrl, 'http://localhost');
+      const jobId = (parsed.searchParams.get('jobId') || '').trim();
+      const record = RENDER_JOBS_MAP.get(jobId);
+      if (!record || !record.savedFilePath) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Chưa có tệp video lưu trữ vĩnh viễn cho Job ID này.' }));
+        return true;
+      }
+      if (record.ownerUserCode && String(record.ownerUserCode).toUpperCase() !== auth.userCode) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền truy cập video của tài khoản khác.' }));
+        return true;
+      }
+
+      const videosRoot = path.resolve(process.cwd(), 'data', 'rendered_videos');
+      const resolvedPath = path.resolve(String(record.savedFilePath));
+      const rel = path.relative(videosRoot, resolvedPath);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(resolvedPath)) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Tệp video lưu trữ không còn tồn tại trên đĩa.' }));
+        return true;
+      }
+
+      const stat = fs.statSync(resolvedPath);
+      const totalSize = stat.size;
+      const contentType = record.savedContentType || 'video/mp4';
+      const rangeHeader = String(req.headers.range || '').trim();
+
+      if (rangeHeader) {
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+        if (!rangeMatch) {
+          res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+          res.end();
+          return true;
+        }
+        let start = rangeMatch[1] ? Number.parseInt(rangeMatch[1], 10) : 0;
+        let end = rangeMatch[2] ? Number.parseInt(rangeMatch[2], 10) : totalSize - 1;
+        if (!rangeMatch[1] && rangeMatch[2]) {
+          start = Math.max(0, totalSize - end);
+          end = totalSize - 1;
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= totalSize || end < start) {
+          res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+          res.end();
+          return true;
+        }
+        end = Math.min(end, totalSize - 1);
+        res.writeHead(206, {
+          'Content-Type': contentType,
+          'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(end - start + 1),
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'Cache-Control': 'private, max-age=600',
+        });
+        fs.createReadStream(resolvedPath, { start, end }).pipe(res);
+        return true;
+      }
+
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Content-Length': String(totalSize),
+        'Accept-Ranges': 'bytes',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cache-Control': 'private, max-age=600',
+      });
+      fs.createReadStream(resolvedPath).pipe(res);
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: `Lỗi đọc video đã lưu: ${String(err?.message || err)}` }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/render-jobs/media' && req.method === 'GET') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    try {
+      const parsed = new URL(rawUrl, 'http://localhost');
+      const jobId = (parsed.searchParams.get('jobId') || '').trim();
+      const record = RENDER_JOBS_MAP.get(jobId);
+      if (!record || !record._internalVideoUri) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Không tìm thấy tệp video hợp lệ cho Job ID này.' }));
+        return true;
+      }
+      if (record.ownerUserCode && String(record.ownerUserCode).toUpperCase() !== auth.userCode) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền tải video của tài khoản khác.' }));
+        return true;
+      }
+
+      const safety = await resolveAndValidateSafeUrl(record._internalVideoUri);
+      if (!safety.ok) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'SSRF_BLOCKED_MEDIA_URL', error: `URL video bị chặn (${safety.reason}).` }));
+        return true;
+      }
+
+      const headers = { Accept: 'video/*,*/*' };
+      if (record._internalAuth?.provider === 'google-veo' && record._internalAuth?.apiKey) {
+        headers['x-goog-api-key'] = record._internalAuth.apiKey;
+      } else if (record._internalAuth?.apiKey) {
+        headers.Authorization = `Bearer ${record._internalAuth.apiKey}`;
+      }
+
+      const upstream = await safeOutboundFetch(record._internalVideoUri, {
+        method: 'GET',
+        headers,
+        timeoutMs: 30000,
+        maxBytes: 80 * 1024 * 1024,
+      });
+      if (!upstream.ok) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: `Upstream video trả về HTTP ${upstream.status}` }));
+        return true;
+      }
+
+      const ab = await upstream.arrayBuffer();
+      const buf = Buffer.from(ab);
+      const upstreamCt = String(upstream.headers?.get?.('content-type') || 'video/mp4').split(';')[0].trim() || 'video/mp4';
+      res.writeHead(200, {
+        'Content-Type': upstreamCt.startsWith('video/') ? upstreamCt : 'video/mp4',
+        'Content-Length': String(buf.length),
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cache-Control': 'private, max-age=600',
+      });
+      res.end(buf);
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      res.writeHead(msg.includes('SSRF_BLOCKED') ? 403 : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: `Lỗi tải video AI: ${msg}` }));
+      return true;
+    }
   }
 
   // --------------------------------------------------------------------------
   // NGÀY 1: MULTI-VIEW 3D ASSET RECONSTRUCTION API (/api/assets-3d/*) — BYOK
   // --------------------------------------------------------------------------
   if (!globalThis.__SYNAPES_ASSETS_3D_JOBS) {
-    globalThis.__SYNAPES_ASSETS_3D_JOBS = new Map();
+    const initialAssets = new Map();
+    try {
+      if (fs.existsSync(assets3dFile)) {
+        const parsed = JSON.parse(fs.readFileSync(assets3dFile, 'utf8'));
+        if (Array.isArray(parsed)) {
+          for (const item of parsed.slice(0, 200).reverse()) {
+            if (item && typeof item === 'object' && item.jobId) {
+              initialAssets.set(String(item.jobId), item);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt assets_3d_manifests.json on boot
+    }
+    globalThis.__SYNAPES_ASSETS_3D_JOBS = initialAssets;
   }
   const ASSETS_3D_JOBS = globalThis.__SYNAPES_ASSETS_3D_JOBS;
 
@@ -423,7 +624,8 @@ export async function handleAssets3dPluginRoutes(ctx) {
         return true;
       }
 
-      if (!apiKey || apiKey.length < 10) {
+      const allowKeylessWebhook = Boolean(body.allowKeylessWebhook);
+      if ((!apiKey || apiKey.length < 10) && !allowKeylessWebhook) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(
           JSON.stringify({
@@ -432,6 +634,73 @@ export async function handleAssets3dPluginRoutes(ctx) {
             mode: 'missing_api_token',
             provider,
             message: 'Thiếu API Key thương mại hợp lệ để khởi tạo tiến trình render video trên Plugin.',
+          })
+        );
+        return true;
+      }
+
+      const normalizedProvider = resolveNormalizedVideoProvider(provider, endpoint);
+      const explicitPrompt = String(
+        body.prompt || body.payload?.prompt || body.payload?.sourcePrompt || ''
+      ).trim();
+
+      if (explicitPrompt || body.inputMapping) {
+        const outcome = await submitVideoAiJobServer({
+          provider: normalizedProvider,
+          modelId: String(body.modelId || body.payload?.model || '').trim(),
+          prompt: explicitPrompt || 'Generate video scene',
+          imageUrl: String(body.imageUrl || body.payload?.imageUrl || '').trim(),
+          aspectRatio: String(body.aspectRatio || body.payload?.aspectRatio || '16:9'),
+          durationSec: Number(body.durationSec || 5),
+          apiKey,
+          endpointUrl: endpoint,
+          inputMapping: String(body.inputMapping || ''),
+          outputMapping: String(body.outputMapping || ''),
+          requireKey: !allowKeylessWebhook && normalizedProvider !== 'custom-plugin-url',
+          ownerUserCode: auth.userCode,
+          resolveAndValidateSafeUrl,
+          safeOutboundFetch,
+        });
+
+        if (!outcome.ok) {
+          const isSsrf = outcome.code === 'SSRF_BLOCKED_WORKER_URL';
+          res.writeHead(outcome.httpStatus || 502, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              dispatched: false,
+              mode: isSsrf ? 'ssrf_blocked' : 'upstream_error',
+              provider: normalizedProvider,
+              message: outcome.error,
+            })
+          );
+          return true;
+        }
+
+        if (outcome.jobRecord.status === 'completed' && !outcome.jobRecord.savedFilePath) {
+          await persistRenderedVideoServer({
+            record: outcome.jobRecord,
+            dataDir: path.resolve(process.cwd(), 'data'),
+            resolveAndValidateSafeUrl,
+            safeOutboundFetch,
+          });
+        }
+
+        while (RENDER_JOBS_MAP.size >= 300) {
+          const oldest = RENDER_JOBS_MAP.keys().next().value;
+          if (oldest !== undefined) RENDER_JOBS_MAP.delete(oldest);
+          else break;
+        }
+        RENDER_JOBS_MAP.set(outcome.jobRecord.jobId, outcome.jobRecord);
+        const pub = sanitizePublicRenderJobRecord(outcome.jobRecord);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            dispatched: true,
+            mode: 'live_api_verified',
+            statusCode: 200,
+            ...pub,
           })
         );
         return true;
@@ -508,25 +777,288 @@ export async function handleAssets3dPluginRoutes(ctx) {
   }
 
   // --------------------------------------------------------------------------
+  // SERVER-SIDE AI KEY MODEL DISCOVERY PROXY (/api/ai/discover-models)
+  // Tránh CORS trình duyệt cho Gemini / OpenAI / Claude / DeepSeek / Grok
+  // --------------------------------------------------------------------------
+  if (cleanUrl === '/api/ai/discover-models' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    try {
+      const body = sanitizePayloadValue((await readJsonBody(req)) || {}) || {};
+      const provider = String(body.provider || '').trim().toLowerCase();
+      const apiKey = String(body.apiKey || '').trim();
+      const rawEndpoint = String(body.endpoint || '').trim();
+
+      if (!apiKey || apiKey.length < 6) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, models: [], message: 'Thiếu API Key hợp lệ để đọc danh sách models.' }));
+        return true;
+      }
+
+      const defaultBases = {
+        gemini: 'https://generativelanguage.googleapis.com/v1beta',
+        openai: 'https://api.openai.com/v1',
+        claude: 'https://api.anthropic.com/v1',
+        deepseek: 'https://api.deepseek.com/v1',
+        grok: 'https://api.x.ai/v1',
+      };
+      const baseEndpoint = (rawEndpoint || defaultBases[provider] || '').replace(/\/+$/, '');
+      if (!baseEndpoint || !/^https:\/\//i.test(baseEndpoint)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, models: [], message: 'Provider hoặc Endpoint HTTPS không hợp lệ.' }));
+        return true;
+      }
+      const baseSafety = await resolveAndValidateSafeUrl(baseEndpoint);
+      if (!baseSafety.ok) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, models: [], message: `Endpoint bị chặn bởi SSRF (${baseSafety.reason}).` }));
+        return true;
+      }
+
+      const targetUrl = `${baseEndpoint}/models`;
+      const reqHeaders =
+        provider === 'gemini'
+          ? { Accept: 'application/json', 'x-goog-api-key': apiKey }
+          : provider === 'claude'
+            ? { Accept: 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+            : { Accept: 'application/json', Authorization: `Bearer ${apiKey}` };
+
+      const probeRes = await safeOutboundFetch(targetUrl, {
+        method: 'GET',
+        headers: reqHeaders,
+        timeoutMs: 10000,
+      });
+      const json = await probeRes.json().catch(() => null);
+      if (!probeRes.ok) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          success: false,
+          provider,
+          httpStatus: probeRes.status,
+          models: [],
+          message: json?.error?.message || json?.message || `API ${provider} từ chối yêu cầu (HTTP ${probeRes.status}).`,
+        }));
+        return true;
+      }
+
+      const nonScriptRe = /(embedding|aqa|imagen|-image|-tts|tts-|veo|audio|-live|realtime|robotics|computer-use|learnlm|whisper|dall-e|moderation|transcribe|babbage|davinci)/i;
+      let models = [];
+      if (provider === 'gemini') {
+        const list = Array.isArray(json?.models) ? json.models : [];
+        models = list
+          .map((m) => ({
+            id: String(m.name || '').replace(/^models\//, ''),
+            name: String(m.displayName || m.name || '').replace(/^models\//, ''),
+            tag: 'Google Gemini Live Proxy',
+            description: m.description,
+            inputTokenLimit: m.inputTokenLimit,
+            outputTokenLimit: m.outputTokenLimit,
+            isLiveFromKey: true,
+            isRecommended: /gemini-2\.5-(flash|pro)|gemini-2\.0-flash/i.test(String(m.name || '')),
+            methods: Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [],
+          }))
+          .filter((m) => m.id && /gemini/i.test(m.id) && !nonScriptRe.test(m.id) && (m.methods.length === 0 || m.methods.includes('generateContent')))
+          .map(({ methods: _m, ...rest }) => rest);
+      } else {
+        const list = Array.isArray(json?.data) ? json.data : [];
+        models = list
+          .map((m) => ({
+            id: String(m.id || ''),
+            name: String(m.display_name || m.id || ''),
+            tag: `${provider.toUpperCase()} Live Proxy`,
+            isLiveFromKey: true,
+            isRecommended: /(gpt-4o|claude-3-7-sonnet|deepseek-chat|grok-2)/i.test(String(m.id || '')),
+          }))
+          .filter((m) => {
+            if (!m.id || nonScriptRe.test(m.id)) return false;
+            if (provider === 'openai') return /^(gpt-|o1|o3|o4|chatgpt-)/i.test(m.id);
+            return true;
+          });
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        success: models.length > 0,
+        provider,
+        models,
+        rawCount: models.length,
+        message: models.length > 0
+          ? `Đã đọc thành công ${models.length} mô hình từ ${provider.toUpperCase()} qua Server Proxy.`
+          : `API Key ${provider.toUpperCase()} hợp lệ nhưng không có mô hình tương thích.`,
+      }));
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      const isSsrf = msg.includes('SSRF_BLOCKED');
+      res.writeHead(isSsrf ? 403 : 200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, models: [], message: isSsrf ? msg : `Lỗi proxy đọc models: ${msg}` }));
+      return true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
   // SERVER-SIDE PLUGIN & API KEY REAL MODEL DISCOVERY (/api/plugin/discover-models)
-  // Xác định đúng nhà phát triển (ElevenLabs / OpenAI / Kling / Custom) & đọc thật qua HTTP
+  // Xác định đúng nhà phát triển (ElevenLabs / OpenAI / Kling / ComfyUI / Webhook) & đọc thật qua HTTP
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/plugin/discover-models' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
     try {
       const body = sanitizePayloadValue((await readJsonBody(req)) || {}) || {};
       const apiKey = String(body.apiKey || '').trim();
       const rawEndpoint = String(body.endpoint || '').trim();
-      if (!apiKey || apiKey.length < 8) {
+      const isPlaceholderUrl =
+        !rawEndpoint ||
+        rawEndpoint.includes('your-custom-api.com') ||
+        rawEndpoint.includes('your-comfyui-worker.trycloudflare.com');
+      const hasExplicitHttpsUrl = Boolean(!isPlaceholderUrl && /^https:\/\//i.test(rawEndpoint));
+
+      if ((!apiKey || apiKey.length < 8) && !hasExplicitHttpsUrl) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ success: false, code: 'EMPTY_KEY', vendor: 'Unknown', models: [], message: 'Vui lòng nhập API Token hợp lệ.' }));
+        res.end(JSON.stringify({ success: false, code: 'EMPTY_KEY', vendor: 'Unknown', models: [], message: 'Vui lòng nhập API Token hoặc HTTPS Plugin URL hợp lệ.' }));
         return true;
       }
 
+      if (hasExplicitHttpsUrl) {
+        const endpointSafety = await resolveAndValidateSafeUrl(rawEndpoint);
+        if (!endpointSafety.ok) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ success: false, vendor: 'Blocked', models: [], message: `Endpoint bị chặn bởi SSRF (${endpointSafety.reason}).` }));
+          return true;
+        }
+      }
+
+      const isKnownVendorEndpoint = /(?:api\.elevenlabs\.io|api\.openai\.com|generativelanguage\.googleapis\.com)/i.test(rawEndpoint);
       const isElevenLabsKey = /^sk_[a-f0-9]{40,64}$/i.test(apiKey) || /elevenlabs\.io/i.test(rawEndpoint);
-      const isOpenAiKey = /^sk-(proj-)?[A-Za-z0-9_-]{20,}$/.test(apiKey) && !/^sk_[a-f0-9]{40,64}$/i.test(apiKey);
-      const isGeminiKey = /^AIza[A-Za-z0-9_-]{20,}$/.test(apiKey);
+      const isOpenAiKey =
+        (!hasExplicitHttpsUrl || /api\.openai\.com/i.test(rawEndpoint)) &&
+        /^sk-(proj-)?[A-Za-z0-9_-]{20,}$/.test(apiKey) &&
+        !/^sk_[a-f0-9]{40,64}$/i.test(apiKey);
+      const isGeminiKey =
+        (!hasExplicitHttpsUrl || /generativelanguage\.googleapis\.com/i.test(rawEndpoint)) &&
+        /^AIza[A-Za-z0-9_-]{20,}$/.test(apiKey);
 
       try {
+        // 1. Custom / Third-party Explicit Endpoint FIRST (không bị prefix sk- ép sang api.openai.com)
+        if (hasExplicitHttpsUrl && !isKnownVendorEndpoint) {
+          const parsedUrl = new URL(rawEndpoint);
+          const baseOrigin = parsedUrl.origin;
+
+          if (apiKey.length >= 6) {
+            const modelsUrl = `${parsedUrl.pathname.endsWith('/v1') ? rawEndpoint.replace(/\/+$/, '') : baseOrigin + '/v1'}/models`;
+            const modelsRes = await safeOutboundFetch(modelsUrl, {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+              timeoutMs: 9000,
+            }).catch(() => null);
+            const mData = modelsRes ? await modelsRes.json().catch(() => null) : null;
+            const arr = Array.isArray(mData?.models) ? mData.models : Array.isArray(mData?.data) ? mData.data : Array.isArray(mData) ? mData : [];
+            if (modelsRes?.ok && arr.length > 0) {
+              const models = arr.slice(0, 20).map((m) => ({
+                id: String(m.id || m.model_id || m.name),
+                name: String(m.name || m.id || m.model_id),
+                tag: `${parsedUrl.hostname} • Live API`,
+                isLiveFromKey: true,
+                brand: 'custom',
+              }));
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({
+                success: true,
+                discoveryMode: 'live_models',
+                vendor: parsedUrl.hostname,
+                endpoint: rawEndpoint,
+                models,
+                message: `Đã đọc thật ${models.length} mô hình từ ${parsedUrl.hostname}.`,
+              }));
+              return true;
+            }
+          }
+
+          // Thử nhận diện ComfyUI GPU Worker (/system_stats)
+          const comfyRes = await safeOutboundFetch(`${baseOrigin}/system_stats`, {
+            method: 'GET',
+            headers: apiKey ? { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' } : { Accept: 'application/json' },
+            timeoutMs: 5000,
+          }).catch(() => null);
+          if (comfyRes?.ok) {
+            const comfyData = await comfyRes.json().catch(() => ({}));
+            const ver = comfyData?.system?.comfyui_version || 'ready';
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              discoveryMode: 'comfyui_worker',
+              vendor: 'ComfyUI GPU Worker',
+              endpoint: baseOrigin,
+              models: [
+                {
+                  id: 'wan2.2-i2v-comfyui',
+                  name: `ComfyUI Worker (${ver})`,
+                  tag: `${parsedUrl.hostname} • /system_stats OK`,
+                  isLiveFromKey: true,
+                  isRecommended: true,
+                  brand: 'comfyui-kaggle-gpu',
+                },
+              ],
+              message: `Đã kết nối ComfyUI Worker (${ver}) tại ${baseOrigin}.`,
+            }));
+            return true;
+          }
+
+          // Kiểm tra độ sống của Custom Webhook URL (GET, nếu 405 POST-only vẫn ghi nhận endpoint sống)
+          const reachHeaders = apiKey
+            ? { Authorization: `Bearer ${apiKey}`, Accept: 'application/json,*/*' }
+            : { Accept: 'application/json,*/*' };
+          let reachRes = await safeOutboundFetch(rawEndpoint, {
+            method: 'GET',
+            headers: reachHeaders,
+            timeoutMs: 6000,
+          }).catch(() => null);
+          if (!reachRes) {
+            reachRes = await safeOutboundFetch(rawEndpoint, {
+              method: 'HEAD',
+              headers: reachHeaders,
+              timeoutMs: 5000,
+            }).catch(() => null);
+          }
+
+          if (reachRes && (reachRes.ok || reachRes.status === 405)) {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              discoveryMode: 'webhook_reachable',
+              vendor: parsedUrl.hostname,
+              endpoint: rawEndpoint,
+              httpStatus: reachRes.status,
+              models: [
+                {
+                  id: 'custom-webhook',
+                  name: `${parsedUrl.hostname} Webhook`,
+                  tag: `HTTPS Reachable (HTTP ${reachRes.status})`,
+                  isLiveFromKey: true,
+                  isRecommended: true,
+                  brand: 'custom',
+                },
+              ],
+              message: `Endpoint Webhook ${parsedUrl.hostname} trực tuyến (HTTP ${reachRes.status}) và sẵn sàng nhận payload JSON.`,
+            }));
+            return true;
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            success: false,
+            discoveryMode: reachRes ? 'upstream_error' : 'unreachable',
+            vendor: parsedUrl.hostname,
+            endpoint: rawEndpoint,
+            httpStatus: reachRes?.status || 502,
+            models: [],
+            message: reachRes
+              ? `Máy chủ ${parsedUrl.hostname} phản hồi HTTP ${reachRes.status}.`
+              : `Không thể kết nối tới ${rawEndpoint}.`,
+          }));
+          return true;
+        }
+
         if (isElevenLabsKey) {
           const probeRes = await safeOutboundFetch('https://api.elevenlabs.io/v1/models', {
             method: 'GET',
@@ -650,51 +1182,6 @@ export async function handleAssets3dPluginRoutes(ctx) {
             models: [],
             httpStatus: probeRes.status,
             message: `Gemini API trả về HTTP ${probeRes.status}: ${data?.error?.message || 'Key không hợp lệ'}`,
-          }));
-          return true;
-        }
-
-        if (rawEndpoint && /^https:\/\//i.test(rawEndpoint)) {
-          const baseOrigin = new URL(rawEndpoint).origin;
-          const safety = await resolveAndValidateSafeUrl(baseOrigin);
-          if (!safety.ok) {
-            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: false, vendor: 'Blocked', models: [], message: `Endpoint bị chặn bởi SSRF (${safety.reason}).` }));
-            return true;
-          }
-          const probeRes = await safeOutboundFetch(`${baseOrigin}/v1/models`, {
-            method: 'GET',
-            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-            timeoutMs: 10000,
-          });
-          const data = await probeRes.json().catch(() => null);
-          const arr = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
-          if (probeRes.ok && arr.length > 0) {
-            const models = arr.slice(0, 20).map((m) => ({
-              id: String(m.id || m.model_id || m.name),
-              name: String(m.name || m.id || m.model_id),
-              tag: `${new URL(rawEndpoint).hostname} • Live API`,
-              isLiveFromKey: true,
-              brand: 'custom',
-            }));
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({
-              success: true,
-              vendor: new URL(rawEndpoint).hostname,
-              endpoint: baseOrigin,
-              models,
-              message: `Đã đọc thật ${models.length} mô hình từ ${baseOrigin}.`,
-            }));
-            return true;
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({
-            success: false,
-            vendor: new URL(rawEndpoint).hostname,
-            endpoint: baseOrigin,
-            httpStatus: probeRes.status,
-            models: [],
-            message: `Máy chủ ${baseOrigin}/v1/models phản hồi HTTP ${probeRes.status}. Không trả về danh sách model giả lập.`,
           }));
           return true;
         }

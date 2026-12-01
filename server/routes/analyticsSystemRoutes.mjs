@@ -60,6 +60,7 @@ function getSignatureRecord(email) {
 }
 
 const IP_GEO_CACHE = new Map();
+const REG_RATE_LIMITS = new Map(); // IP -> { count: number, resetAt: number }
 const COUNTRY_TIMEZONE_MAP = {
   VN: { timezone: 'Asia/Ho_Chi_Minh', countryName: 'Việt Nam' },
   US: { timezone: 'America/New_York', countryName: 'Hoa Kỳ' },
@@ -194,6 +195,10 @@ export async function resolveClientGeoAndTime(req, resolveIpFn = null) {
           const mapped = COUNTRY_TIMEZONE_MAP[cc];
           const tz = geo.timezone?.id || mapped?.timezone || 'Asia/Ho_Chi_Minh';
           const cname = mapped?.countryName || geo.country || cc;
+          if (IP_GEO_CACHE.size >= 1000) {
+            const oldestGeoIp = IP_GEO_CACHE.keys().next().value;
+            if (oldestGeoIp !== undefined) IP_GEO_CACHE.delete(oldestGeoIp);
+          }
           IP_GEO_CACHE.set(rawIp, {
             countryCode: cc,
             countryName: cname,
@@ -279,6 +284,8 @@ export async function handleAnalyticsSystemRoutes(ctx) {
   // KIỂM TRA CHÂN THỰC MCP WORKER (/api/mcp/verify-worker)
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/mcp/verify-worker' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
     try {
       const body = (await readJsonBody(req)) || {};
       const serverId = String(body.serverId || '').trim();
@@ -409,40 +416,94 @@ export async function handleAnalyticsSystemRoutes(ctx) {
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/save-registration' && req.method === 'POST') {
     try {
-      const payload = (await readJsonBody(req)) || {};
-      const submittedSig = payload.signatureImage || payload.buyerSignature || '';
-      if (payload.email && submittedSig) {
-        saveSignatureRecord(payload.email, submittedSig);
+      const clientIp = getTrustedClientIp(req);
+      const now = Date.now();
+      const regRate = REG_RATE_LIMITS.get(clientIp) || { count: 0, resetAt: now + 60000 };
+      if (now > regRate.resetAt) {
+        regRate.count = 0;
+        regRate.resetAt = now + 60000;
+      }
+      regRate.count++;
+      REG_RATE_LIMITS.set(clientIp, regRate);
+      if (REG_RATE_LIMITS.size > 1000) {
+        const oldestKey = REG_RATE_LIMITS.keys().next().value;
+        if (oldestKey !== undefined) REG_RATE_LIMITS.delete(oldestKey);
+      }
+      if (regRate.count > 20) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Quá nhiều yêu cầu đăng ký từ địa chỉ IP này. Vui lòng thử lại sau 1 phút.' }));
+        return true;
+      }
+
+      const rawPayload = sanitizePayloadValue((await readJsonBody(req)) || {}) || {};
+      const emailNorm = String(rawPayload.email || '').trim().toLowerCase();
+      if (emailNorm && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Địa chỉ email đăng ký không hợp lệ.' }));
+        return true;
+      }
+
+      // Chỉ cho phép các trường đăng ký hợp lệ từ client — tước bỏ mọi trường đặc quyền quản trị
+      const safePayload = {
+        action: typeof rawPayload.action === 'string' ? rawPayload.action.slice(0, 64) : 'register',
+        fullName: String(rawPayload.fullName || '').trim().slice(0, 160),
+        idCardNumber: String(rawPayload.idCardNumber || rawPayload.cccd || '').trim().slice(0, 40),
+        dob: String(rawPayload.dob || '').trim().slice(0, 32),
+        gender: String(rawPayload.gender || 'Nam').trim().slice(0, 24),
+        email: emailNorm.slice(0, 160),
+        phone: String(rawPayload.phone || '').trim().slice(0, 32),
+        address: String(rawPayload.address || '').trim().slice(0, 300),
+        contractCategory: rawPayload.contractCategory === 'enterprise' ? 'enterprise' : 'personal',
+        contractPackage: String(rawPayload.contractPackage || '').trim().slice(0, 80),
+        contractPackageName: String(rawPayload.contractPackageName || '').trim().slice(0, 160),
+        depositAmount: Number(rawPayload.depositAmount) || 0,
+        totalAmount: Number(rawPayload.totalAmount) || 0,
+        originalAmount: Number(rawPayload.originalAmount) || 0,
+        deliveryDays: Number(rawPayload.deliveryDays) || 0,
+        notes: String(rawPayload.notes || '').trim().slice(0, 500),
+        signatureImage: typeof rawPayload.signatureImage === 'string' ? rawPayload.signatureImage.trim() : '',
+        buyerSignature: typeof rawPayload.buyerSignature === 'string' ? rawPayload.buyerSignature.trim() : '',
+        termsAccepted: Boolean(rawPayload.termsAccepted),
+        registeredAt: String(rawPayload.registeredAt || '').trim().slice(0, 64),
+        isApproved: false,
+        isFinalDelivered: false,
+        status: 'pending_review',
+      };
+
+      const submittedSig = safePayload.signatureImage || safePayload.buyerSignature || '';
+      if (safePayload.email && submittedSig) {
+        saveSignatureRecord(safePayload.email, submittedSig);
       }
 
       // Chỉ gửi tiếp sang Google Form Bridge khi caller chưa gửi trực tiếp (tránh trùng dòng) và là hành động đăng ký mới
-      const isRegisterAction = !payload.action || payload.action === 'register';
+      const isRegisterAction = !rawPayload.action || rawPayload.action === 'register';
       let formStatus = 0;
-      if (!payload.skipFormRelay && isRegisterAction) {
+      if (!rawPayload.skipFormRelay && isRegisterAction) {
         const formParams = new URLSearchParams();
 
-        formParams.append('entry.1151079902', payload.fullName || '');
-        formParams.append('entry.1501072816', payload.idCardNumber || payload.cccd || '');
-        formParams.append('entry.1306932060', payload.dob || '');
-        formParams.append('entry.795301612', payload.gender || 'Nam');
-        formParams.append('entry.368593840', payload.email || '');
-        formParams.append('entry.1772830631', payload.phone || '');
-        formParams.append('entry.338397966', payload.address || '');
-        formParams.append('entry.1008863253', payload.contractCategory === 'enterprise' ? 'Hợp đồng toàn hệ' : 'Hợp đồng cá nhân hóa');
-        formParams.append('entry.117592632', payload.contractPackageName || '');
-        formParams.append('entry.1122926950', payload.depositAmount ? `${Number(payload.depositAmount).toLocaleString('vi-VN')} VNĐ` : '0 VNĐ');
-        formParams.append('entry.1728904839', payload.totalAmount ? `${Number(payload.totalAmount).toLocaleString('vi-VN')} VNĐ` : '0 VNĐ');
-        formParams.append('entry.102692895', payload.deliveryDays ? `${payload.deliveryDays} ngày` : (payload.depositAmount > 0 ? '5 ngày' : 'Bàn giao ngay'));
-        formParams.append('entry.770343613', payload.notes || '📄 Hợp đồng đã ký điện tử qua WebApp — Chờ Kỹ sư duyệt');
+        formParams.append('entry.1151079902', safePayload.fullName);
+        formParams.append('entry.1501072816', safePayload.idCardNumber);
+        formParams.append('entry.1306932060', safePayload.dob);
+        formParams.append('entry.795301612', safePayload.gender || 'Nam');
+        formParams.append('entry.368593840', safePayload.email);
+        formParams.append('entry.1772830631', safePayload.phone);
+        formParams.append('entry.338397966', safePayload.address);
+        formParams.append('entry.1008863253', safePayload.contractCategory === 'enterprise' ? 'Hợp đồng toàn hệ' : 'Hợp đồng cá nhân hóa');
+        formParams.append('entry.117592632', safePayload.contractPackageName);
+        formParams.append('entry.1122926950', safePayload.depositAmount ? `${safePayload.depositAmount.toLocaleString('vi-VN')} VNĐ` : '0 VNĐ');
+        formParams.append('entry.1728904839', safePayload.totalAmount ? `${safePayload.totalAmount.toLocaleString('vi-VN')} VNĐ` : '0 VNĐ');
+        formParams.append('entry.102692895', safePayload.deliveryDays ? `${safePayload.deliveryDays} ngày` : (safePayload.depositAmount > 0 ? '5 ngày' : 'Bàn giao ngay'));
+        formParams.append('entry.770343613', safePayload.notes || '📄 Hợp đồng đã ký điện tử qua WebApp — Chờ Kỹ sư duyệt');
 
-        // Gửi trực tiếp từ backend Render sang Google Form Bridge
-        const formRes = await fetch('https://docs.google.com/forms/d/1XzfZQN4hBgTRpwxyk_PTh6H_0IlIQoC3FCEfCZ3xoQ8/formResponse', {
+        // Gửi trực tiếp từ backend Render sang Google Form Bridge qua safeOutboundFetch
+        const formRes = await safeOutboundFetch('https://docs.google.com/forms/d/1XzfZQN4hBgTRpwxyk_PTh6H_0IlIQoC3FCEfCZ3xoQ8/formResponse', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           },
           body: formParams.toString(),
+          timeoutMs: 10000,
         });
         formStatus = formRes.status;
       }
@@ -456,8 +517,6 @@ export async function handleAnalyticsSystemRoutes(ctx) {
             regList = JSON.parse(fs.readFileSync(regFile, 'utf8'));
             if (!Array.isArray(regList)) regList = [];
           }
-          const safePayload = { ...payload };
-          delete safePayload.skipFormRelay;
           regList.push({
             ...safePayload,
             savedAt: new Date().toISOString(),

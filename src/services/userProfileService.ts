@@ -76,6 +76,14 @@ export const EMPTY_AI_CONFIG: AIProviderConfig = {
     workerUrl: '',
     modelId: 'tencent/Hunyuan3D-2mv',
   },
+  videoAiEngine: {
+    provider: 'zhipu-cogvideox',
+    apiKey: '',
+    workerUrl: '',
+    endpointUrl: '',
+    modelId: 'cogvideox-flash',
+    durationSec: 5,
+  },
 };
 
 export const getDisconnectedChannels = (
@@ -228,12 +236,18 @@ export function getUserProfile(
         rawCfg.gemini?.apiKey === 'AIzaSyA8B2C9D10E_DEMO_KEY_OFFICIAL'
           ? ''
           : rawCfg.gemini?.apiKey || '';
-      const sanitizedAiConfig = {
+      const sanitizedAiConfig: AIProviderConfig = {
+        ...EMPTY_AI_CONFIG,
         ...rawCfg,
         gemini: {
+          ...EMPTY_AI_CONFIG.gemini,
           ...rawCfg.gemini,
           apiKey: sanitizedGeminiKey,
           model: rawCfg.gemini?.model || 'gemini-2.5-flash',
+        },
+        videoAiEngine: {
+          ...EMPTY_AI_CONFIG.videoAiEngine!,
+          ...(rawCfg.videoAiEngine || {}),
         },
       };
       const sanitizedChannels = Array.isArray(parsed.channels)
@@ -392,16 +406,13 @@ function mergeProjectsServerFirst(
 ): Project[] {
   const merged: Project[] = [];
   const seenIds = new Set<string>();
-  const seenTitles = new Set<string>();
 
   for (const p of [...serverProjects, ...localProjects]) {
     if (!p || !p.id) continue;
-    const normTitle = (p.title || '').trim().toLowerCase();
-    if (seenIds.has(p.id) || (normTitle && seenTitles.has(normTitle))) {
+    if (seenIds.has(p.id)) {
       continue;
     }
     seenIds.add(p.id);
-    if (normTitle) seenTitles.add(normTitle);
     merged.push(p);
   }
   return merged;
@@ -429,16 +440,79 @@ export async function restoreUserProfileFromServer(
         Array.isArray(serverProfile.projects) ? serverProfile.projects : [],
         Array.isArray(localProfile.projects) ? localProfile.projects : []
       );
+      const pickNonEmpty = (localVal?: string, serverVal?: string, fallback = '') =>
+        (localVal && localVal.trim()) || (serverVal && serverVal.trim()) || fallback;
+      const mergeLlmConfig = <T extends { apiKey: string; model: string; endpointUrl?: string }>(
+        baseCfg: T,
+        localCfg?: Partial<T>,
+        serverCfg?: Partial<T>
+      ): T => ({
+        ...baseCfg,
+        ...(localCfg || {}),
+        ...(serverCfg || {}),
+        apiKey: pickNonEmpty(localCfg?.apiKey, serverCfg?.apiKey, baseCfg.apiKey),
+        model: pickNonEmpty(serverCfg?.model, localCfg?.model, baseCfg.model),
+        ...(baseCfg.endpointUrl !== undefined || localCfg?.endpointUrl !== undefined || serverCfg?.endpointUrl !== undefined
+          ? { endpointUrl: pickNonEmpty(localCfg?.endpointUrl, serverCfg?.endpointUrl, baseCfg.endpointUrl || '') }
+          : {}),
+      });
+
       const mergedAiConfig: AIProviderConfig = {
+        ...EMPTY_AI_CONFIG,
         ...localProfile.aiConfig,
         ...(serverProfile.aiConfig || {}),
-        gemini: {
-          ...localProfile.aiConfig?.gemini,
-          ...(serverProfile.aiConfig?.gemini || {}),
-          apiKey:
-            localProfile.aiConfig?.gemini?.apiKey ||
-            serverProfile.aiConfig?.gemini?.apiKey ||
-            '',
+        gemini: mergeLlmConfig(EMPTY_AI_CONFIG.gemini, localProfile.aiConfig?.gemini, serverProfile.aiConfig?.gemini),
+        openai: mergeLlmConfig(
+          EMPTY_AI_CONFIG.openai || { apiKey: '', model: 'gpt-4o', endpointUrl: 'https://api.openai.com/v1' },
+          localProfile.aiConfig?.openai,
+          serverProfile.aiConfig?.openai
+        ),
+        claude: mergeLlmConfig(
+          EMPTY_AI_CONFIG.claude || { apiKey: '', model: 'claude-3-7-sonnet-20250219', endpointUrl: 'https://api.anthropic.com/v1' },
+          localProfile.aiConfig?.claude,
+          serverProfile.aiConfig?.claude
+        ),
+        deepseek: mergeLlmConfig(
+          EMPTY_AI_CONFIG.deepseek || { apiKey: '', model: 'deepseek-chat', endpointUrl: 'https://api.deepseek.com/v1' },
+          localProfile.aiConfig?.deepseek,
+          serverProfile.aiConfig?.deepseek
+        ),
+        grok: mergeLlmConfig(
+          EMPTY_AI_CONFIG.grok || { apiKey: '', model: 'grok-2', endpointUrl: 'https://api.x.ai/v1' },
+          localProfile.aiConfig?.grok,
+          serverProfile.aiConfig?.grok
+        ),
+        plugin: {
+          ...EMPTY_AI_CONFIG.plugin,
+          ...(localProfile.aiConfig?.plugin || {}),
+          ...(serverProfile.aiConfig?.plugin || {}),
+          apiToken: pickNonEmpty(localProfile.aiConfig?.plugin?.apiToken, serverProfile.aiConfig?.plugin?.apiToken),
+          endpointUrl: pickNonEmpty(
+            localProfile.aiConfig?.plugin?.endpointUrl,
+            serverProfile.aiConfig?.plugin?.endpointUrl,
+            EMPTY_AI_CONFIG.plugin.endpointUrl
+          ),
+        },
+        threeDEngine: {
+          ...EMPTY_AI_CONFIG.threeDEngine!,
+          ...(localProfile.aiConfig?.threeDEngine || {}),
+          ...(serverProfile.aiConfig?.threeDEngine || {}),
+          apiKey: pickNonEmpty(localProfile.aiConfig?.threeDEngine?.apiKey, serverProfile.aiConfig?.threeDEngine?.apiKey),
+          workerUrl: pickNonEmpty(localProfile.aiConfig?.threeDEngine?.workerUrl, serverProfile.aiConfig?.threeDEngine?.workerUrl),
+        },
+        videoAiEngine: {
+          ...EMPTY_AI_CONFIG.videoAiEngine!,
+          ...(localProfile.aiConfig?.videoAiEngine || {}),
+          ...(serverProfile.aiConfig?.videoAiEngine || {}),
+          apiKey: pickNonEmpty(localProfile.aiConfig?.videoAiEngine?.apiKey, serverProfile.aiConfig?.videoAiEngine?.apiKey),
+          workerUrl: pickNonEmpty(
+            localProfile.aiConfig?.videoAiEngine?.workerUrl,
+            serverProfile.aiConfig?.videoAiEngine?.workerUrl
+          ),
+          endpointUrl: pickNonEmpty(
+            localProfile.aiConfig?.videoAiEngine?.endpointUrl,
+            serverProfile.aiConfig?.videoAiEngine?.endpointUrl
+          ),
         },
       };
       const merged: UserProfileData = {
@@ -535,24 +609,28 @@ export function saveUserProfile(
     localStorage.setItem(storageKey, JSON.stringify(updated));
   } catch (err) {
     console.warn(`LocalStorage quota exceeded for ${codeClean}, pruning transient media cache & syncing immediately`, err);
+    const pruneTransientMedia = (p: Project): Project => ({
+      ...p,
+      customAudioUrl: p.customAudioUrl?.startsWith('data:') ? '' : p.customAudioUrl,
+      storyboard: (p.storyboard || []).map((s) => ({
+        ...s,
+        imageUrl: s.imageUrl?.startsWith('data:') ? '' : s.imageUrl,
+        customAudioUrl: s.customAudioUrl?.startsWith('data:') ? '' : s.customAudioUrl,
+        customMediaUrl: s.customMediaUrl?.startsWith('data:') ? '' : s.customMediaUrl,
+      })),
+    });
     try {
-      const prunedProjects = (updated.projects || []).map((p, idx) =>
-        idx > 5
-          ? {
-              ...p,
-              customAudioUrl: p.customAudioUrl?.startsWith('data:') ? '' : p.customAudioUrl,
-              storyboard: (p.storyboard || []).map((s) => ({
-                ...s,
-                imageUrl: s.imageUrl?.startsWith('data:') ? '' : s.imageUrl,
-                customAudioUrl: s.customAudioUrl?.startsWith('data:') ? '' : s.customAudioUrl,
-                customMediaUrl: s.customMediaUrl?.startsWith('data:') ? '' : s.customMediaUrl,
-              })),
-            }
-          : p
+      const prunedOlderProjects = (updated.projects || []).map((p, idx) =>
+        idx > 5 ? pruneTransientMedia(p) : p
       );
-      localStorage.setItem(storageKey, JSON.stringify({ ...updated, projects: prunedProjects }));
+      localStorage.setItem(storageKey, JSON.stringify({ ...updated, projects: prunedOlderProjects }));
     } catch {
-      // ignore if still full; immediate server sync preserves data
+      try {
+        const prunedAllProjects = (updated.projects || []).map(pruneTransientMedia);
+        localStorage.setItem(storageKey, JSON.stringify({ ...updated, projects: prunedAllProjects }));
+      } catch {
+        // ignore if still full; immediate server sync preserves data
+      }
     }
     void syncUserProfileToServer(codeClean, updated);
     return;

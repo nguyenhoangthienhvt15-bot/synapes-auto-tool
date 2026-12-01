@@ -444,4 +444,121 @@ describe('P0 Security & Integrity Remediation Suite', () => {
     expect(noKeyResult.providerUsed).toBe('SYNAPES Studio');
     expect(noKeyResult.engineMessage).toContain('Chưa kết nối API Key LLM');
   });
+
+  it('P0-AUDIT-CONTINUATION: Blocks Drive/Stitch IDOR, strips save-registration privilege escalation, rejects SMTP CRLF, and requires auth on AI/MCP routes', async () => {
+    const tokenA = issueServerAuthToken('P0_TEST_01');
+    const tokenB = issueServerAuthToken('P0_OTHER_02');
+    const dataDir = path.resolve(process.cwd(), 'data');
+    const driveArchivesDir = path.join(dataDir, 'drive_archives');
+    const regFile = path.join(dataDir, 'registrations.json');
+    const prevReg = fs.existsSync(regFile) ? fs.readFileSync(regFile, 'utf8') : null;
+    const testDriveId = `p0_idor_drive_${Date.now()}`;
+    const testStitchId = `p0_idor_stitch_${Date.now()}`;
+    const driveFile = path.join(driveArchivesDir, `${testDriveId}.json`);
+    const stitchFile = path.join(driveArchivesDir, `stitch_master_${testStitchId}.json`);
+
+    try {
+      // 1. Drive sync-project IDOR
+      const driveCreate = await callEndpoint(
+        port,
+        'POST',
+        '/api/drive/sync-project',
+        { project: { id: testDriveId, title: 'Owner A Drive' } },
+        { Authorization: `Bearer ${tokenA}` }
+      );
+      expect(driveCreate.status).toBe(200);
+
+      const driveOverwriteB = await callEndpoint(
+        port,
+        'POST',
+        '/api/drive/sync-project',
+        { project: { id: testDriveId, title: 'Attacker B Overwrite' } },
+        { Authorization: `Bearer ${tokenB}` }
+      );
+      expect(driveOverwriteB.status).toBe(403);
+      expect(driveOverwriteB.json?.code).toBe('FORBIDDEN_CROSS_USER');
+
+      // 2. Video stitch IDOR
+      const stitchCreate = await callEndpoint(
+        port,
+        'POST',
+        '/api/video-stitch',
+        { projectId: testStitchId, clips: [{ id: 'c1' }], totalDurationSec: 10 },
+        { Authorization: `Bearer ${tokenA}` }
+      );
+      expect(stitchCreate.status).toBe(200);
+
+      const stitchOverwriteB = await callEndpoint(
+        port,
+        'POST',
+        '/api/video-stitch',
+        { projectId: testStitchId, clips: [{ id: 'evil' }], totalDurationSec: 5 },
+        { Authorization: `Bearer ${tokenB}` }
+      );
+      expect(stitchOverwriteB.status).toBe(403);
+      expect(stitchOverwriteB.json?.code).toBe('FORBIDDEN_CROSS_USER');
+
+      // 3. save-registration strips privileged fields & blocks invalid email
+      const badEmailReg = await callEndpoint(port, 'POST', '/api/save-registration', {
+        skipFormRelay: true,
+        email: 'not-an-email',
+      });
+      expect(badEmailReg.status).toBe(400);
+
+      const privEscReg = await callEndpoint(port, 'POST', '/api/save-registration', {
+        skipFormRelay: true,
+        action: 'register_test_noop',
+        fullName: 'Attacker',
+        email: 'attacker@example.com',
+        assignedCode: 'FAKE_ADMIN_CODE',
+        assignedPassword: 'PlainPassword123',
+        isApproved: true,
+        status: 'approved',
+        isFinalDelivered: true,
+      });
+      expect(privEscReg.status).toBe(200);
+      const regList = JSON.parse(fs.readFileSync(regFile, 'utf8')) as Array<Record<string, unknown>>;
+      const lastEntry = regList[regList.length - 1];
+      expect(lastEntry.assignedCode).toBeUndefined();
+      expect(lastEntry.assignedPassword).toBeUndefined();
+      expect(lastEntry.isApproved).toBe(false);
+      expect(lastEntry.status).toBe('pending_review');
+
+      // Plaintext registrations.json login must be rejected
+      const fakeLogin = await callEndpoint(port, 'POST', '/api/auth/login', {
+        code: 'FAKE_ADMIN_CODE',
+        password: 'PlainPassword123',
+      });
+      expect(fakeLogin.status).toBe(401);
+
+      // 4. Newly guarded AI / Plugin / MCP endpoints require Bearer auth
+      const unauthEndpoints = await Promise.all([
+        callEndpoint(port, 'POST', '/api/video-deconstruct', { manualTranscript: 'test' }),
+        callEndpoint(port, 'POST', '/api/video-clone-synthesize', {}),
+        callEndpoint(port, 'POST', '/api/plugin/discover-models', { apiKey: '123' }),
+        callEndpoint(port, 'POST', '/api/mcp/verify-worker', { serverId: 'node', command: 'node' }),
+      ]);
+      for (const r of unauthEndpoints) {
+        expect(r.status).toBe(401);
+      }
+
+      // 5. SMTP recipient CRLF / header injection guard
+      const { sendSmtpDaemonEmail } = await import('../server/incidentReporter.mjs');
+      const crlfMail = await sendSmtpDaemonEmail('Alert\r\nBcc: evil@attacker.com', 'Body', 'victim@example.com>\r\nRCPT TO:<evil@attacker.com');
+      expect(crlfMail.success).toBe(false);
+
+      // 6. No Gemini ?key= query string leaks in backend or frontend services
+      const backendSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/studioBackendEngine.mjs'), 'utf8');
+      const scriptGenSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/aiScriptGeneratorService.ts'), 'utf8');
+      const deconstructSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/videoDeconstructService.ts'), 'utf8');
+      expect(backendSrc).not.toMatch(/generateContent\?key=/);
+      expect(scriptGenSrc).not.toMatch(/generateContent\?key=/);
+      expect(deconstructSrc).not.toMatch(/generateContent\?key=/);
+    } finally {
+      if (fs.existsSync(driveFile)) fs.unlinkSync(driveFile);
+      if (fs.existsSync(stitchFile)) fs.unlinkSync(stitchFile);
+      if (prevReg !== null) fs.writeFileSync(regFile, prevReg, 'utf8');
+      else if (fs.existsSync(regFile)) fs.unlinkSync(regFile);
+    }
+  });
 });

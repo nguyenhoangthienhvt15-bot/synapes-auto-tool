@@ -891,16 +891,60 @@ export async function dispatchByok3DReconstructionServer({
   const timer = setTimeout(() => controller.abort(), 30000);
   try {
     const authHeader = provider === 'fal-ai' ? `Key ${apiKey}` : `Bearer ${apiKey}`;
+    let tripoPayload = null;
+    if (provider === 'tripo3d-api') {
+      const uploadedTokens = [];
+      for (let i = 0; i < parsedImages.length; i++) {
+        const img = parsedImages[i];
+        const form = new FormData();
+        const bin = Buffer.from(img.base64, 'base64');
+        form.append('file', new Blob([bin], { type: img.mimeType || 'image/png' }), `${img.slot || `view_${i}`}.png`);
+        const upRes = await safeOutboundFetch('https://api.tripo3d.ai/v2/openapi/upload', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}` },
+          body: form,
+          timeoutMs: 25000,
+          signal: controller.signal,
+        });
+        const upJson = await upRes.json().catch(() => ({}));
+        const fileToken = String(upJson?.data?.image_token || upJson?.image_token || '').trim();
+        if (!upRes.ok || !fileToken) {
+          clearTimeout(timer);
+          return {
+            httpStatus: upRes.status >= 400 ? upRes.status : 502,
+            payload: {
+              success: false,
+              code: 'TRIPO3D_UPLOAD_FAILED',
+              error: `Tripo3D upload ảnh góc ${img.slot} thất bại (HTTP ${upRes.status}).`,
+              sourceImageHashes,
+              geometryConfidencePct,
+              recommendedEngine,
+              qcReport: fullQcReport,
+            },
+          };
+        }
+        uploadedTokens.push({ type: 'png', file_token: fileToken });
+      }
+      tripoPayload =
+        uploadedTokens.length > 1
+          ? {
+              type: 'multiview_to_model',
+              model_version: modelId || 'v2.5-20250123',
+              files: uploadedTokens,
+            }
+          : {
+              type: 'image_to_model',
+              model_version: modelId || 'v2.5-20250123',
+              file: uploadedTokens[0],
+            };
+    }
+
     const bodyPayload =
       provider === 'fal-ai'
         ? { input: { image_urls: parsedImages.map((img) => img.dataUrl) } }
         : provider === 'meshy-api'
           ? { image_urls: parsedImages.map((img) => img.dataUrl), topology: 'triangle', target_polycount: styleMeta.targetPolyCount }
-          : {
-              type: parsedImages.length > 1 ? 'multiview_to_model' : 'image_to_model',
-              model_version: modelId || 'v2.5-20250123',
-              files: parsedImages.map((img) => ({ type: 'png', file_token: img.sha256 })),
-            };
+          : tripoPayload;
 
     const apiRes = await safeOutboundFetch(upstreamUrl, {
       method: 'POST',

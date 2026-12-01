@@ -119,10 +119,18 @@ describe('Kiểm định Audit 25/11/2026: Traffic 180p, BYOK URL, Giọng Nam/N
     expect(data.recommendedVoiceId).toBe('vi-sg-male-1');
   });
 
-  it('6. Backend /api/plugin/discover-models từ chối key rỗng/ngắn và không bịa danh sách Kling giả', async () => {
-    const res = await fetch(`http://127.0.0.1:${port}/api/plugin/discover-models`, {
+  it('6. Backend /api/plugin/discover-models chặn unauthenticated (401), từ chối key rỗng/ngắn và không bịa danh sách Kling giả', async () => {
+    const unauthRes = await fetch(`http://127.0.0.1:${port}/api/plugin/discover-models`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey: 'abc', endpoint: '' }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const token = issueServerAuthToken('TEST_PLUGIN_DISC');
+    const res = await fetch(`http://127.0.0.1:${port}/api/plugin/discover-models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ apiKey: 'abc', endpoint: '' }),
     });
     expect(res.status).toBe(400);

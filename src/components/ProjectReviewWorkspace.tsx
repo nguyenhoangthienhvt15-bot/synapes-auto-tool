@@ -1,6 +1,7 @@
 import React, { useState, useRef, Suspense } from 'react';
-import { Project, StoryboardScene, VoiceLanguage } from '../types';
+import { AIProviderConfig, Project, StoryboardScene, VoiceLanguage } from '../types';
 import { AiCinemaPlayer } from './AiCinemaPlayer';
+import { VideoAiSceneStudioPanel } from './VideoAiSceneStudioPanel';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 import {
   normalizeBgmVolumeRatio,
@@ -30,6 +31,7 @@ import {
 
 interface ProjectReviewWorkspaceProps {
   project: Project;
+  aiConfig?: AIProviderConfig;
   onUpdateProject: (updated: Project) => void;
   onOpenStitcherStudio: (project: Project) => void;
   onBackToList?: () => void;
@@ -39,6 +41,7 @@ interface ProjectReviewWorkspaceProps {
 
 export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
   project,
+  aiConfig,
   onUpdateProject,
   onOpenStitcherStudio,
   onBackToList,
@@ -750,6 +753,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
             {/* Real-Time 60fps AI Cinema Video Engine & NLE Editing Sequencer */}
             <AiCinemaPlayer
+              key={project.id}
               project={project}
               aspectRatio={aspectRatio}
               showSocialMockup={showSocialMockup}
@@ -1052,7 +1056,16 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
             {/* TAB 1: STORYBOARD */}
             {activeTab === 'storyboard' && (
-              <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+              <div className="space-y-2.5">
+                <VideoAiSceneStudioPanel
+                  project={project}
+                  aiConfig={aiConfig}
+                  onUpdateProject={onUpdateProject}
+                  onOpenAiSettings={
+                    onNavigateView ? () => onNavigateView('ai-engine') : undefined
+                  }
+                />
+                <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
                 <div className="p-2.5 bg-zinc-50 rounded-lg border border-black/[0.04] text-[11px] text-zinc-500 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <button
@@ -1363,6 +1376,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                     </div>
                   );
                 })}
+                </div>
               </div>
             )}
 

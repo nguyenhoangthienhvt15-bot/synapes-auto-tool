@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { Lipsync, VISEMES } from 'wawa-lipsync';
+import { disposeDragonfly3dStage } from './dragonflyStage3d';
 
 /**
  * Thực thi thực tế thư viện GitHub `mrdoob/three.js` (WebGL2 3D Engine),
@@ -126,6 +127,93 @@ interface ThreeRigHandles {
 
 let cachedRig: ThreeRigHandles | null = null;
 
+function disposeThreeObjectTree(root: THREE.Object3D | null | undefined): void {
+  if (!root) return;
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry) {
+      mesh.geometry.dispose();
+    }
+    const mat = mesh.material;
+    if (Array.isArray(mat)) {
+      mat.forEach((m) => {
+        const std = m as THREE.MeshStandardMaterial;
+        std.map?.dispose?.();
+        std.normalMap?.dispose?.();
+        std.roughnessMap?.dispose?.();
+        m.dispose();
+      });
+    } else if (mat) {
+      const std = mat as THREE.MeshStandardMaterial;
+      std.map?.dispose?.();
+      std.normalMap?.dispose?.();
+      std.roughnessMap?.dispose?.();
+      mat.dispose();
+    }
+  });
+}
+
+function disposeRendererAndScene(
+  rig: { renderer: THREE.WebGLRenderer; scene: THREE.Scene } | null
+): void {
+  if (!rig) return;
+  try {
+    disposeThreeObjectTree(rig.scene);
+    rig.renderer.dispose();
+    rig.renderer.forceContextLoss?.();
+  } catch {
+    // ignore WebGL context loss teardown errors
+  }
+}
+
+type StageRigKey = 'base' | 'countryside' | 'motherDuck' | 'zodiac12';
+
+function disposeInactive3dStageRigs(activeKey: StageRigKey): void {
+  disposeDragonfly3dStage();
+  if (activeKey !== 'base' && cachedRig) {
+    disposeRendererAndScene(cachedRig);
+    cachedRig = null;
+  }
+  if (activeKey !== 'countryside' && cachedCountrysideRig) {
+    disposeRendererAndScene(cachedCountrysideRig);
+    cachedCountrysideRig = null;
+  }
+  if (activeKey !== 'motherDuck' && cachedMotherDuckRig) {
+    disposeRendererAndScene(cachedMotherDuckRig);
+    cachedMotherDuckRig = null;
+  }
+  if (activeKey !== 'zodiac12' && cachedZodiac12Rig) {
+    cachedZodiac12Rig.textures.forEach((t) => t?.dispose?.());
+    disposeRendererAndScene(cachedZodiac12Rig);
+    cachedZodiac12Rig = null;
+  }
+}
+
+export function disposeAll3dStageRenderers(): void {
+  disposeDragonfly3dStage();
+  if (cachedRig) {
+    disposeRendererAndScene(cachedRig);
+    cachedRig = null;
+  }
+  if (cachedCountrysideRig) {
+    disposeRendererAndScene(cachedCountrysideRig);
+    cachedCountrysideRig = null;
+  }
+  if (cachedMotherDuckRig) {
+    disposeRendererAndScene(cachedMotherDuckRig);
+    cachedMotherDuckRig = null;
+  }
+  if (cachedZodiac12Rig) {
+    cachedZodiac12Rig.textures.forEach((t) => t?.dispose?.());
+    disposeRendererAndScene(cachedZodiac12Rig);
+    cachedZodiac12Rig = null;
+  }
+  for (const avatar of loadedGltfAvatarCache.values()) {
+    disposeThreeObjectTree(avatar);
+  }
+  loadedGltfAvatarCache.clear();
+}
+
 function createOffscreenCanvas(w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas');
   c.width = w;
@@ -137,6 +225,7 @@ function getOrCreateThreeRig(width: number, height: number): ThreeRigHandles | n
   if (typeof document === 'undefined') return null;
 
   if (!cachedRig) {
+    disposeInactive3dStageRigs('base');
     try {
       const canvas = createOffscreenCanvas(width, height);
       const renderer = new THREE.WebGLRenderer({
@@ -773,6 +862,7 @@ function createExpressiveEyes(
 function getOrCreateCountrysideRig(width: number, height: number): CountrysideRigHandles | null {
   if (typeof document === 'undefined') return null;
   if (!cachedCountrysideRig) {
+    disposeInactive3dStageRigs('countryside');
     try {
       const canvas = createOffscreenCanvas(width, height);
       const renderer = new THREE.WebGLRenderer({
@@ -1637,6 +1727,7 @@ function buildDucklingActor(withFlowerHat = false): DucklingHandle {
 function getOrCreateMotherDuckRig(width: number, height: number): MotherDuckRigHandles | null {
   if (typeof document === 'undefined') return null;
   if (!cachedMotherDuckRig) {
+    disposeInactive3dStageRigs('motherDuck');
     try {
       const canvas = createOffscreenCanvas(width, height);
       const renderer = new THREE.WebGLRenderer({
@@ -2721,6 +2812,7 @@ function createPetalTexture(isApricotGold: boolean): THREE.CanvasTexture | null 
 function getOrCreateZodiac12Rig(width: number, height: number): Zodiac12RigHandles | null {
   if (typeof document === 'undefined') return null;
   if (!cachedZodiac12Rig) {
+    disposeInactive3dStageRigs('zodiac12');
     try {
       const canvas = createOffscreenCanvas(width, height);
       const renderer = new THREE.WebGLRenderer({
@@ -3109,4 +3201,4 @@ export function renderZodiac12Pixar3dStageToCanvas(
   return true;
 }
 
-export { renderDragonflyRainSong3dStageToCanvas } from './dragonflyStage3d';
+export { renderDragonflyRainSong3dStageToCanvas, disposeDragonfly3dStage } from './dragonflyStage3d';

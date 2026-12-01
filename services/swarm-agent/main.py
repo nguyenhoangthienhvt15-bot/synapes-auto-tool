@@ -1,9 +1,13 @@
+import asyncio
+import json
 import os
-from typing import List, Optional
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Synapes Swarm Agent Orchestrator", version="7.0.0")
+app = FastAPI(title="Synapes Swarm Agent Orchestrator", version="7.1.0")
 
 
 class WritersRoomRequest(BaseModel):
@@ -16,6 +20,48 @@ class WritersRoomRequest(BaseModel):
 class WhisperAlignRequest(BaseModel):
     narration_text: str
     total_duration_sec: float = 12.0
+
+
+def _call_litellm_writers_room(
+    base_url: str, topic: str, flow_id: str, duration_sec: int
+) -> Optional[Dict[str, Any]]:
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    scene_count = 5 if duration_sec >= 90 else 4
+    per_scene = max(4, round(duration_sec / scene_count))
+    system_prompt = (
+        "You are the Synapes 4-Agent Writers Room (Story Architect, Cinematographer, Critic, Foley). "
+        "Return strict JSON: {\"rubricCriticScore\": <int 0-100>, \"scenes\": [{\"sceneIndex\": <int>, "
+        "\"beat\": <str>, \"durationSec\": <int>, \"cameraDirective\": <str>, \"narration\": <str>, \"foleyCue\": <str>}]}"
+    )
+    user_prompt = (
+        f"Topic: {topic}\nFlow: {flow_id}\nTotalDurationSec: {duration_sec}\n"
+        f"Create {scene_count} scenes (~{per_scene}s each) with concrete narration and camera cues."
+    )
+    payload = json.dumps(
+        {
+            "model": os.getenv("LITELLM_WRITERS_MODEL", "writers-room-architect"),
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.4,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8")
+    data = json.loads(raw)
+    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    parsed = json.loads(content) if content else None
+    if isinstance(parsed, dict) and isinstance(parsed.get("scenes"), list) and len(parsed["scenes"]) > 0:
+        return parsed
+    return None
 
 
 @app.get("/health")
@@ -34,13 +80,27 @@ async def orchestrate_writers_room(req: WritersRoomRequest):
     if not clean_topic:
         raise HTTPException(status_code=400, detail="Topic must not be empty.")
 
-    scene_count = 5 if req.duration_sec >= 90 else 4
-    per_scene = max(4, round(req.duration_sec / scene_count))
-    beats = ["Hook", "Setup", "Escalation", "Climax", "Resolution"][:scene_count]
+    litellm_url = os.getenv("LITELLM_BASE_URL", "").strip()
+    llm_result: Optional[Dict[str, Any]] = None
+    mode = "deterministic_fallback"
+    if litellm_url:
+        try:
+            llm_result = await asyncio.to_thread(
+                _call_litellm_writers_room, litellm_url, clean_topic, req.flow_id, req.duration_sec
+            )
+            if llm_result:
+                mode = "litellm_live"
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            llm_result = None
 
-    scenes = []
-    for idx, beat in enumerate(beats, start=1):
-        scenes.append(
+    if llm_result:
+        scenes = llm_result["scenes"]
+        rubric_score = int(llm_result.get("rubricCriticScore", 90))
+    else:
+        scene_count = 5 if req.duration_sec >= 90 else 4
+        per_scene = max(4, round(req.duration_sec / scene_count))
+        beats = ["Hook", "Setup", "Escalation", "Climax", "Resolution"][:scene_count]
+        scenes = [
             {
                 "sceneIndex": idx,
                 "beat": beat,
@@ -49,7 +109,9 @@ async def orchestrate_writers_room(req: WritersRoomRequest):
                 "narration": f"[{beat}] Scene {idx} for topic: {clean_topic}",
                 "foleyCue": f"beat-sync-bar-{idx}",
             }
-        )
+            for idx, beat in enumerate(beats, start=1)
+        ]
+        rubric_score = 0
 
     ffmpeg_mux_cmd = [
         "ffmpeg",
@@ -74,7 +136,8 @@ async def orchestrate_writers_room(req: WritersRoomRequest):
     return {
         "topic": clean_topic,
         "flowId": req.flow_id,
-        "rubricCriticScore": 92,
+        "mode": mode,
+        "rubricCriticScore": rubric_score,
         "scenes": scenes,
         "ffmpegMuxCommand": ffmpeg_mux_cmd,
         "comfyWorkerUrl": req.comfyui_worker_url or os.getenv("COMFYUI_WORKER_URL", ""),

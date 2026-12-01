@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { McpVideoServer } from '../types';
+import { getAuthHeaders } from '../services/userProfileService';
 import {
   Cpu, Terminal, Copy, Check, Sparkles,
   Search, RefreshCw, CheckCircle2,
@@ -83,7 +84,8 @@ export const McpVideoToolsHub: React.FC<McpVideoToolsHubProps> = ({
     try {
       const res = await fetch('/api/mcp/verify-worker', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
         body: JSON.stringify({
           serverId: server.id,
           command: server.sampleConfig?.command || '',

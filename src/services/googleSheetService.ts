@@ -96,6 +96,17 @@ export function extractPasswordHash(raw: string | undefined | null): string | nu
   return m ? m[0].toUpperCase() : null;
 }
 
+export function isPlaceholderCredential(raw: string | undefined | null): boolean {
+  const clean = String(raw || '').trim().toUpperCase();
+  if (!clean) return true;
+  return (
+    clean === '(CHỜ BÀN GIAO)' ||
+    clean === '(CHƯA CẤP)' ||
+    clean === '(CHỜ DUYỆT)' ||
+    clean === 'CHỜ BÀN GIAO'
+  );
+}
+
 export function isPasswordMaskedOrHashed(raw: string | undefined | null): boolean {
   if (!raw) return false;
   const s = String(raw);
@@ -153,13 +164,15 @@ export function formatDobToDDMMYYYY(dob: string): string {
 }
 
 /**
- * Sinh mã Code khách hàng chuẩn theo quy tắc: SNP_[6 số YYMMDD + 4 số ngày tháng sinh DDMM]
+ * Sinh mã Code khách hàng chuẩn theo múi giờ GMT+7 (đồng bộ 100% với Apps Script Code.js):
+ * SNP_[6 số YYMMDD theo GMT+7 + 4 số ngày tháng sinh DDMM]
  */
-export function generateUserCode(dob: string): string {
-  const now = new Date();
-  const yy = now.getFullYear().toString().slice(-2);
-  const mm = (now.getMonth() + 1).toString().padStart(2, '0');
-  const dd = now.getDate().toString().padStart(2, '0');
+export function generateUserCode(dob: string, referenceNow?: Date): string {
+  const baseMs = referenceNow ? referenceNow.getTime() : Date.now();
+  const gmt7 = new Date(baseMs + 7 * 3600 * 1000);
+  const yy = String(gmt7.getUTCFullYear()).slice(-2);
+  const mm = String(gmt7.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(gmt7.getUTCDate()).padStart(2, '0');
   const yymmdd = `${yy}${mm}${dd}`;
 
   let ddmm = `${dd}${mm}`;
@@ -185,7 +198,7 @@ export function generateUserCode(dob: string): string {
 }
 
 /**
- * Sinh mật khẩu ngẫu nhiên theo quy tắc: SNP_[3 chữ số + 3 chữ cái ngẫu nhiên]
+ * Sinh mật khẩu ngẫu nhiên chuẩn bảo mật nâng cao: SNP_[4 chữ số + 4 chữ cái CSPRNG]
  */
 export function generateUserPassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -195,15 +208,15 @@ export function generateUserPassword(): string {
     ? (globalThis as { crypto?: Crypto }).crypto
     : undefined;
   if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
-    const arr = new Uint32Array(4);
+    const arr = new Uint32Array(5);
     cryptoApi.getRandomValues(arr);
-    randomDigits = 100 + (arr[0] % 900);
-    for (let i = 0; i < 3; i++) {
+    randomDigits = 1000 + (arr[0] % 9000);
+    for (let i = 0; i < 4; i++) {
       letters += chars.charAt(arr[i + 1] % chars.length);
     }
   } else {
-    randomDigits = Math.floor(100 + Math.random() * 900);
-    for (let i = 0; i < 3; i++) {
+    randomDigits = Math.floor(1000 + Math.random() * 9000);
+    for (let i = 0; i < 4; i++) {
       letters += chars.charAt(Math.floor(Math.random() * chars.length));
     }
   }
@@ -738,6 +751,32 @@ export async function sendForgotPasswordViaSheet(params: {
  * - Stage 2 (Duyệt Bàn Giao Lần 2):
  *   + Dành cho Hợp đồng đặt cọc: Cấp mã code + mật khẩu, đánh dấu isFinalDelivered = true.
  */
+function allocateUniqueApprovedCode(
+  baseCode: string,
+  selfId: string | undefined,
+  localList: UserRegistrationData[]
+): string {
+  const cachedSheetRows = getCachedSheetRows() || [];
+  const isCodeTaken = (candidate: string): boolean => {
+    const up = candidate.trim().toUpperCase();
+    const takenLocal = localList.some(
+      (other) => other.id !== selfId && other.assignedCode && other.assignedCode.trim().toUpperCase() === up
+    );
+    if (takenLocal) return true;
+    return cachedSheetRows.some(
+      (row) => row.code && !isPlaceholderCredential(row.code) && row.code.trim().toUpperCase() === up
+    );
+  };
+
+  let code = baseCode;
+  let suffix = 2;
+  while (isCodeTaken(code)) {
+    code = `${baseCode}_${suffix}`;
+    suffix++;
+  }
+  return code;
+}
+
 export function approveStoredRegistration(id: string, stage: 1 | 2 = 1): {
   success: boolean;
   code?: string;
@@ -786,21 +825,15 @@ export function approveStoredRegistration(id: string, stage: 1 | 2 = 1): {
 
         return { success: true, registration: item };
       } else {
-        const baseCode = item.assignedCode || generateUserCode(item.dob);
-        let code = baseCode;
-        let suffix = 2;
-        while (
-          list.some(
-            (other) =>
-              other.id !== item.id &&
-              other.assignedCode &&
-              other.assignedCode.toUpperCase() === code.toUpperCase()
-          )
-        ) {
-          code = `${baseCode}_${suffix}`;
-          suffix++;
-        }
-        const password = item.assignedPassword || generateUserPassword();
+        const baseCode =
+          item.assignedCode && !isPlaceholderCredential(item.assignedCode)
+            ? item.assignedCode.trim().toUpperCase()
+            : generateUserCode(item.dob);
+        const code = allocateUniqueApprovedCode(baseCode, item.id, list);
+        const password =
+          item.assignedPassword && !isPlaceholderCredential(item.assignedPassword)
+            ? item.assignedPassword
+            : generateUserPassword();
 
         item.isApproved = true;
         item.isFinalDelivered = true;
@@ -840,21 +873,15 @@ export function approveStoredRegistration(id: string, stage: 1 | 2 = 1): {
         buyerSignature: item.signatureImage || '',
       };
 
-      const baseCode = item.assignedCode || generateUserCode(item.dob);
-      let code = baseCode;
-      let suffix = 2;
-      while (
-        list.some(
-          (other) =>
-            other.id !== item.id &&
-            other.assignedCode &&
-            other.assignedCode.toUpperCase() === code.toUpperCase()
-        )
-      ) {
-        code = `${baseCode}_${suffix}`;
-        suffix++;
-      }
-      const password = item.assignedPassword || generateUserPassword();
+      const baseCode =
+        item.assignedCode && !isPlaceholderCredential(item.assignedCode)
+          ? item.assignedCode.trim().toUpperCase()
+          : generateUserCode(item.dob);
+      const code = allocateUniqueApprovedCode(baseCode, item.id, list);
+      const password =
+        item.assignedPassword && !isPlaceholderCredential(item.assignedPassword)
+          ? item.assignedPassword
+          : generateUserPassword();
 
       item.isApproved = true;
       item.isFinalDelivered = true;
@@ -1537,12 +1564,13 @@ export function parseUsersSheetGvizResponse(response: GvizResponse | null | unde
       deliveryDays = parseInt((cellVals[13] || '').replace(/[^0-9]/g, '')) || 0;
 
       const rawApproved = r.c[14]?.v;
+      const cell15Code = (cellVals[15] || '').toUpperCase();
       isApproved =
         rawApproved === true ||
         String(rawApproved).toUpperCase() === 'TRUE' ||
-        Boolean(cellVals[15] && cellVals[15].startsWith('SNP_'));
-      assignedCode = (cellVals[15] || '').toUpperCase();
-      assignedPassword = cellVals[16] || '';
+        (!isPlaceholderCredential(cell15Code) && cell15Code.startsWith('SNP_'));
+      assignedCode = isPlaceholderCredential(cell15Code) ? '' : cell15Code;
+      assignedPassword = isPlaceholderCredential(cellVals[16]) ? '' : (cellVals[16] || '');
 
       const rawFinalDelivered = r.c[17]?.v;
       isFinalDelivered =
@@ -1561,12 +1589,13 @@ export function parseUsersSheetGvizResponse(response: GvizResponse | null | unde
       address = cellVals[7] || '';
 
       const rawApproved = r.c[8]?.v;
+      const cell9Code = (cellVals[9] || '').toUpperCase();
       isApproved =
         rawApproved === true ||
         String(rawApproved).toUpperCase() === 'TRUE' ||
-        Boolean(cellVals[9] && cellVals[9].startsWith('SNP_'));
-      assignedCode = (cellVals[9] || '').toUpperCase();
-      assignedPassword = cellVals[10] || '';
+        (!isPlaceholderCredential(cell9Code) && cell9Code.startsWith('SNP_'));
+      assignedCode = isPlaceholderCredential(cell9Code) ? '' : cell9Code;
+      assignedPassword = isPlaceholderCredential(cellVals[10]) ? '' : (cellVals[10] || '');
       emailStatus = cellVals[11] || '';
       notes = cellVals[12] || '';
     }
@@ -1603,7 +1632,12 @@ export function parseUsersSheetGvizResponse(response: GvizResponse | null | unde
 
     registrations.push(regItem);
 
-    if (assignedCode && assignedPassword) {
+    if (
+      assignedCode &&
+      assignedPassword &&
+      !isPlaceholderCredential(assignedCode) &&
+      !isPlaceholderCredential(assignedPassword)
+    ) {
       const combinedStatus = `${assignedPassword} ${emailStatus} ${notes}`.toLowerCase();
       const hasPassHash = isPasswordMaskedOrHashed(assignedPassword);
       const isTempReset =
@@ -1730,7 +1764,7 @@ export function parseGvizResponse(response: GvizResponse | null | undefined): En
       }
     }
 
-    if (!code) continue;
+    if (!code || isPlaceholderCredential(code)) continue;
 
     let registeredGmail = '';
     for (let i = 0; i < cellVals.length; i++) {
@@ -1748,16 +1782,18 @@ export function parseGvizResponse(response: GvizResponse | null | undefined): En
     }
 
     let currentTempPassword = '';
-    if (cellVals[4] && cellVals[4] !== '') {
+    if (cellVals[4] && cellVals[4] !== '' && !isPlaceholderCredential(cellVals[4])) {
       currentTempPassword = cellVals[4];
-    } else if (codeIndex === 0 && cellVals[3] && !cellVals[3].includes('@')) {
+    } else if (codeIndex === 0 && cellVals[3] && !cellVals[3].includes('@') && !isPlaceholderCredential(cellVals[3])) {
       currentTempPassword = cellVals[3];
     } else {
-      for (let i = 0; i < cellVals.length; i++) {
+      for (let i = 3; i < cellVals.length; i++) {
         if (
           i !== codeIndex &&
           cellVals[i] &&
           !cellVals[i].includes('@') &&
+          !/\d{2}\/\d{2}\/\d{4}/.test(cellVals[i]) &&
+          !isPlaceholderCredential(cellVals[i]) &&
           cellVals[i] !== clientName &&
           cellVals[i].length >= 4 &&
           cellVals[i].length <= 120

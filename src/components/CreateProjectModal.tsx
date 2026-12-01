@@ -198,7 +198,11 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16' | '4:5'>('16:9');
   const [selectedPlatformFormat, setSelectedPlatformFormat] =
     useState<SocialPlatformFormatId>('youtube-long-16-9');
-  const [allSkills, setAllSkills] = useState<Skill[]>(initialSkills);
+  const [customSkills, setCustomSkills] = useState<Skill[]>([]);
+  const allSkills = [
+    ...customSkills,
+    ...initialSkills.filter((s) => !customSkills.some((c) => c.id === s.id)),
+  ];
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [hoveredSkill, setHoveredSkill] = useState<Skill | null>(null);
   const [promptText, setPromptText] = useState('');
@@ -297,13 +301,6 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [customSkillPrompt, setCustomSkillPrompt] = useState('');
   const [skillDesignError, setSkillDesignError] = useState<string | null>(null);
 
-  // Đồng bộ danh sách skills nếu props thay đổi
-  const [prevInitialSkills, setPrevInitialSkills] = useState(initialSkills);
-  if (initialSkills !== prevInitialSkills) {
-    setPrevInitialSkills(initialSkills);
-    setAllSkills(initialSkills);
-  }
-
   // AI Provider & Models Selection state
   const [selectedProvider, setSelectedProvider] = useState<AIProviderId>(() => {
     if (aiConfig.activeProvider && isProviderKeyConfigured(aiConfig.activeProvider, aiConfig)) {
@@ -327,19 +324,46 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     }
     return 'kling';
   });
-  const [inlinePluginToken, setInlinePluginToken] = useState<string>(
-    () => aiConfig.plugin?.apiToken || ''
-  );
+  const [inlinePluginToken, setInlinePluginToken] = useState<string | null>(null);
+  const displayPluginToken = inlinePluginToken ?? aiConfig.plugin?.apiToken ?? '';
+  const [inlineCustomPluginUrl, setInlineCustomPluginUrl] = useState<string>(() => {
+    const u = String(aiConfig.plugin?.endpointUrl || '').trim();
+    return u && !u.includes('your-custom-api.com') && !u.includes('your-comfyui-worker.trycloudflare.com')
+      ? u
+      : '';
+  });
   const activePluginPreset =
     PLUGIN_PRESETS.find((p) => p.id === selectedPluginTool) || PLUGIN_PRESETS[0];
-  const effectivePluginToken = (aiConfig.plugin?.apiToken || inlinePluginToken || '').trim();
+  const effectivePluginToken = displayPluginToken.trim();
+  const savedEndpointMatchesTool = Boolean(
+    aiConfig.plugin?.endpointUrl &&
+      detectPluginBrand(aiConfig.plugin.endpointUrl) === selectedPluginTool
+  );
   const effectivePluginEndpoint = (
-    (selectedPluginTool === 'custom'
-      ? aiConfig.plugin?.endpointUrl
-      : activePluginPreset?.endpointUrl || aiConfig.plugin?.endpointUrl) || ''
+    selectedPluginTool === 'custom' || selectedPluginTool === 'comfyui-kaggle-gpu'
+      ? inlineCustomPluginUrl || (savedEndpointMatchesTool ? aiConfig.plugin?.endpointUrl : '') || ''
+      : activePluginPreset?.endpointUrl || aiConfig.plugin?.endpointUrl || ''
   ).trim();
+  const hasSavedVideoAiCred =
+    aiConfig.videoAiEngine?.provider === 'comfyui-kaggle-gpu'
+      ? /^https:\/\//i.test(String(aiConfig.videoAiEngine?.workerUrl || '').trim())
+      : String(aiConfig.videoAiEngine?.apiKey || '').trim().length >= 8;
+  const isCustomWebhookReady =
+    selectedPluginTool === 'custom' &&
+    /^https:\/\//i.test(effectivePluginEndpoint) &&
+    !effectivePluginEndpoint.includes('your-custom-api.com');
+  const isComfyWorkerReady =
+    selectedPluginTool === 'comfyui-kaggle-gpu' &&
+    /^https:\/\//i.test(effectivePluginEndpoint) &&
+    !effectivePluginEndpoint.includes('your-comfyui-worker.trycloudflare.com');
+  const isCustomOrComfyUrlValid = isCustomWebhookReady || isComfyWorkerReady;
   const isPluginConnected =
-    effectivePluginToken.length > 5 && effectivePluginEndpoint.length > 0;
+    (effectivePluginToken.length > 5 &&
+      /^https:\/\//i.test(effectivePluginEndpoint) &&
+      !effectivePluginEndpoint.includes('your-custom-api.com') &&
+      !effectivePluginEndpoint.includes('your-comfyui-worker.trycloudflare.com')) ||
+    isCustomOrComfyUrlValid ||
+    hasSavedVideoAiCred;
   const hasActiveLlmKey = getProviderApiKey(selectedProvider, aiConfig).trim().length > 5;
   const has3DByokConfig =
     aiConfig.threeDEngine?.provider === 'comfyui-kaggle-worker'
@@ -361,19 +385,16 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [isScanningPluginModels, setIsScanningPluginModels] = useState(false);
   const [pluginStatusMessage, setPluginStatusMessage] = useState<string | null>(null);
 
-  const [prevPluginToken, setPrevPluginToken] = useState(aiConfig.plugin?.apiToken);
-  if (aiConfig.plugin?.apiToken !== prevPluginToken) {
-    setPrevPluginToken(aiConfig.plugin?.apiToken);
-    if (aiConfig.plugin?.apiToken && aiConfig.plugin.apiToken !== inlinePluginToken) {
-      setInlinePluginToken(aiConfig.plugin.apiToken);
-    }
-  }
-
   const handleScanPluginModels = async (tokenOverride?: string, endpointOverride?: string) => {
     const tokenToUse = (tokenOverride ?? effectivePluginToken).trim();
     const endpointToUse = (endpointOverride ?? effectivePluginEndpoint).trim();
-    if (tokenToUse.length <= 5 || !endpointToUse) {
-      setPluginStatusMessage('Vui lòng nhập Token Plugin và Endpoint hợp lệ trước khi quét Model.');
+    const hasCustomEndpoint =
+      (selectedPluginTool === 'custom' || selectedPluginTool === 'comfyui-kaggle-gpu') &&
+      /^https:\/\//i.test(endpointToUse) &&
+      !endpointToUse.includes('your-custom-api.com') &&
+      !endpointToUse.includes('your-comfyui-worker.trycloudflare.com');
+    if ((tokenToUse.length <= 5 && !hasCustomEndpoint) || !endpointToUse) {
+      setPluginStatusMessage('Vui lòng nhập Token Plugin hoặc HTTPS Plugin URL hợp lệ trước khi kiểm tra.');
       return;
     }
     setIsScanningPluginModels(true);
@@ -440,9 +461,11 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [suggestedScript, setSuggestedScript] = useState<GeneratedScriptResult | null>(null);
   const [previewScenes, setPreviewScenes] = useState<StoryboardScene[]>([]);
 
-  const [modelsList, setModelsList] = useState<DiscoveredModel[]>(() => {
-    return getProviderModels(selectedProvider, aiConfig);
-  });
+  const [scannedModelsByProvider, setScannedModelsByProvider] = useState<
+    Partial<Record<AIProviderId, DiscoveredModel[]>>
+  >({});
+  const modelsList =
+    scannedModelsByProvider[selectedProvider] || getProviderModels(selectedProvider, aiConfig);
 
   const getProvCfg = (cfg: AIProviderConfig, pid: AIProviderId): { apiKey?: string; model?: string; endpointUrl?: string } => {
     const entry = cfg[pid as keyof AIProviderConfig];
@@ -578,26 +601,6 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [generationStep, setGenerationStep] = useState('');
   const [generationPercent, setGenerationPercent] = useState(12);
 
-  // Đồng bộ danh sách Models khi người dùng chọn đổi nhà cung cấp
-  const [prevProvSync, setPrevProvSync] = useState({ selectedProvider, aiConfig });
-  if (selectedProvider !== prevProvSync.selectedProvider || aiConfig !== prevProvSync.aiConfig) {
-    setPrevProvSync({ selectedProvider, aiConfig });
-    const list = getProviderModels(selectedProvider, aiConfig);
-    setModelsList(list);
-    setScanMessage(null);
-    setKeyErrorNotice(null);
-
-    const provConfig = getProvCfg(aiConfig, selectedProvider);
-    const defaultMod = provConfig.model;
-    if (defaultMod && list.some((m) => m.id === defaultMod)) {
-      setSelectedModel(defaultMod);
-    } else if (list.length > 0) {
-      setSelectedModel(list[0].id);
-    } else {
-      setSelectedModel(PROVIDERS.find((p) => p.id === selectedProvider)?.defaultModel || '');
-    }
-  }
-
   // Quét đọc trực tiếp các Model khả dụng từ API Key
   const handleRefreshModelsFromKey = async () => {
     const key = getProviderApiKey(selectedProvider, aiConfig);
@@ -615,7 +618,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       const endpoint = getProvCfg(aiConfig, selectedProvider).endpointUrl;
       const res = await discoverModelsFromKey(selectedProvider, key, endpoint);
       if (res.success && res.models.length > 0) {
-        setModelsList(res.models);
+        setScannedModelsByProvider((prev) => ({ ...prev, [selectedProvider]: res.models }));
         setSelectedModel(res.models[0].id);
         setScanMessage(`Đã nạp thành công ${res.models.length} Model kịch bản từ API Key!`);
       } else {
@@ -681,7 +684,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         `Biên kịch theo phong cách ${name}, chú trọng tính tự nhiên, bố cục chặt chẽ và nhịp dựng phù hợp.`,
     };
 
-    setAllSkills((prev) => [newSkill, ...prev]);
+    setCustomSkills((prev) => [newSkill, ...prev]);
     setSelectedSkillId(newSkill.id);
     onAddSkill?.(newSkill);
 
@@ -961,6 +964,9 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         pluginId: selectedPluginTool,
         pluginEndpoint,
         pluginToken,
+        pluginInputMapping: aiConfig.plugin?.inputMapping,
+        pluginOutputMapping: aiConfig.plugin?.outputMapping,
+        videoAiEngine: aiConfig.videoAiEngine,
         userPrompt: finalPrompt,
         onProgress: (stepText, pct) => {
           if (!isMountedRef.current || controller.signal.aborted) return;
@@ -1629,7 +1635,21 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                     providers={PROVIDERS}
                     selectedProvider={selectedProvider}
                     aiConfig={aiConfig}
-                    onSelect={(prov) => setSelectedProvider(prov)}
+                    onSelect={(prov) => {
+                      setSelectedProvider(prov);
+                      setScanMessage(null);
+                      setKeyErrorNotice(null);
+                      const nextList = scannedModelsByProvider[prov] || getProviderModels(prov, aiConfig);
+                      const provConfig = getProvCfg(aiConfig, prov);
+                      const defaultMod = provConfig.model;
+                      if (defaultMod && nextList.some((m) => m.id === defaultMod)) {
+                        setSelectedModel(defaultMod);
+                      } else if (nextList.length > 0) {
+                        setSelectedModel(nextList[0].id);
+                      } else {
+                        setSelectedModel(PROVIDERS.find((p) => p.id === prov)?.defaultModel || '');
+                      }
+                    }}
                   />
 
                   <div className="pt-1">
@@ -1693,6 +1713,27 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                       ▼
                     </div>
                   </div>
+
+                  {(selectedPluginTool === 'custom' || selectedPluginTool === 'comfyui-kaggle-gpu') && (
+                    <div className="p-2 rounded-lg bg-white border border-black/[0.1] space-y-1">
+                      <label className="text-[10px] font-semibold text-zinc-700 block">
+                        {selectedPluginTool === 'comfyui-kaggle-gpu'
+                          ? 'HTTPS URL ComfyUI Worker (Kaggle / Colab / Tunnel):'
+                          : 'Plugin URL Web / Custom Webhook (HTTPS):'}
+                      </label>
+                      <input
+                        type="url"
+                        value={inlineCustomPluginUrl}
+                        onChange={(e) => setInlineCustomPluginUrl(e.target.value)}
+                        placeholder={
+                          selectedPluginTool === 'comfyui-kaggle-gpu'
+                            ? 'https://your-3d-or-video-worker.trycloudflare.com'
+                            : 'https://your-video-plugin.example.com/v1/generate'
+                        }
+                        className="w-full bg-zinc-50 border border-black/[0.1] rounded-md px-2 py-1 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-950"
+                      />
+                    </div>
+                  )}
 
                   {isPluginConnected ? (
                     <div className="p-2.5 rounded-lg bg-white border border-emerald-200 text-[11px] space-y-1.5 shadow-2xs">
@@ -1759,14 +1800,17 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                         <input
                           type="password"
                           placeholder={`Dán Token ${activePluginPreset.name}...`}
-                          value={inlinePluginToken}
+                          value={displayPluginToken}
                           onChange={(e) => setInlinePluginToken(e.target.value)}
                           className="flex-1 bg-white border border-rose-200 rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-950"
                         />
                         <button
                           type="button"
-                          onClick={() => handleScanPluginModels(inlinePluginToken, effectivePluginEndpoint)}
-                          disabled={inlinePluginToken.trim().length <= 5 || isScanningPluginModels}
+                          onClick={() => handleScanPluginModels(displayPluginToken, effectivePluginEndpoint)}
+                          disabled={
+                            isScanningPluginModels ||
+                            (displayPluginToken.trim().length <= 5 && !isCustomOrComfyUrlValid)
+                          }
                           className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-black text-white text-[10.5px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-40"
                         >
                           {isScanningPluginModels ? 'Đang kết nối...' : 'Kết nối & Đọc Model'}
@@ -1975,13 +2019,11 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                           }))
                         );
                         if (!isMountedRef.current) return;
-                        setAttachedImages((prev) => {
-                          const next = [...prev, ...loaded].slice(0, MAX_ATTACHED_IMAGES);
-                          if (next.length >= 2) {
-                            setImageMotionMode('distribute-gallery');
-                          }
-                          return next;
-                        });
+                        const nextCount = Math.min(MAX_ATTACHED_IMAGES, attachedImages.length + loaded.length);
+                        setAttachedImages((prev) => [...prev, ...loaded].slice(0, MAX_ATTACHED_IMAGES));
+                        if (nextCount >= 2) {
+                          setImageMotionMode('distribute-gallery');
+                        }
                         if (rawFiles.length > remaining) {
                           setKeyErrorNotice(`Chỉ nhận tối đa ${MAX_ATTACHED_IMAGES} ảnh tư liệu; đã nạp ${loaded.length} ảnh đầu tiên.`);
                         } else {
@@ -2423,6 +2465,23 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                   );
                 })}
               </div>
+
+              {(selectedPluginTool === 'custom' || selectedPluginTool === 'comfyui-kaggle-gpu') && (
+                <div className="pt-2 space-y-1">
+                  <label className="text-[10.5px] font-semibold text-zinc-700 block">
+                    {selectedPluginTool === 'comfyui-kaggle-gpu'
+                      ? 'HTTPS URL Worker ComfyUI GPU (Kaggle / Colab / Tunnel): *'
+                      : 'Custom Plugin Webhook URL (HTTPS nhận Prompt & trả về Video MP4): *'}
+                  </label>
+                  <input
+                    type="url"
+                    value={inlineCustomPluginUrl}
+                    onChange={(e) => setInlineCustomPluginUrl(e.target.value)}
+                    placeholder="https://your-video-plugin.example.com/v1/generate"
+                    className="w-full bg-white border border-black/[0.12] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-950"
+                  />
+                </div>
+              )}
             </div>
 
             {/* Thanh tiến trình khi đang dispatch */}

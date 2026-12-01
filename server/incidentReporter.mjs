@@ -16,10 +16,15 @@ const ALERT_EMAIL = String(process.env.ADMIN_ALERT_EMAIL || process.env.SMTP_USE
  * Trình gửi email SMTP Daemon trực tiếp theo chuẩn RFC 5321 & RFC 5322
  */
 export async function sendSmtpDaemonEmail(subject, textBody, recipient = ALERT_EMAIL) {
-  const targetRecipient = String(recipient || '').trim();
-  if (!targetRecipient) {
+  const rawRecipient = String(recipient || '').replace(/[\r\n<>]/g, '').trim();
+  if (!rawRecipient) {
     return { success: false, method: 'skipped_no_recipient', error: 'Recipient email not configured' };
   }
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(rawRecipient)) {
+    return { success: false, method: 'invalid_recipient', error: 'Invalid recipient email address' };
+  }
+  const targetRecipient = rawRecipient;
+  const safeSubject = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
   const host = process.env.SMTP_HOST || 'smtp.gmail.com';
   const port = parseInt(process.env.SMTP_PORT || '465', 10);
   const user = process.env.SMTP_USER;
@@ -33,7 +38,7 @@ export async function sendSmtpDaemonEmail(subject, textBody, recipient = ALERT_E
     const emlContent = [
       `From: SYNAPES Watchdog Daemon <no-reply@synapes.studio>`,
       `To: <${targetRecipient}>`,
-      `Subject: =?UTF-8?B?${Buffer.from(subject).toString('base64')}?=`,
+      `Subject: =?UTF-8?B?${Buffer.from(safeSubject).toString('base64')}?=`,
       `Date: ${new Date().toUTCString()}`,
       `MIME-Version: 1.0`,
       `Content-Type: text/plain; charset=UTF-8`,
@@ -120,7 +125,7 @@ export async function sendSmtpDaemonEmail(subject, textBody, recipient = ALERT_E
             const raw = [
               `From: "SYNAPES Watchdog" <${user}>`,
               `To: <${targetRecipient}>`,
-              `Subject: =?UTF-8?B?${Buffer.from(subject).toString('base64')}?=`,
+              `Subject: =?UTF-8?B?${Buffer.from(safeSubject).toString('base64')}?=`,
               `Date: ${new Date().toUTCString()}`,
               `MIME-Version: 1.0`,
               `Content-Type: text/plain; charset=UTF-8`,
