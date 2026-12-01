@@ -223,6 +223,7 @@ export async function handleAnalyticsSystemRoutes(ctx) {
     rawUrl,
     cleanUrl,
     AUTH_SYNC_SECRET,
+    isValidAuthSyncSecret,
     AUTH_DIRECTORY_MAP,
     IP_BLACKLIST,
     CHANNELS_REGISTRY_FILE,
@@ -259,7 +260,11 @@ export async function handleAnalyticsSystemRoutes(ctx) {
   if (cleanUrl === '/api/system/apps-script-template' && req.method === 'GET') {
     try {
       const syncSecretHdr = String(req.headers['x-synapes-sync-secret'] || '').trim();
-      if (!constantTimeVerify(syncSecretHdr, AUTH_SYNC_SECRET)) {
+      const isValidSync =
+        typeof isValidAuthSyncSecret === 'function'
+          ? isValidAuthSyncSecret(syncSecretHdr)
+          : constantTimeVerify(syncSecretHdr, AUTH_SYNC_SECRET);
+      if (!isValidSync) {
         const auth = requireUserAuth(req, res, '', rawUrl);
         if (!auth) return true;
       }
@@ -386,7 +391,12 @@ export async function handleAnalyticsSystemRoutes(ctx) {
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/registration-signature' && req.method === 'GET') {
     const syncSecretHdr = String(req.headers['x-synapes-sync-secret'] || '').trim();
-    const isAdminSync = Boolean(syncSecretHdr && constantTimeVerify(syncSecretHdr, AUTH_SYNC_SECRET));
+    const isAdminSync = Boolean(
+      syncSecretHdr &&
+        (typeof isValidAuthSyncSecret === 'function'
+          ? isValidAuthSyncSecret(syncSecretHdr)
+          : constantTimeVerify(syncSecretHdr, AUTH_SYNC_SECRET))
+    );
     let auth = null;
     if (!isAdminSync) {
       auth = requireUserAuth(req, res, '', rawUrl);

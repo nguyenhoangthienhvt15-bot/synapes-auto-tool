@@ -506,4 +506,122 @@ describe('Auth, Code/Password Generation & Web-Sheet Bidirectional Sync Audit', 
     expect(codeJsSrc).toContain('PENDING_AUTH_SYNC');
     expect(codeJsSrc).toMatch(/for\s*\(\s*var c = 0;\s*c < 4;\s*c\+\+\s*\)/);
   });
+
+  it('6. Accepts SYNAPES_SYNC_SECRET alongside WEBHOOK_SECRET, persists discovered gasWebhookUrl, and exposes non-PII /api/auth/sync-status', async () => {
+    const prevSynSecret = process.env.SYNAPES_SYNC_SECRET;
+    const prevWhSecret = process.env.WEBHOOK_SECRET;
+    const prevGasUrl = process.env.APPS_SCRIPT_WEBHOOK_URL;
+    const codeJsSrc = fs.readFileSync(path.resolve(process.cwd(), 'google-apps-script', 'Code.js'), 'utf8');
+
+    const testSynSecret = 'RenderSynapesSyncSecret_9876543210_ABCDEF';
+    const testWhSecret = 'RenderSeparateWebhookSecret_1234567890_XYZ';
+    const discoveredGasUrl = 'https://script.google.com/macros/s/AKfycbAutoDiscoveredExec777/exec';
+    const syncUserCode = 'SNP_DUAL_SECRET_77';
+
+    process.env.SYNAPES_SYNC_SECRET = testSynSecret;
+    process.env.WEBHOOK_SECRET = testWhSecret;
+    delete process.env.APPS_SCRIPT_WEBHOOK_URL;
+
+    const lookupSpy = vi
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '142.250.190.14', family: 4 }] as unknown as Awaited<ReturnType<typeof dns.promises.lookup>>);
+
+    const gasFallbackCalls: Array<{ url: string; method: string; body: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      gasFallbackCalls.push({ url, method: String(init?.method || 'GET'), body: String(init?.body || '') });
+      return new Response(
+        JSON.stringify({
+          status: 'success',
+          action: 'verify_login',
+          valid: true,
+          user: {
+            code: 'SNP_DISCOVERED_88',
+            name: 'Discovered GAS User',
+            email: 'discovered88@example.com',
+            isDefaultPassword: true,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    try {
+      // Simulate Render scenario where SYNAPES_SYNC_SECRET != WEBHOOK_SECRET
+      const syncViaSynapesSecret = await requestJson(
+        port,
+        'POST',
+        '/api/auth/sheet-sync',
+        {
+          source: 'manual_menu_sync',
+          gasWebhookUrl: discoveredGasUrl,
+          accounts: [
+            {
+              code: syncUserCode,
+              clientName: 'Dual Secret User',
+              registeredGmail: 'dualsecret@example.com',
+              passwordHash: computeServerPasswordHash(syncUserCode, 'SNP_4321WXYZ'),
+              accountStatus: 'temp_password_active',
+              isDefaultPassword: true,
+            },
+          ],
+        },
+        { 'X-Synapes-Sync-Secret': testSynSecret }
+      );
+      expect(syncViaSynapesSecret.status).toBe(200);
+      expect(syncViaSynapesSecret.json.hasGasWebhookUrl).toBe(true);
+
+      // Legacy WEBHOOK_SECRET must ALSO still work
+      const syncViaWebhookSecret = await requestJson(
+        port,
+        'POST',
+        '/api/auth/sheet-sync',
+        { source: 'webhook_legacy', accounts: [] },
+        { 'X-Synapes-Sync-Secret': testWhSecret }
+      );
+      expect(syncViaWebhookSecret.status).toBe(200);
+
+      // Invalid secret must still return 403
+      const badSync = await requestJson(
+        port,
+        'POST',
+        '/api/auth/sheet-sync',
+        { accounts: [] },
+        { 'X-Synapes-Sync-Secret': 'wrong-secret-0000' }
+      );
+      expect(badSync.status).toBe(403);
+
+      // /api/auth/sync-status must report operational metadata WITHOUT leaking secrets or PII
+      const statusRes = await requestJson(port, 'GET', '/api/auth/sync-status');
+      expect(statusRes.status).toBe(200);
+      expect(statusRes.json.accountCount).toBeGreaterThanOrEqual(1);
+      expect(statusRes.json.hasGasWebhookUrl).toBe(true);
+      expect(statusRes.json.hasSynapesSyncSecretEnv).toBe(true);
+      expect(statusRes.json.hasWebhookSecretEnv).toBe(true);
+      expect(statusRes.text).not.toContain(testSynSecret);
+      expect(statusRes.text).not.toContain('dualsecret@example.com');
+      expect(statusRes.text).not.toContain(syncUserCode);
+
+      // Even without APPS_SCRIPT_WEBHOOK_URL env var, login fallback must use auto-discovered gasWebhookUrl
+      const discoveredLogin = await requestJson(port, 'POST', '/api/auth/login', {
+        code: 'SNP_DISCOVERED_88',
+        password: 'SNP_2468ABCD',
+      });
+      expect(discoveredLogin.status).toBe(200);
+      expect(gasFallbackCalls.some((c) => c.url === discoveredGasUrl)).toBe(true);
+
+      // Code.js must expose syncToWebApp in menu & pass isReset=true on plaintext edits
+      expect(codeJsSrc).toContain('"syncToWebApp"');
+      expect(codeJsSrc).toContain('syncAuthDirectoryWithDetails_');
+      expect(codeJsSrc).toContain('CHƯA ĐỒNG BỘ ĐƯỢC TÀI KHOẢN LÊN WEBAPP');
+    } finally {
+      lookupSpy.mockRestore();
+      if (prevSynSecret === undefined) delete process.env.SYNAPES_SYNC_SECRET;
+      else process.env.SYNAPES_SYNC_SECRET = prevSynSecret;
+      if (prevWhSecret === undefined) delete process.env.WEBHOOK_SECRET;
+      else process.env.WEBHOOK_SECRET = prevWhSecret;
+      if (prevGasUrl === undefined) delete process.env.APPS_SCRIPT_WEBHOOK_URL;
+      else process.env.APPS_SCRIPT_WEBHOOK_URL = prevGasUrl;
+    }
+  });
 });

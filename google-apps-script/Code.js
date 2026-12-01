@@ -57,10 +57,18 @@ function constantTimeEqualsGas(a, b) {
  */
 function isValidGasSyncSecret(payload) {
   try {
-    var expected = String(PropertiesService.getScriptProperties().getProperty("SYNAPES_SYNC_SECRET") || "").trim();
-    if (!expected || expected.length < 16) return false;
+    var props = PropertiesService.getScriptProperties();
+    var expectedPrimary = String(props.getProperty("SYNAPES_SYNC_SECRET") || "").trim();
+    var expectedFallback = String(props.getProperty("WEBHOOK_SECRET") || "").trim();
     var provided = String((payload && (payload.syncSecret || payload.webhookSecret || payload.secret)) || "").trim();
-    return constantTimeEqualsGas(provided, expected);
+    if (!provided) return false;
+    if (expectedPrimary && expectedPrimary.length >= 16 && constantTimeEqualsGas(provided, expectedPrimary)) {
+      return true;
+    }
+    if (expectedFallback && expectedFallback.length >= 16 && constantTimeEqualsGas(provided, expectedFallback)) {
+      return true;
+    }
+    return false;
   } catch (e) {
     return false;
   }
@@ -330,6 +338,7 @@ function setupUserRegistrationSheet() {
 
   syncPendingFormBridgeResponses();
   reconcileAllApprovedUsersToAccountsSheet(ss);
+  var initSync = syncAuthDirectoryWithDetails_(ss, "setup_init");
 
   try {
     var msg =
@@ -340,7 +349,10 @@ function setupUserRegistrationSheet() {
       "   • HĐ Thanh toán 100%: Hệ thống cấp ngay Mã Code + Mật khẩu.\n" +
       "3. Duyệt Bàn Giao Lần 2 (Cột 18): Bàn giao chính thức và cấp Mã Code + Mật khẩu cho HĐ Đặt cọc.\n" +
       "4. Bộ kích hoạt tự động gửi Gmail: " + (triggerInstalled ? "ĐÃ BẬT (100%)" : "Đã cập nhật") + ".\n" +
-      "5. Hạn ngạch gửi Gmail hôm nay còn: " + remainingQuota + " thư.\n";
+      "5. Hạn ngạch gửi Gmail hôm nay còn: " + remainingQuota + " thư.\n" +
+      "6. Đồng bộ tài khoản lên WebApp: " + (initSync.ok
+        ? ("ĐÃ ĐỒNG BỘ " + initSync.sentCount + " TÀI KHOẢN (" + initSync.totalOnWebApp + " trên WebApp)")
+        : ("CHƯA THÀNH CÔNG (" + initSync.reason + ") — Vui lòng vào Menu Mục 8 để nhập SYNAPES_SYNC_SECRET rồi chạy Mục 6b!")) + "\n";
 
     if (detectedUrl) {
       msg +=
@@ -369,7 +381,8 @@ function onOpen() {
       .addItem("4. 🚀 Duyệt Bàn giao Lần 2 (Cột 18 — Cấp TK cho HĐ Đặt cọc khi đã giao)", "approveSelectedFinalHandoverRow")
       .addSeparator()
       .addItem("5. ⚡ Duyệt TẤT CẢ hồ sơ đang chờ duyệt Lần 1", "approveAllPendingUsers")
-      .addItem("6. 🔄 Đồng bộ toàn bộ tài khoản sang Quản Lý Mật Khẩu", "syncAllAccountsMenu")
+      .addItem("6. 🔄 Đồng bộ 2 tab Sheet & đẩy tài khoản sang WebApp", "syncAllAccountsMenu")
+      .addItem("6b. 🚀 Đẩy NGAY toàn bộ Code & Mật khẩu lên WebApp (Kiểm tra kết nối)", "syncToWebApp")
       .addItem("7. 🌐 Mở trang WebApp SYNAPES Studio", "openWebAppUrl")
       .addSeparator()
       .addItem("8. 🔐 Cấu hình Bí mật Bảo mật (SYNC_SECRET & CCCD Bên A)", "configureSecurityPropertiesMenu")
@@ -390,7 +403,18 @@ function onOpen() {
 function syncAllAccountsMenu() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   reconcileAllApprovedUsersToAccountsSheet(ss);
-  SpreadsheetApp.getUi().alert("✅ Đã đồng bộ toàn bộ tài khoản người dùng sang trang 'Quản Lý Mật Khẩu' thành công!");
+  var details = syncAuthDirectoryWithDetails_(ss, "sync_all_accounts_menu");
+  if (details.ok) {
+    SpreadsheetApp.getUi().alert(
+      "✅ Đã đối soát 2 tab Sheet và đồng bộ " + details.sentCount + " tài khoản lên WebApp thành công!"
+    );
+  } else {
+    SpreadsheetApp.getUi().alert(
+      "⚠️ Đã đối soát 2 tab Sheet, NHƯNG CHƯA ĐỒNG BỘ ĐƯỢC LÊN WEBAPP!\n\n" +
+      "Nguyên nhân: " + details.reason + "\n\n" +
+      "Cách xử lý: Vào Menu 🚀 SYNAPES Studio -> Mục 8 để kiểm tra/nhập SYNAPES_SYNC_SECRET khớp với biến SYNAPES_SYNC_SECRET trên Render, sau đó chạy lại Mục 6b."
+    );
+  }
 }
 
 function getUsersSheet(ss, createIfMissing) {
@@ -448,6 +472,17 @@ function getAccountsSheet(ss) {
     sheet = ss.getSheets()[0];
   }
   return sheet;
+}
+
+function isAccountsSheet(sheet) {
+  if (!sheet) return false;
+  var name = String(sheet.getName() || "").trim().toUpperCase();
+  if (name === SHEET_NAME_ACCOUNTS.toUpperCase()) return true;
+  if (name.indexOf("QUẢN LÝ MẬT KHẨU") !== -1 || name.indexOf("QUAN LY MAT KHAU") !== -1) return true;
+  try {
+    if (sheet.getSheetId() === GID_ACCOUNTS) return true;
+  } catch (e) { }
+  return false;
 }
 
 function cleanUpEmptyGhostRows(sheet) {
@@ -845,20 +880,64 @@ function onEdit(e) {
  *   + Dành cho HĐ Đặt cọc khi đến hạn và khách đã thanh toán đủ: Cấp Mã Code + Mật khẩu, gửi Gmail bàn giao chính thức kèm file PDF HĐ bàn giao có mộc đỏ.
  * - Hỗ trợ tương thích ngược: Cột 9 trên sheet 13 cột cũ.
  */
+function syncAccountChangeToUsersSheet_(ss, codeClean, passVal, emailVal) {
+  try {
+    var uSheet = getUsersSheet(ss, false);
+    if (!uSheet || uSheet.getLastRow() < 2) return;
+    var is20 = isNew20ColsSheet(uSheet);
+    var maxCols = Math.max(uSheet.getLastColumn(), 20);
+    var uData = uSheet.getRange(2, 1, uSheet.getLastRow() - 1, maxCols).getDisplayValues();
+    var codeColIdx = is20 ? 15 : 9;
+    var passColIdx = is20 ? 16 : 10;
+    var mailColIdx = is20 ? 6 : 5;
+    for (var i = 0; i < uData.length; i++) {
+      var rCode = String(uData[i][codeColIdx] || "").trim().toUpperCase();
+      var rMail = String(uData[i][mailColIdx] || uData[i][5] || "").trim().toLowerCase();
+      if ((codeClean && rCode === codeClean) || (!codeClean && emailVal && rMail === emailVal.toLowerCase())) {
+        var rIdx = i + 2;
+        if (codeClean && rCode !== codeClean) {
+          uSheet.getRange(rIdx, codeColIdx + 1).setValue(codeClean);
+        }
+        if (passVal && String(uData[i][passColIdx] || "").trim() !== passVal) {
+          uSheet.getRange(rIdx, passColIdx + 1).setValue(passVal);
+        }
+        break;
+      }
+    }
+  } catch (eMirror) { }
+}
+
 function handleSheetCheckboxEdit(e, canSendMail) {
   if (!e || !e.range) return;
 
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = e.range.getSheet();
-  var sheetName = "";
-  try { sheetName = String(sheet.getName() || "").trim(); } catch (eName) { }
   var col = e.range.getColumn();
   var row = e.range.getRow();
 
-  // Nếu Kỹ sư chỉnh sửa trực tiếp Mã Code / Mật khẩu trên "Quản Lý Mật Khẩu" -> đồng bộ ngay lên WebApp
-  if (sheetName === SHEET_NAME_ACCOUNTS) {
-    if (canSendMail && row >= 5 && (col === 2 || col === 5 || col === 7)) {
+  // Nếu Kỹ sư chỉnh sửa trực tiếp Mã Code / Mật khẩu trên "Quản Lý Mật Khẩu" -> đồng bộ 2 tab & đẩy ngay lên WebApp
+  if (isAccountsSheet(sheet)) {
+    if (canSendMail && row >= 2 && col >= 2 && col <= 7) {
       try {
-        syncAuthDirectoryToWebApp(SpreadsheetApp.getActiveSpreadsheet(), "accounts_sheet_manual_edit");
+        var accVals = sheet.getRange(row, 1, 1, Math.max(sheet.getLastColumn(), 9)).getDisplayValues()[0];
+        var accCode = String(accVals[1] || "").trim().toUpperCase();
+        var accEmail = String(accVals[3] || "").replace(/\s+/g, "").trim();
+        var accPass = String(accVals[4] || "").trim();
+        if (accCode && accCode.indexOf("MÃ CODE") === -1 && !isPlaceholderCredentialGas(accCode)) {
+          if (col === 5 && accPass && !isPlaceholderCredentialGas(accPass) && !isHashedOrCustomPasswordGas(accPass)) {
+            var resetNowStr = Utilities.formatDate(new Date(), "GMT+7", "dd/MM/yyyy HH:mm");
+            sheet.getRange(row, 7).setValue("🔄 Đã cấp lại MK (" + resetNowStr + ")");
+          }
+          if (col === 2 || col === 5) {
+            syncAccountChangeToUsersSheet_(ss, accCode, accPass, accEmail);
+          }
+          var accSync = syncAuthDirectoryWithDetails_(ss, "accounts_sheet_manual_edit");
+          if (accSync.ok) {
+            ss.toast("✅ Đã đồng bộ Code " + accCode + " lên WebApp (" + accSync.sentCount + " TK)!", "🚀 SYNAPES Studio", 4);
+          } else {
+            ss.toast("⚠️ Chưa đồng bộ được lên WebApp: " + accSync.reason, "SYNAPES Studio", 7);
+          }
+        }
       } catch (eSyncAcc) { }
     }
     return;
@@ -871,18 +950,24 @@ function handleSheetCheckboxEdit(e, canSendMail) {
   var is20Cols = isNew20ColsSheet(sheet);
 
   // Nếu Kỹ sư chỉnh sửa trực tiếp cột Mã Code (16) hoặc Mật Khẩu (17) trên "THÔNG TIN NGƯỜI DÙNG" -> đồng bộ sang Quản Lý Mật Khẩu & WebApp
-  if (canSendMail && is20Cols && (col === 16 || col === 17)) {
+  if (canSendMail && ((is20Cols && (col === 16 || col === 17)) || (!is20Cols && (col === 10 || col === 11)))) {
     try {
-      var uRow = sheet.getRange(row, 1, 1, 20).getDisplayValues()[0];
-      var edCode = String(uRow[15] || "").trim().toUpperCase();
-      var edPass = String(uRow[16] || "").trim();
+      var uRow = sheet.getRange(row, 1, 1, Math.max(sheet.getLastColumn(), 20)).getDisplayValues()[0];
+      var edCode = String((is20Cols ? uRow[15] : uRow[9]) || "").trim().toUpperCase();
+      var edPass = String((is20Cols ? uRow[16] : uRow[10]) || "").trim();
       var edName = String(uRow[2] || "").trim();
-      var edMail = String(uRow[6] || "").replace(/\s+/g, "").trim();
-      var edPhone = String(uRow[7] || "").replace(/^'+/, "").trim();
-      var edAddr = String(uRow[8] || "").trim();
-      if (edCode && edCode !== "(CHỜ BÀN GIAO)" && edPass && edPass !== "(Chờ bàn giao)") {
-        syncAccountToMainSheet(edCode, edName, edMail, edPass, edPhone, edAddr, false);
-        syncAuthDirectoryToWebApp(SpreadsheetApp.getActiveSpreadsheet(), "users_sheet_manual_edit");
+      var edMail = String((is20Cols ? uRow[6] : uRow[5]) || "").replace(/\s+/g, "").trim();
+      var edPhone = String((is20Cols ? uRow[7] : uRow[6]) || "").replace(/^'+/, "").trim();
+      var edAddr = String((is20Cols ? uRow[8] : uRow[7]) || "").trim();
+      if (!isPlaceholderCredentialGas(edCode) && !isPlaceholderCredentialGas(edPass)) {
+        var manualPlainReset = !isHashedOrCustomPasswordGas(edPass);
+        syncAccountToMainSheet(edCode, edName, edMail, edPass, edPhone, edAddr, manualPlainReset);
+        var uSync = syncAuthDirectoryWithDetails_(ss, "users_sheet_manual_edit");
+        if (uSync.ok) {
+          ss.toast("✅ Đã đồng bộ Code " + edCode + " lên Quản Lý Mật Khẩu & WebApp!", "🚀 SYNAPES Studio", 4);
+        } else {
+          ss.toast("⚠️ Đã cập nhật Quản Lý Mật Khẩu, nhưng chưa đẩy được lên WebApp: " + uSync.reason, "SYNAPES Studio", 7);
+        }
       }
     } catch (eSyncUser) { }
     return;
@@ -1303,6 +1388,9 @@ function processFirstApproval(sheet, row, canSendMail, batchCtx) {
     ]]);
     sheet.getRange(row, 19).setFontColor("#b91c1c");
     syncAccountToMainSheet(code, fullName, email, password, phone, address, false, ctx);
+    if (!ctx.batchMode) {
+      syncAuthDirectoryToWebApp(ss, "first_approval_quota_fallback");
+    }
     if (!ctx.quietToast) ss.toast("⚠️ Đã cấp mã " + code + " nhưng hết hạn ngạch Gmail trong ngày (Quota = 0).", "SYNAPES Studio", 8);
     return false;
   }
@@ -1356,6 +1444,9 @@ function processFirstApproval(sheet, row, canSendMail, batchCtx) {
     ]]);
     sheet.getRange(row, 19).setFontColor("#b91c1c");
     syncAccountToMainSheet(code, fullName, email, password, phone, address, false, ctx);
+    if (!ctx.batchMode) {
+      syncAuthDirectoryToWebApp(ss, "first_approval_mail_fallback");
+    }
     if (!ctx.quietToast) ss.toast("⚠️ Lỗi gửi Gmail: " + fullMailResult.error, "SYNAPES Studio", 8);
     return false;
   }
@@ -1432,6 +1523,9 @@ function processFinalHandoverApproval(sheet, row, canSendMail, batchCtx) {
     ]]);
     sheet.getRange(row, 19).setFontColor("#b91c1c");
     syncAccountToMainSheet(code, fullName, email, password, phone, address, false, ctx);
+    if (!ctx.batchMode) {
+      syncAuthDirectoryToWebApp(ss, "final_handover_quota_fallback");
+    }
     if (!ctx.quietToast) ss.toast("⚠️ Đã cấp mã " + code + " nhưng hết hạn ngạch gửi Gmail trong ngày (Quota = 0).", "SYNAPES Studio", 8);
     return false;
   }
@@ -1488,6 +1582,9 @@ function processFinalHandoverApproval(sheet, row, canSendMail, batchCtx) {
     ]]);
     sheet.getRange(row, 19).setFontColor("#b91c1c");
     syncAccountToMainSheet(code, fullName, email, password, phone, address, false, ctx);
+    if (!ctx.batchMode) {
+      syncAuthDirectoryToWebApp(ss, "final_handover_mail_fallback");
+    }
     if (!ctx.quietToast) ss.toast("⚠️ Lỗi gửi Gmail: " + handoverMailResult.error, "SYNAPES Studio", 8);
     return false;
   }
@@ -3332,29 +3429,39 @@ function isPlaceholderCredentialGas(val) {
   var s = String(val || "").trim();
   if (!s) return true;
   var up = s.toUpperCase();
-  return up === "(CHỜ BÀN GIAO)" || up === "(CHƯA CẤP)" || up === "(CHỜ DUYỆT)";
+  return (
+    up.indexOf("CHỜ BÀN GIAO") !== -1 ||
+    up.indexOf("CHO BAN GIAO") !== -1 ||
+    up.indexOf("CHƯA CẤP") !== -1 ||
+    up.indexOf("CHUA CAP") !== -1 ||
+    up.indexOf("CHỜ DUYỆT") !== -1 ||
+    up.indexOf("PENDING") !== -1
+  );
 }
 
 function collectSheetAuthDirectory(ss) {
   if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
   var merged = {};
 
-  // 1. Đọc tab "Quản Lý Mật Khẩu"
+  // 1. Đọc tab "Quản Lý Mật Khẩu" (hỗ trợ cả trường hợp header từ dòng 1..4)
   var accSheet = getAccountsSheet(ss);
-  if (accSheet && accSheet.getLastRow() >= 5) {
-    var accRows = accSheet.getRange(5, 1, accSheet.getLastRow() - 4, Math.max(accSheet.getLastColumn(), 9)).getDisplayValues();
+  if (accSheet && accSheet.getLastRow() >= 2) {
+    var accStartRow = accSheet.getLastRow() >= 5 ? 5 : 2;
+    var accRows = accSheet.getRange(accStartRow, 1, accSheet.getLastRow() - accStartRow + 1, Math.max(accSheet.getLastColumn(), 9)).getDisplayValues();
     for (var i = 0; i < accRows.length; i++) {
       var code = String(accRows[i][1] || "").trim().toUpperCase();
       var pass = String(accRows[i][4] || "").trim();
       if (!code || isPlaceholderCredentialGas(code) || isPlaceholderCredentialGas(pass)) continue;
-      if (code.indexOf("MÃ CODE") !== -1) continue;
+      if (code.indexOf("MÃ CODE") !== -1 || code.indexOf("MA CODE") !== -1 || code === "STT") continue;
+      if (pass.toLowerCase().indexOf("mật khẩu") !== -1 && !isHashedOrCustomPasswordGas(pass)) continue;
 
       var name = String(accRows[i][2] || "Khách Hàng Studio").trim();
       var email = String(accRows[i][3] || "").replace(/\s+/g, "").trim();
       var statusText = String(accRows[i][6] || "").toLowerCase();
-      var noteText = String(accRows[i][8] || "");
-      var existingHash = extractGasPasswordHash(pass) || extractGasPasswordHash(noteText);
-      var isMasked = isHashedOrCustomPasswordGas(pass) || Boolean(existingHash);
+      var noteText = String(accRows[i][8] || accRows[i][7] || "");
+      var passIsHashed = isHashedOrCustomPasswordGas(pass);
+      var existingHash = extractGasPasswordHash(pass) || (passIsHashed ? extractGasPasswordHash(noteText) : null);
+      var isMasked = passIsHashed || Boolean(existingHash);
       var isResetStatus = !isMasked && (statusText.indexOf("cấp lại") !== -1 || statusText.indexOf("temp") !== -1);
 
       var passwordHash = existingHash || computeGasPasswordHash(code, pass);
@@ -3392,8 +3499,9 @@ function collectSheetAuthDirectory(ss) {
       var uPhone = String((is20 ? uRows[j][7] : uRows[j][6]) || "").trim();
       var uStatus = String((is20 ? uRows[j][18] : uRows[j][11]) || "").toLowerCase();
       var uNote = String((is20 ? uRows[j][19] : uRows[j][12]) || "");
-      var uExistingHash = extractGasPasswordHash(uPass) || extractGasPasswordHash(uNote);
-      var uIsMasked = isHashedOrCustomPasswordGas(uPass) || Boolean(uExistingHash);
+      var uPassIsHashed = isHashedOrCustomPasswordGas(uPass);
+      var uExistingHash = extractGasPasswordHash(uPass) || (uPassIsHashed ? extractGasPasswordHash(uNote) : null);
+      var uIsMasked = uPassIsHashed || Boolean(uExistingHash);
       var uIsReset = !uIsMasked && (uStatus.indexOf("cấp lại") !== -1 || uNote.toLowerCase().indexOf("cấp lại") !== -1);
 
       var uPasswordHash = uExistingHash || computeGasPasswordHash(uCode, uPass);
@@ -3416,7 +3524,7 @@ function collectSheetAuthDirectory(ss) {
           phoneVerifyHash: uPhoneHash
         };
       } else {
-        // Nếu 1 trong 2 tab vừa cấp lại MK tạm -> ưu tiên MK tạm mới, ngược lại ưu tiên custom hash nếu có
+        // Ưu tiên mật khẩu tạm mới cấp lại, kế đến là mật khẩu đã mã hóa riêng (custom), hoặc cập nhật phoneVerifyHash
         var chosen = prev;
         if (uAccountStatus === "temp_password_active" && prev.accountStatus !== "temp_password_active") {
           chosen = {
@@ -3470,24 +3578,40 @@ function clearPendingAuthSyncRetry_() {
   } catch (eProp) { }
 }
 
-function syncAuthDirectoryToWebApp(ss, triggerSource) {
+function syncAuthDirectoryWithDetails_(ss, triggerSource) {
   try {
     var accounts = collectSheetAuthDirectory(ss);
-    if (!accounts || accounts.length === 0) return false;
+    if (!accounts || accounts.length === 0) {
+      return { ok: false, statusCode: 0, sentCount: 0, totalOnWebApp: 0, reason: "Không tìm thấy tài khoản nào có Mã Code & Mật khẩu hợp lệ trên 2 tab Sheet." };
+    }
     var secret = "";
     var backendBaseUrl = "https://synapes-auto-tool-web-service.onrender.com";
+    var gasServiceUrl = "";
     try {
       var props = PropertiesService.getScriptProperties();
-      secret = String(props.getProperty("SYNAPES_SYNC_SECRET") || "").trim();
+      secret = String(props.getProperty("SYNAPES_SYNC_SECRET") || props.getProperty("WEBHOOK_SECRET") || "").trim();
       var customBase = String(props.getProperty("SYNAPES_BACKEND_URL") || "").trim().replace(/\/+$/, "");
       if (customBase && customBase.indexOf("https://") === 0) {
         backendBaseUrl = customBase;
       }
     } catch (eProp) { }
+    try {
+      var svcUrl = String(ScriptApp.getService().getUrl() || "").trim();
+      if (svcUrl.indexOf("https://script.google.com/macros/s/") === 0 && svcUrl.indexOf("/exec") !== -1) {
+        gasServiceUrl = svcUrl;
+      }
+    } catch (eSvc) { }
+
     if (!secret || secret.length < 16) {
       Logger.log("syncAuthDirectoryToWebApp skipped: Missing SYNAPES_SYNC_SECRET in ScriptProperties.");
       markPendingAuthSyncRetry_(triggerSource);
-      return false;
+      return {
+        ok: false,
+        statusCode: 0,
+        sentCount: accounts.length,
+        totalOnWebApp: 0,
+        reason: "Chưa cấu hình SYNAPES_SYNC_SECRET (>=16 ký tự) trong ScriptProperties (Menu Mục 8)."
+      };
     }
 
     var res = UrlFetchApp.fetch(backendBaseUrl + "/api/auth/sheet-sync", {
@@ -3498,25 +3622,54 @@ function syncAuthDirectoryToWebApp(ss, triggerSource) {
       },
       payload: JSON.stringify({
         accounts: accounts,
+        gasWebhookUrl: gasServiceUrl,
         source: triggerSource || "apps_script",
         syncedAt: new Date().toISOString()
       }),
       muteHttpExceptions: true,
       validateHttpsCertificates: true
     });
-    var ok = res.getResponseCode() >= 200 && res.getResponseCode() < 300;
+    var statusCode = res.getResponseCode();
+    var ok = statusCode >= 200 && statusCode < 300;
+    var parsedResp = {};
+    try { parsedResp = JSON.parse(res.getContentText() || "{}"); } catch (eJson) { }
+
     if (ok) {
       clearPendingAuthSyncRetry_();
-    } else {
-      Logger.log("syncAuthDirectoryToWebApp HTTP " + res.getResponseCode() + ": " + res.getContentText());
-      markPendingAuthSyncRetry_(triggerSource);
+      return {
+        ok: true,
+        statusCode: statusCode,
+        sentCount: accounts.length,
+        upserted: Number(parsedResp.upserted || 0),
+        totalOnWebApp: Number(parsedResp.total || accounts.length),
+        reason: ""
+      };
     }
-    return ok;
+    var errMsg = "HTTP " + statusCode + (parsedResp.message ? (" — " + parsedResp.message) : "");
+    Logger.log("syncAuthDirectoryToWebApp failed: " + errMsg);
+    markPendingAuthSyncRetry_(triggerSource);
+    return {
+      ok: false,
+      statusCode: statusCode,
+      sentCount: accounts.length,
+      totalOnWebApp: 0,
+      reason: errMsg
+    };
   } catch (err) {
     Logger.log("syncAuthDirectoryToWebApp error: " + err);
     markPendingAuthSyncRetry_(triggerSource);
-    return false;
+    return {
+      ok: false,
+      statusCode: 0,
+      sentCount: 0,
+      totalOnWebApp: 0,
+      reason: String(err)
+    };
   }
+}
+
+function syncAuthDirectoryToWebApp(ss, triggerSource) {
+  return syncAuthDirectoryWithDetails_(ss, triggerSource).ok;
 }
 
 function handleVerifyLoginWebhook(ss, payload) {
@@ -3561,12 +3714,24 @@ function handleVerifyLoginWebhook(ss, payload) {
 function syncToWebApp() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   reconcileAllApprovedUsersToAccountsSheet(ss);
-  var synced = syncAuthDirectoryToWebApp(ss, "manual_menu_sync");
-  SpreadsheetApp.getUi().alert(
-    synced
-      ? "✅ Đã đồng bộ hoàn tất toàn bộ tài khoản & mật khẩu lên WebApp!"
-      : "✅ Đã đối soát 2 tab Sheet thành công! (WebApp sẽ tự đồng bộ ở chu kỳ kế tiếp)"
-  );
+  var details = syncAuthDirectoryWithDetails_(ss, "manual_menu_sync");
+  if (details.ok) {
+    SpreadsheetApp.getUi().alert(
+      "✅ ĐÃ ĐỒNG BỘ THÀNH CÔNG LÊN WEBAPP!\n\n" +
+      "• Số tài khoản gửi từ Sheet: " + details.sentCount + "\n" +
+      "• Số tài khoản đã cập nhật: " + details.upserted + "\n" +
+      "• Tổng tài khoản đang hoạt động trên WebApp: " + details.totalOnWebApp
+    );
+  } else {
+    SpreadsheetApp.getUi().alert(
+      "❌ CHƯA ĐỒNG BỘ ĐƯỢC TÀI KHOẢN LÊN WEBAPP!\n\n" +
+      "• Nguyên nhân: " + details.reason + "\n\n" +
+      "👉 Cách khắc phục:\n" +
+      "1. Mở Menu 🚀 SYNAPES Studio ➔ Mục 8 (Cấu hình Bí mật Bảo mật)\n" +
+      "2. Dán đúng giá trị biến SYNAPES_SYNC_SECRET trên Render Dashboard\n" +
+      "3. Chạy lại Mục 6b."
+    );
+  }
 }
 
 function openWebAppUrl() {

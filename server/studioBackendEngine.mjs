@@ -746,7 +746,7 @@ export function getTrustedClientIp(req) {
   return socketIp;
 }
 
-const AUTH_SYNC_SECRET = resolveRequiredSecret(['WEBHOOK_SECRET', 'SYNAPES_SYNC_SECRET'], 'webhook_sync');
+const AUTH_SYNC_SECRET = resolveRequiredSecret(['SYNAPES_SYNC_SECRET', 'WEBHOOK_SECRET'], 'webhook_sync');
 const AUTH_TOKEN_SECRET = resolveRequiredSecret(['JWT_SECRET', 'SYNAPES_AUTH_SECRET'], 'jwt_auth');
 const VAULT_ROOT_SECRET = resolveRequiredSecret(['MASTER_VAULT_KEY', 'SYNAPES_VAULT_KEY'], 'vault_master');
 
@@ -756,6 +756,83 @@ function resolveDataDir() {
 }
 
 const AUTH_DIRECTORY_FILE = path.join(resolveDataDir(), 'auth_directory.json');
+const RUNTIME_SYNC_STATE_FILE = path.join(resolveDataDir(), 'runtime_sync_state.json');
+
+const RUNTIME_SYNC_STATE = {
+  lastSheetSyncAt: '',
+  lastSheetSyncSource: '',
+  lastUpserted: 0,
+  gasWebhookUrl: '',
+};
+
+function isValidGasWebhookSyntax(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  try {
+    const parsedUrl = new URL(clean);
+    return (
+      parsedUrl.protocol === 'https:' &&
+      parsedUrl.hostname === 'script.google.com' &&
+      parsedUrl.pathname.startsWith('/macros/s/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function loadRuntimeSyncState() {
+  try {
+    if (!fs.existsSync(RUNTIME_SYNC_STATE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(RUNTIME_SYNC_STATE_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      RUNTIME_SYNC_STATE.lastSheetSyncAt = String(raw.lastSheetSyncAt || '');
+      RUNTIME_SYNC_STATE.lastSheetSyncSource = String(raw.lastSheetSyncSource || '');
+      RUNTIME_SYNC_STATE.lastUpserted = Number(raw.lastUpserted || 0);
+      if (isValidGasWebhookSyntax(raw.gasWebhookUrl)) {
+        RUNTIME_SYNC_STATE.gasWebhookUrl = String(raw.gasWebhookUrl).trim();
+      }
+    }
+  } catch {
+    // ignore state load error
+  }
+}
+
+function saveRuntimeSyncState() {
+  try {
+    writeJsonAtomic(RUNTIME_SYNC_STATE_FILE, RUNTIME_SYNC_STATE);
+  } catch {
+    // ignore state save error
+  }
+}
+
+loadRuntimeSyncState();
+
+function resolveGasWebhookUrl() {
+  const envUrl = String(process.env.APPS_SCRIPT_WEBHOOK_URL || '').trim();
+  if (isValidGasWebhookSyntax(envUrl)) return envUrl;
+  if (isValidGasWebhookSyntax(RUNTIME_SYNC_STATE.gasWebhookUrl)) {
+    return RUNTIME_SYNC_STATE.gasWebhookUrl;
+  }
+  return '';
+}
+
+function getAcceptedSyncSecrets() {
+  const candidates = [AUTH_SYNC_SECRET, process.env.SYNAPES_SYNC_SECRET, process.env.WEBHOOK_SECRET];
+  const valid = [];
+  for (const raw of candidates) {
+    const s = String(raw || '').trim();
+    if (s && !isKnownInsecureSecret(s) && !valid.includes(s)) {
+      valid.push(s);
+    }
+  }
+  return valid;
+}
+
+function isValidAuthSyncSecret(provided) {
+  const clean = String(provided || '').trim();
+  if (!clean) return false;
+  return getAcceptedSyncSecrets().some((expected) => constantTimeVerify(clean, expected));
+}
 
 function loadBootstrapCoreAccounts() {
   const raw = String(process.env.SYNAPES_BOOTSTRAP_ADMIN_JSON || '').trim();
@@ -921,21 +998,8 @@ async function updateRegistrationPasswordRecord(regFilePath, codeClean, finalHas
 }
 
 async function pushAuthChangeToAppsScript({ code, email, fullName, passwordHash }) {
-  const gasWebhookUrl = String(process.env.APPS_SCRIPT_WEBHOOK_URL || '').trim();
+  const gasWebhookUrl = resolveGasWebhookUrl();
   if (!gasWebhookUrl) return { pushed: false, reason: 'NO_WEBHOOK_URL' };
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(gasWebhookUrl);
-  } catch {
-    return { pushed: false, reason: 'INVALID_WEBHOOK_URL' };
-  }
-  if (
-    parsedUrl.protocol !== 'https:' ||
-    parsedUrl.hostname !== 'script.google.com' ||
-    !parsedUrl.pathname.startsWith('/macros/s/')
-  ) {
-    return { pushed: false, reason: 'UNTRUSTED_WEBHOOK_HOST' };
-  }
 
   try {
     const res = await safeOutboundFetch(gasWebhookUrl, {
@@ -1294,21 +1358,8 @@ function saveAuthDirectoryToDisk() {
 loadAuthDirectory();
 
 async function verifyCredentialsViaAppsScript(codeClean, passClean) {
-  const gasWebhookUrl = String(process.env.APPS_SCRIPT_WEBHOOK_URL || '').trim();
+  const gasWebhookUrl = resolveGasWebhookUrl();
   if (!gasWebhookUrl) return null;
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(gasWebhookUrl);
-  } catch {
-    return null;
-  }
-  if (
-    parsedUrl.protocol !== 'https:' ||
-    parsedUrl.hostname !== 'script.google.com' ||
-    !parsedUrl.pathname.startsWith('/macros/s/')
-  ) {
-    return null;
-  }
 
   try {
     const legacyExact = computeLegacySha256Internal(codeClean, passClean);
@@ -2421,6 +2472,7 @@ export async function handleStudioApiRequest(req, res) {
     cleanUrl,
     AUTH_TOKEN_SECRET,
     AUTH_SYNC_SECRET,
+    isValidAuthSyncSecret,
     AUTH_DIRECTORY_MAP,
     IP_BLACKLIST,
     VERIFIED_UNLOCK_IPS,
@@ -2728,6 +2780,31 @@ export async function handleStudioApiRequest(req, res) {
   }
 
   // --------------------------------------------------------------------------
+  // SYNC DIAGNOSTIC METADATA (/api/auth/sync-status) — NO PII / NO SECRETS
+  // --------------------------------------------------------------------------
+  if (cleanUrl === '/api/auth/sync-status' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(
+      JSON.stringify({
+        success: true,
+        service: 'synapes-auto-tool',
+        accountCount: AUTH_DIRECTORY_MAP.size,
+        lastSheetSyncAt: RUNTIME_SYNC_STATE.lastSheetSyncAt || null,
+        lastSheetSyncSource: RUNTIME_SYNC_STATE.lastSheetSyncSource || null,
+        lastUpserted: Number(RUNTIME_SYNC_STATE.lastUpserted || 0),
+        hasGasWebhookUrl: Boolean(resolveGasWebhookUrl()),
+        hasSynapesSyncSecretEnv: Boolean(String(process.env.SYNAPES_SYNC_SECRET || '').trim()),
+        hasWebhookSecretEnv: Boolean(String(process.env.WEBHOOK_SECRET || '').trim()),
+        timestamp: new Date().toISOString(),
+      })
+    );
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
   // GOOGLE SHEET -> SERVER SECURE AUTH DIRECTORY SYNC (/api/auth/sheet-sync)
   // Chỉ nhận dữ liệu đã băm BCRYPT$... (KHÔNG nhận mật khẩu thô hoặc CCCD/SĐT)
   // --------------------------------------------------------------------------
@@ -2736,9 +2813,7 @@ export async function handleStudioApiRequest(req, res) {
       const providedSecret = String(req.headers['x-synapes-sync-secret'] || '').trim();
       const body = (await readJsonBody(req)) || {};
       const bodySecret = String(body.syncSecret || '').trim();
-      const validSecret =
-        constantTimeVerify(providedSecret, AUTH_SYNC_SECRET) ||
-        constantTimeVerify(bodySecret, AUTH_SYNC_SECRET);
+      const validSecret = isValidAuthSyncSecret(providedSecret) || isValidAuthSyncSecret(bodySecret);
 
       if (!validSecret) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2805,8 +2880,23 @@ export async function handleStudioApiRequest(req, res) {
         saveAuthDirectoryToDisk();
       }
 
+      RUNTIME_SYNC_STATE.lastSheetSyncAt = new Date().toISOString();
+      RUNTIME_SYNC_STATE.lastSheetSyncSource = String(body.source || 'apps_script').slice(0, 64);
+      RUNTIME_SYNC_STATE.lastUpserted = upserted;
+      if (isValidGasWebhookSyntax(body.gasWebhookUrl)) {
+        RUNTIME_SYNC_STATE.gasWebhookUrl = String(body.gasWebhookUrl).trim();
+      }
+      saveRuntimeSyncState();
+
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: true, upserted, total: AUTH_DIRECTORY_MAP.size }));
+      res.end(
+        JSON.stringify({
+          success: true,
+          upserted,
+          total: AUTH_DIRECTORY_MAP.size,
+          hasGasWebhookUrl: Boolean(resolveGasWebhookUrl()),
+        })
+      );
       return true;
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
