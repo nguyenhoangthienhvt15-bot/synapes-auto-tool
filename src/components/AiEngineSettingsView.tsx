@@ -60,6 +60,8 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     videoAiApiKey: string;
     videoAiWorkerUrl: string;
     videoAiModelId: string;
+    elevenlabsApiKey: string;
+    elevenlabsVoiceId: string;
     pluginInputMapping: string;
     pluginOutputMapping: string;
   };
@@ -96,6 +98,8 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     videoAiApiKey: cfg.videoAiEngine?.apiKey || '',
     videoAiWorkerUrl: cfg.videoAiEngine?.workerUrl || '',
     videoAiModelId: cfg.videoAiEngine?.modelId || 'cogvideox-flash',
+    elevenlabsApiKey: cfg.elevenlabs?.apiKey || '',
+    elevenlabsVoiceId: cfg.elevenlabs?.voiceId || '21m00Tcm4TlvDq8ikWAM',
     pluginInputMapping:
       cfg.plugin?.inputMapping ||
       '{\n  "prompt": "{{prompt}}",\n  "aspect_ratio": "{{aspect_ratio}}",\n  "duration": 5\n}',
@@ -148,6 +152,11 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
   const setVideoAiWorkerUrl = (v: string) => updateDraft((d) => ({ ...d, videoAiWorkerUrl: v }));
   const videoAiModelId = currentDraft.videoAiModelId;
   const setVideoAiModelId = (v: string) => updateDraft((d) => ({ ...d, videoAiModelId: v }));
+
+  const elevenlabsApiKey = currentDraft.elevenlabsApiKey;
+  const setElevenlabsApiKey = (v: string) => updateDraft((d) => ({ ...d, elevenlabsApiKey: v }));
+  const elevenlabsVoiceId = currentDraft.elevenlabsVoiceId;
+  const setElevenlabsVoiceId = (v: string) => updateDraft((d) => ({ ...d, elevenlabsVoiceId: v }));
 
   const pluginInputMapping = currentDraft.pluginInputMapping;
   const setPluginInputMapping = (v: string) => updateDraft((d) => ({ ...d, pluginInputMapping: v }));
@@ -276,6 +285,7 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
             plugin: {
               ...config.plugin,
               name: nextModels.plugin,
+              model: nextModels.plugin,
               endpointUrl: resolvedPluginEndpoint.trim(),
               apiToken: nextKeys.plugin.trim(),
               inputMapping: pluginInputMapping,
@@ -431,6 +441,7 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
         apiToken: keys.plugin.trim(),
         endpointUrl: endpoints.plugin.trim(),
         name: models.plugin,
+        model: models.plugin,
         inputMapping: pluginInputMapping,
         outputMapping: pluginOutputMapping,
       },
@@ -448,6 +459,10 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
         modelId: videoAiModelId,
         durationSec: config.videoAiEngine?.durationSec || 5,
         verifiedAt: config.videoAiEngine?.verifiedAt,
+      },
+      elevenlabs: {
+        apiKey: elevenlabsApiKey.trim(),
+        voiceId: elevenlabsVoiceId.trim() || '21m00Tcm4TlvDq8ikWAM',
       },
     };
 
@@ -524,6 +539,24 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     onUpdateConfig(updated);
     const activeVideoPreset = VIDEO_AI_ENGINE_PRESETS.find((p) => p.id === videoAiProvider);
     setTestResult(`✓ Đã lưu cấu hình Động cơ Sinh Video AI [${activeVideoPreset?.name || videoAiProvider}].`);
+    setTimeout(() => setTestResult(null), 4000);
+  };
+
+  const handleSaveElevenLabsOnly = () => {
+    if (!currentUser || !currentUser.isLoggedIn) {
+      setTestResult('⚠️ Bạn cần đăng nhập tài khoản Studio để lưu cấu hình ElevenLabs Voice API.');
+      if (onOpenLogin) onOpenLogin();
+      return;
+    }
+    const updated: AIProviderConfig = {
+      ...config,
+      elevenlabs: {
+        apiKey: elevenlabsApiKey.trim(),
+        voiceId: elevenlabsVoiceId.trim() || '21m00Tcm4TlvDq8ikWAM',
+      },
+    };
+    onUpdateConfig(updated);
+    setTestResult('✓ Đã lưu khóa ElevenLabs Studio Voice độc lập (chạy song song với LLM & Kling/Plugin Video).');
     setTimeout(() => setTestResult(null), 4000);
   };
 
@@ -1412,6 +1445,57 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
               <Sparkles className="w-4 h-4 text-emerald-700 flex-shrink-0 mt-0.5" />
               <div>
                 <strong>Tầng 2 — Hybrid Gói AI Web (0đ phí API):</strong> Nếu bạn dùng sẵn gói <em>Google AI Pro (Flow/Veo), ChatGPT Plus (Sora), hoặc credit miễn phí hàng ngày trên Kling / PixVerse / Hailuo Web</em>, bạn <strong>không cần nhập Key ở đây</strong> — hãy mở ngay tab <strong>"Gói AI Web Hybrid"</strong> bên trong trang biên tập dự án để copy Motion Prompt 1 chạm và kéo-thả clip MP4 vào từng cảnh.
+              </div>
+            </div>
+          </div>
+
+          {/* Mục 5D: Khóa Giọng Nói ElevenLabs Studio (Độc lập với Kling / Plugin Video) */}
+          <div className="p-4 rounded-xl bg-white border border-black/[0.08] space-y-3 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/5 pb-2.5">
+              <div className="flex items-center gap-2">
+                <Radio className="w-4 h-4 text-zinc-900" />
+                <div>
+                  <div className="text-xs font-bold text-zinc-950">
+                    Động Cơ Giọng Nói ElevenLabs Studio (BYOK Độc Lập)
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    Gắn khóa ElevenLabs riêng để lồng tiếng điện ảnh song song cùng Kling / Runway / Veo / Custom Plugin URL mà không bị ghi đè khóa.
+                  </div>
+                </div>
+              </div>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-zinc-100 text-zinc-700 border border-black/10 font-semibold">
+                {elevenlabsApiKey.trim().length > 10 ? 'ElevenLabs Ready ✓' : 'Tùy chọn BYOK'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+              <div className="md:col-span-5 space-y-1">
+                <label className="text-[11px] font-medium text-zinc-700">ElevenLabs API Key (xi-api-key)</label>
+                <input
+                  type="password"
+                  value={elevenlabsApiKey}
+                  onChange={(e) => setElevenlabsApiKey(e.target.value)}
+                  placeholder="sk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  className="w-full bg-white border border-black/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                />
+              </div>
+              <div className="md:col-span-4 space-y-1">
+                <label className="text-[11px] font-medium text-zinc-700">Voice ID mặc định</label>
+                <input
+                  type="text"
+                  value={elevenlabsVoiceId}
+                  onChange={(e) => setElevenlabsVoiceId(e.target.value)}
+                  placeholder="21m00Tcm4TlvDq8ikWAM"
+                  className="w-full bg-white border border-black/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                />
+              </div>
+              <div className="md:col-span-3">
+                <button
+                  type="button"
+                  onClick={handleSaveElevenLabsOnly}
+                  className="w-full px-3 py-1.5 rounded-lg bg-[#141413] hover:bg-black text-white text-xs font-semibold transition cursor-pointer shadow-2xs"
+                >
+                  Lưu Khóa ElevenLabs
+                </button>
               </div>
             </div>
           </div>

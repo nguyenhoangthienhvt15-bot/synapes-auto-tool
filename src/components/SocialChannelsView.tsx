@@ -143,6 +143,17 @@ function mergeServerChannelRecord(
 
   return list.map((c) => {
     if (c.id !== targetId) return c;
+    if (rec.status === 'disconnected') {
+      const def = DEFAULT_CHANNELS.find((d) => d.id === targetId);
+      return def ? { ...def } : {
+        ...c,
+        avatarUrl: '',
+        email: '',
+        status: 'disconnected' as const,
+        tokenExpiry: 'Chưa cấp OAuth Token',
+        connectedAt: '',
+      };
+    }
     const isReauth = rec.status === 'reauth_needed';
     const nextStatus = isReauth ? ('reauth_needed' as const) : ('connected' as const);
     return {
@@ -282,6 +293,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [inputHandle, setInputHandle] = useState('');
   const [inputEmailOrId, setInputEmailOrId] = useState('');
   const [inputOAuthToken, setInputOAuthToken] = useState('');
+  const [inputRefreshToken, setInputRefreshToken] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -340,8 +352,16 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       .then((d) => {
         if (cancelled || !d?.success || !d.channels) return;
         let next = channelsRef.current;
-        for (const rec of Object.values(d.channels) as ServerChannelRecord[]) {
-          next = mergeServerChannelRecord(next, rec);
+        const serverMap = d.channels as Record<string, ServerChannelRecord>;
+        for (const pf of ['youtube', 'tiktok', 'facebook'] as const) {
+          const rec = serverMap[pf];
+          next = mergeServerChannelRecord(
+            next,
+            rec ? rec : { platform: pf, status: 'disconnected' }
+          );
+        }
+        if (serverMap.drive) {
+          next = mergeServerChannelRecord(next, serverMap.drive);
         }
         setChannels(next);
         onUpdateChannelsRef.current?.(next);
@@ -437,6 +457,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setInputHandle('');
     setInputEmailOrId(gmailHint);
     setInputOAuthToken('');
+    setInputRefreshToken('');
     setAuthError(null);
     setIsSubmittingLogin(false);
   };
@@ -550,6 +571,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
           handleOrUrl: handleClean,
           emailOrId: emailOrIdClean,
           oauthToken: tokenClean,
+          ...(plat === 'tiktok' && inputRefreshToken.trim() ? { refreshToken: inputRefreshToken.trim() } : {}),
         }),
       });
       const data = await resp.json().catch(() => ({}));
@@ -676,7 +698,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         setChannels(updated);
         onUpdateChannels?.(updated);
         showToast(
-          `✅ [${data.liveVerified ? 'Live Google API Verified' : 'Server Verified'}]: Kênh "${data.channelName || channel.name}" (${data.handleOrUrl || channel.handle}) sẵn sàng (${data.maskedToken}${data.expiresIn ? ` • còn ${Math.round(Number(data.expiresIn) / 60)} phút` : ''}).`
+          `✅ [${data.liveVerified ? 'Live API Verified' : 'Server Verified'}]: Kênh "${data.channelName || channel.name}" (${data.handleOrUrl || channel.handle}) sẵn sàng (${data.maskedToken}${data.expiresIn ? ` • còn ${Math.round(Number(data.expiresIn) / 60)} phút` : ''}).`
         );
       } else {
         if (resp.status === 401 || data?.status === 'reauth_needed') {
@@ -815,6 +837,17 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
             <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
           </svg>
           <span>Facebook Fanpage</span>
+        </button>
+
+        <button
+          onClick={() => setActiveFilter('drive')}
+          className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${activeFilter === 'drive'
+              ? 'bg-zinc-900 text-white'
+              : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+            }`}
+        >
+          <HardDrive className="w-3.5 h-3.5 text-emerald-600" />
+          <span>Google Drive</span>
         </button>
       </div>
 
@@ -1068,7 +1101,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     <p className="text-zinc-500 text-xs">
                       {loginModalPlatform === 'drive'
                         ? 'Ủy quyền Google Drive API (drive.file) qua OAuth 2.0 thực tế'
-                        : 'Ủy quyền OAuth 2.0 & YouTube Data API v3 để đồng bộ kênh thật'}
+                        : loginModalPlatform === 'tiktok'
+                          ? 'Ủy quyền TikTok Content Posting API v2 (video.upload, video.publish)'
+                          : loginModalPlatform === 'facebook'
+                            ? 'Ủy quyền Meta Graph API v21.0 (pages_manage_posts, reels_upload)'
+                            : 'Ủy quyền OAuth 2.0 & YouTube Data API v3 để đồng bộ kênh thật'}
                     </p>
                   </div>
                 </div>
@@ -1318,6 +1355,21 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     />
                   </div>
 
+                  {loginModalPlatform === 'tiktok' && (
+                    <div>
+                      <label className="text-zinc-700 font-medium block mb-1">
+                        TikTok Refresh Token (tùy chọn — bật tự động gia hạn Token 24h)
+                      </label>
+                      <input
+                        type="password"
+                        placeholder="rft.xxx... (Để trống nếu chỉ dùng Access Token thủ công)"
+                        value={inputRefreshToken}
+                        onChange={(e) => setInputRefreshToken(e.target.value)}
+                        className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 font-mono focus:outline-none focus:bg-white focus:border-zinc-900"
+                      />
+                    </div>
+                  )}
+
                   <div>
                     <label className="text-zinc-700 font-medium block mb-1">
                       {loginModalPlatform === 'drive'
@@ -1394,7 +1446,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                       className="btn-primary disabled:opacity-60"
                     >
                       {isSubmittingLogin
-                        ? 'Đang xác thực với Google...'
+                        ? `Đang xác thực với ${loginModalPlatform === 'tiktok' ? 'TikTok' : loginModalPlatform === 'facebook' ? 'Meta Graph' : 'Google'}...`
                         : loginModalPlatform === 'drive'
                           ? 'Xác Nhận & Cấp Quyền Google Drive'
                           : 'Xác Thực & Liên Kết Kênh'}

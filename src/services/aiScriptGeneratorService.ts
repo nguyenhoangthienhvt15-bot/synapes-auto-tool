@@ -3498,9 +3498,11 @@ export async function generateAiVideoScript(
         throw createUserAbortError();
       }
       console.warn('Live LLM API fallback triggered:', err);
-      actualModelUsed = 'SYNAPES Studio Creative Engine';
-      engineMessage = `Đã kích hoạt Động cơ Biên kịch Thông minh SYNAPES Studio cho "${coreSubject}".`;
       const errMessage = err instanceof Error ? err.message : String(err || '');
+      actualModelUsed = 'SYNAPES Studio Fallback Template';
+      engineMessage = hasRealLlmKey
+        ? `⚠️ LLM API (${provider}/${model}) không phản hồi (${errMessage.slice(0, 140) || 'Quota/timeout'}). Đã chuyển sang khuôn mẫu dự phòng cục bộ cho "${coreSubject}".`
+        : `Đang dùng khuôn mẫu biên kịch cục bộ cho "${coreSubject}" (chưa gắn API Key LLM).`;
       capturedTelemetry = {
         provider: 'synapes-studio-core',
         model: actualModelUsed,

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'path';
+import crypto from 'node:crypto';
 import {
   MODEL_3D_STYLE_CATALOG_SERVER,
   validateMultiViewRequestServer,
@@ -14,6 +15,8 @@ import {
   persistRenderedVideoServer,
   resolveNormalizedVideoProvider,
   sanitizePublicRenderJobRecord,
+  extractCommonVideoUrl,
+  buildKlingJwtToken,
 } from '../videoAiOrchestrator.mjs';
 
 export async function handleAssets3dPluginRoutes(ctx) {
@@ -692,6 +695,7 @@ export async function handleAssets3dPluginRoutes(ctx) {
           else break;
         }
         RENDER_JOBS_MAP.set(outcome.jobRecord.jobId, outcome.jobRecord);
+        await persistRenderJobsToDisk(RENDER_JOBS_MAP);
         const pub = sanitizePublicRenderJobRecord(outcome.jobRecord);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(
@@ -707,37 +711,94 @@ export async function handleAssets3dPluginRoutes(ctx) {
       }
 
       try {
+        const genericHeaders = { 'Content-Type': 'application/json' };
+        if (apiKey) genericHeaders.Authorization = `Bearer ${apiKey}`;
         const upstreamRes = await safeOutboundFetch(endpoint, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-          },
+          headers: genericHeaders,
           body: JSON.stringify(body.payload || {}),
           timeoutMs: 60000,
         });
         if (upstreamRes.ok) {
           const upstreamData = await upstreamRes.json().catch(() => ({}));
-          const jobId = upstreamData?.jobId || upstreamData?.task_id || `job_${Date.now()}`;
-          RENDER_JOBS_MAP.set(jobId, {
+          const upstreamJobId = String(
+            upstreamData?.jobId || upstreamData?.task_id || upstreamData?.id || upstreamData?.request_id || ''
+          ).trim();
+          const outputMappingStr = String(body.outputMapping || '').trim();
+          const immediateVideoUrl = extractCommonVideoUrl(upstreamData, outputMappingStr);
+          const rawPollCandidate = String(
+            upstreamData?.status_url ||
+              upstreamData?.poll_url ||
+              upstreamData?.urls?.get ||
+              upstreamData?.data?.status_url ||
+              upstreamData?.data?.poll_url ||
+              upstreamData?.data?.urls?.get ||
+              ''
+          ).trim();
+          let resolvedPollUrl = '';
+          if (rawPollCandidate) {
+            if (/^https:\/\//i.test(rawPollCandidate)) {
+              resolvedPollUrl = rawPollCandidate;
+            } else if (rawPollCandidate.startsWith('/')) {
+              try {
+                resolvedPollUrl = new URL(rawPollCandidate, endpoint).href;
+              } catch {
+                resolvedPollUrl = '';
+              }
+            }
+          } else if (upstreamJobId) {
+            resolvedPollUrl = `${endpoint.replace(/\/+$/, '')}/${encodeURIComponent(upstreamJobId)}`;
+          }
+
+          const jobId = `job_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+          const genericRecord = {
             jobId,
+            upstreamJobId: upstreamJobId || undefined,
             ownerUserCode: auth.userCode,
-            status: upstreamData?.status || 'queued',
-            provider,
+            status: immediateVideoUrl
+              ? 'completed'
+              : resolvedPollUrl
+                ? 'processing'
+                : upstreamData?.status || 'queued',
+            provider: normalizedProvider,
+            videoUrl: immediateVideoUrl || '',
             createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
             data: upstreamData,
-          });
+            _internalAuth: {
+              provider: 'custom-plugin-url',
+              apiKey,
+              pollUrl: resolvedPollUrl,
+              pollMethod: 'GET',
+              outputMapping: outputMappingStr,
+            },
+          };
+
+          if (genericRecord.status === 'completed' && !genericRecord.savedFilePath) {
+            await persistRenderedVideoServer({
+              record: genericRecord,
+              dataDir: path.resolve(process.cwd(), 'data'),
+              resolveAndValidateSafeUrl,
+              safeOutboundFetch,
+            });
+          }
+
+          while (RENDER_JOBS_MAP.size >= 300) {
+            const oldest = RENDER_JOBS_MAP.keys().next().value;
+            if (oldest !== undefined) RENDER_JOBS_MAP.delete(oldest);
+            else break;
+          }
+          RENDER_JOBS_MAP.set(jobId, genericRecord);
+          await persistRenderJobsToDisk(RENDER_JOBS_MAP);
+          const pubGeneric = sanitizePublicRenderJobRecord(genericRecord);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(
             JSON.stringify({
               success: true,
               dispatched: true,
-              jobId,
-              status: upstreamData?.status || 'queued',
               mode: 'live_api_verified',
-              provider,
               statusCode: upstreamRes.status,
-              data: upstreamData,
+              ...pubGeneric,
             })
           );
           return true;
@@ -871,7 +932,10 @@ export async function handleAssets3dPluginRoutes(ctx) {
           }))
           .filter((m) => {
             if (!m.id || nonScriptRe.test(m.id)) return false;
-            if (provider === 'openai') return /^(gpt-|o1|o3|o4|chatgpt-)/i.test(m.id);
+            if (provider === 'openai') {
+              const isOfficialOpenAi = /^https:\/\/api\.openai\.com(?:\/|$)/i.test(baseEndpoint);
+              return isOfficialOpenAi ? /^(gpt-|o1|o3|o4|chatgpt-)/i.test(m.id) : true;
+            }
             return true;
           });
       }
@@ -928,17 +992,250 @@ export async function handleAssets3dPluginRoutes(ctx) {
         }
       }
 
-      const isKnownVendorEndpoint = /(?:api\.elevenlabs\.io|api\.openai\.com|generativelanguage\.googleapis\.com)/i.test(rawEndpoint);
+      const isKnownVendorEndpoint =
+        /(?:api\.elevenlabs\.io|api\.openai\.com|generativelanguage\.googleapis\.com|api\.klingai\.com|api\.dev\.runwayml\.com|queue\.fal\.run|api\.fal\.ai|open\.bigmodel\.cn|api\.anthropic\.com|api\.x\.ai)/i.test(
+          rawEndpoint
+        );
       const isElevenLabsKey = /^sk_[a-f0-9]{40,64}$/i.test(apiKey) || /elevenlabs\.io/i.test(rawEndpoint);
+      const isKlingKey =
+        /api\.klingai\.com/i.test(rawEndpoint) ||
+        (!hasExplicitHttpsUrl && /^[A-Za-z0-9_-]{8,}:[A-Za-z0-9_-]{12,}$/.test(apiKey) && !/^fal/i.test(apiKey));
+      const isRunwayKey =
+        /api\.dev\.runwayml\.com/i.test(rawEndpoint) || (!hasExplicitHttpsUrl && /^key_[A-Za-z0-9_-]{20,}$/.test(apiKey));
+      const isFalKey = /queue\.fal\.run|api\.fal\.ai/i.test(rawEndpoint);
+      const isZhipuKey = /open\.bigmodel\.cn/i.test(rawEndpoint);
+      const isClaudeKey =
+        /api\.anthropic\.com/i.test(rawEndpoint) || (!hasExplicitHttpsUrl && /^sk-ant-[A-Za-z0-9_-]{20,}$/.test(apiKey));
+      const isGrokKey =
+        /api\.x\.ai/i.test(rawEndpoint) || (!hasExplicitHttpsUrl && /^xai-[A-Za-z0-9_-]{20,}$/.test(apiKey));
       const isOpenAiKey =
         (!hasExplicitHttpsUrl || /api\.openai\.com/i.test(rawEndpoint)) &&
         /^sk-(proj-)?[A-Za-z0-9_-]{20,}$/.test(apiKey) &&
+        !/^sk-ant-/i.test(apiKey) &&
         !/^sk_[a-f0-9]{40,64}$/i.test(apiKey);
       const isGeminiKey =
         (!hasExplicitHttpsUrl || /generativelanguage\.googleapis\.com/i.test(rawEndpoint)) &&
         /^AIza[A-Za-z0-9_-]{20,}$/.test(apiKey);
 
       try {
+        // 0. VIDEO AI TOOL PROVIDERS (Kling AI JWT, RunwayML, fal.ai, Zhipu BigModel, Claude, Grok)
+        if (isKlingKey && apiKey.length >= 10) {
+          const jwtToken = buildKlingJwtToken(apiKey);
+          const probeRes = await safeOutboundFetch(
+            'https://api.klingai.com/v1/videos/text2video?pageNum=1&pageSize=1',
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${jwtToken}`, Accept: 'application/json' },
+              timeoutMs: 10000,
+            }
+          );
+          const data = await probeRes.json().catch(() => null);
+          if (probeRes.ok && (data?.code === 0 || data?.code === undefined)) {
+            const models = [
+              { id: 'kling-v2-6', name: 'Kling 2.6 Pro', tag: 'Kling Official • Cinema 1080p', isLiveFromKey: true, isRecommended: true, brand: 'kling' },
+              { id: 'kling-v2-5-turbo', name: 'Kling 2.5 Turbo', tag: 'Kling Official • Fast I2V & T2V', isLiveFromKey: true, brand: 'kling' },
+            ];
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              discoveryMode: 'kling_jwt_verified',
+              vendor: 'Kling AI (Kuaishou)',
+              endpoint: 'https://api.klingai.com/v1/videos/text2video',
+              models,
+              message: `Đã ký JWT HS256 & xác thực thật Kling Official API (${models.length} mô hình sẵn sàng).`,
+            }));
+            return true;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            success: false,
+            vendor: 'Kling AI (Kuaishou)',
+            endpoint: 'https://api.klingai.com/v1/videos/text2video',
+            httpStatus: probeRes.status,
+            models: [],
+            message: `Kling API từ chối AccessKey:SecretKey (HTTP ${probeRes.status}): ${data?.message || 'Kiểm tra lại cặp AccessKey:SecretKey'}`,
+          }));
+          return true;
+        }
+
+        if (isRunwayKey && apiKey.length >= 10) {
+          const probeRes = await safeOutboundFetch('https://api.dev.runwayml.com/v1/organization', {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'X-Runway-Version': '2024-11-06',
+              Accept: 'application/json',
+            },
+            timeoutMs: 10000,
+          });
+          const data = await probeRes.json().catch(() => null);
+          if (probeRes.ok) {
+            const credits = data?.creditBalance !== undefined ? ` • ${data.creditBalance} credits` : '';
+            const models = [
+              { id: 'gen4_turbo', name: 'Runway Gen-4 Turbo', tag: `RunwayML Live${credits}`, isLiveFromKey: true, isRecommended: true, brand: 'runway' },
+              { id: 'gen3a_turbo', name: 'Runway Gen-3 Alpha Turbo', tag: 'RunwayML Live • I2V/T2V', isLiveFromKey: true, brand: 'runway' },
+            ];
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              discoveryMode: 'runway_org_verified',
+              vendor: 'RunwayML',
+              endpoint: 'https://api.dev.runwayml.com/v1/image_to_video',
+              models,
+              message: `Đã xác thực thật RunwayML Dev API${credits} (${models.length} mô hình).`,
+            }));
+            return true;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            success: false,
+            vendor: 'RunwayML',
+            endpoint: 'https://api.dev.runwayml.com/v1/image_to_video',
+            httpStatus: probeRes.status,
+            models: [],
+            message: `RunwayML API từ chối Key (HTTP ${probeRes.status}): ${data?.error || 'Key không hợp lệ'}`,
+          }));
+          return true;
+        }
+
+        if (isFalKey && apiKey.length >= 8) {
+          const probeRes = await safeOutboundFetch('https://api.fal.ai/v1/models?limit=12', {
+            method: 'GET',
+            headers: { Authorization: `Key ${apiKey}`, Accept: 'application/json' },
+            timeoutMs: 10000,
+          });
+          const data = await probeRes.json().catch(() => null);
+          if (probeRes.ok) {
+            const rawArr = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
+            const liveModels = rawArr
+              .slice(0, 12)
+              .map((m) => ({
+                id: String(m.endpoint_id || m.id || ''),
+                name: String(m.metadata?.display_name || m.endpoint_id || m.id || ''),
+                tag: 'fal.ai Queue Live',
+                isLiveFromKey: true,
+                brand: 'fal-ai',
+              }))
+              .filter((m) => m.id);
+            const models =
+              liveModels.length > 0
+                ? liveModels
+                : [
+                    { id: 'fal-ai/kling-video/v1.6/standard/image-to-video', name: 'fal.ai Kling 1.6 I2V', tag: 'fal.ai Verified', isLiveFromKey: true, isRecommended: true, brand: 'fal-ai' },
+                    { id: 'fal-ai/veo2', name: 'fal.ai Google Veo 2', tag: 'fal.ai Verified', isLiveFromKey: true, brand: 'fal-ai' },
+                    { id: 'fal-ai/minimax/video-01', name: 'fal.ai Hailuo MiniMax', tag: 'fal.ai Verified', isLiveFromKey: true, brand: 'fal-ai' },
+                  ];
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              discoveryMode: 'fal_key_verified',
+              vendor: 'fal.ai',
+              endpoint: 'https://queue.fal.run',
+              models,
+              message: `Đã xác thực thật fal.ai API Key (${models.length} mô hình video khả dụng).`,
+            }));
+            return true;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            success: false,
+            vendor: 'fal.ai',
+            endpoint: 'https://queue.fal.run',
+            httpStatus: probeRes.status,
+            models: [],
+            message: `fal.ai từ chối API Key (HTTP ${probeRes.status}).`,
+          }));
+          return true;
+        }
+
+        if (isZhipuKey && apiKey.length >= 8) {
+          const probeRes = await safeOutboundFetch('https://open.bigmodel.cn/api/paas/v4/models', {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+            timeoutMs: 10000,
+          });
+          const data = await probeRes.json().catch(() => null);
+          if (probeRes.ok) {
+            const models = [
+              { id: 'cogvideox-flash', name: 'CogVideoX-Flash ($0 Free)', tag: 'Zhipu BigModel Verified', isLiveFromKey: true, isRecommended: true, brand: 'zhipu-cogvideox' },
+              { id: 'cogvideox-2', name: 'CogVideoX-2 Pro', tag: 'Zhipu BigModel Verified', isLiveFromKey: true, brand: 'zhipu-cogvideox' },
+            ];
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              discoveryMode: 'zhipu_verified',
+              vendor: 'Zhipu AI BigModel',
+              endpoint: 'https://open.bigmodel.cn/api/paas/v4/videos/generations',
+              models,
+              message: `Đã xác thực thật Zhipu BigModel API Key (${models.length} mô hình CogVideoX).`,
+            }));
+            return true;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            success: false,
+            vendor: 'Zhipu AI BigModel',
+            httpStatus: probeRes.status,
+            models: [],
+            message: `Zhipu BigModel từ chối API Key (HTTP ${probeRes.status}): ${data?.error?.message || 'Key không hợp lệ'}`,
+          }));
+          return true;
+        }
+
+        if (isClaudeKey && apiKey.length >= 10) {
+          const probeRes = await safeOutboundFetch('https://api.anthropic.com/v1/models', {
+            method: 'GET',
+            headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', Accept: 'application/json' },
+            timeoutMs: 10000,
+          });
+          const data = await probeRes.json().catch(() => null);
+          if (probeRes.ok && Array.isArray(data?.data)) {
+            const models = data.data.slice(0, 20).map((m) => ({
+              id: String(m.id),
+              name: String(m.display_name || m.id),
+              tag: 'Anthropic Claude Live',
+              isLiveFromKey: true,
+              brand: 'claude',
+            }));
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              vendor: 'Anthropic Claude',
+              endpoint: 'https://api.anthropic.com/v1',
+              models,
+              message: `Đã đọc thật ${models.length} mô hình từ Anthropic Claude Key.`,
+            }));
+            return true;
+          }
+        }
+
+        if (isGrokKey && apiKey.length >= 10) {
+          const probeRes = await safeOutboundFetch('https://api.x.ai/v1/models', {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+            timeoutMs: 10000,
+          });
+          const data = await probeRes.json().catch(() => null);
+          if (probeRes.ok && Array.isArray(data?.data)) {
+            const models = data.data.slice(0, 20).map((m) => ({
+              id: String(m.id),
+              name: String(m.id),
+              tag: 'xAI Grok Live',
+              isLiveFromKey: true,
+              brand: 'grok',
+            }));
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+              success: true,
+              vendor: 'xAI Grok',
+              endpoint: 'https://api.x.ai/v1',
+              models,
+              message: `Đã đọc thật ${models.length} mô hình từ xAI Grok Key.`,
+            }));
+            return true;
+          }
+        }
+
         // 1. Custom / Third-party Explicit Endpoint FIRST (không bị prefix sk- ép sang api.openai.com)
         if (hasExplicitHttpsUrl && !isKnownVendorEndpoint) {
           const parsedUrl = new URL(rawEndpoint);

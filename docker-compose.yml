@@ -15,7 +15,7 @@ services:
       - synapes_cloud
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-latest
+    image: ghcr.io/berriai/litellm:main-stable
     restart: unless-stopped
     volumes:
       - ./litellm_config.yaml:/app/config.yaml:ro
@@ -25,8 +25,9 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-    ports:
-      - "4000:4000"
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in .env}
+    expose:
+      - "4000"
     networks:
       - synapes_cloud
 
@@ -36,11 +37,14 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
+      NODE_ENV: production
       LITELLM_BASE_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in .env}
       REDIS_URL: redis://redis:6379/0
       COMFYUI_WORKER_URL: ${COMFYUI_WORKER_URL:-}
-    ports:
-      - "8000:8000"
+      SWARM_INTERNAL_TOKEN: ${SWARM_INTERNAL_TOKEN:?Set SWARM_INTERNAL_TOKEN in .env}
+    expose:
+      - "8000"
     depends_on:
       redis:
         condition: service_healthy
@@ -57,21 +61,23 @@ services:
     environment:
       NODE_ENV: production
       PORT: ${PORT:-10000}
-      TRUST_PROXY: ${TRUST_PROXY:-1}
+      TRUST_PROXY: "1"
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:4173,http://127.0.0.1:4173}
       REDIS_URL: redis://redis:6379/0
       SWARM_AGENT_URL: http://swarm-orchestrator:8000
+      SWARM_INTERNAL_TOKEN: ${SWARM_INTERNAL_TOKEN:?Set SWARM_INTERNAL_TOKEN in .env}
       LITELLM_GATEWAY_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in .env}
       COMFYUI_WORKER_URL: ${COMFYUI_WORKER_URL:-}
-      MASTER_VAULT_KEY: ${MASTER_VAULT_KEY:-}
-      JWT_SECRET: ${JWT_SECRET:-}
+      MASTER_VAULT_KEY: ${MASTER_VAULT_KEY:?Set MASTER_VAULT_KEY in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
-      SYNAPES_SYNC_SECRET: ${SYNAPES_SYNC_SECRET:-}
-      SYNAPES_MASTER_KEY: ${SYNAPES_MASTER_KEY:-}
+      SYNAPES_SYNC_SECRET: ${SYNAPES_SYNC_SECRET:?Set SYNAPES_SYNC_SECRET in .env}
+      SYNAPES_MASTER_KEY: ${SYNAPES_MASTER_KEY:?Set SYNAPES_MASTER_KEY in .env}
     volumes:
       - synapes_data:/app/data
-    ports:
-      - "10000:10000"
+    expose:
+      - "10000"
     depends_on:
       redis:
         condition: service_healthy

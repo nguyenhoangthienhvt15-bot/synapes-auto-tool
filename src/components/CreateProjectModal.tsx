@@ -57,6 +57,7 @@ import {
 import { getSavedClonedVoiceProfiles } from '../services/voiceStudioService';
 import { dispatchScriptToPluginEngine } from '../services/pluginWebhookService';
 import { routeSemanticPipeline } from '../services/semanticPipelineRouter';
+import { parsePromptPipelineCommands } from '../services/promptPipelineOrchestrator';
 import { runMultiAgentWritersRoom, WritersRoomSessionResult } from '../services/multiAgentWritersRoom';
 import { AiProviderDropdown, AiModelDropdown, ProviderBrandLogo } from './AiProviderDropdown';
 import { MultiView3DBuilderSection } from './MultiView3DBuilderSection';
@@ -713,16 +714,25 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     onClose();
   };
 
+  const promptPipelinePlan = parsePromptPipelineCommands(promptText, aiConfig, {
+    provider: selectedProvider,
+    model: selectedModel,
+    pluginId: selectedPluginTool,
+    pluginModel: selectedPluginModel,
+    pluginEndpoint: effectivePluginEndpoint,
+    pluginToken: effectivePluginToken,
+  });
+
   // Bước 2: Model AI gợi ý kịch bản
   const handleSuggestScript = async () => {
-    const finalPrompt = promptText.trim();
+    const finalPrompt = promptPipelinePlan.cleanPrompt;
     if (!finalPrompt) return;
 
-    if (!canStartWorkflow) {
+    if (!canStartWorkflow && !promptPipelinePlan.video.hasCredential) {
       setKeyErrorNotice(
         isPure3DWorkflow
           ? 'Dự án 3D thuần BYOK cần ít nhất 1 LLM API Key (Gemini/OpenAI...), 3D Engine Key/Worker ở mục 5B, hoặc Token Plugin ở mục 3.'
-          : 'Bắt buộc phải kết nối Plugin tạo video (API Token & Endpoint) trước khi tạo kịch bản hoặc khởi tạo video.'
+          : 'Bắt buộc phải kết nối Plugin tạo video (API Token & Endpoint hoặc lệnh @plugin:https://...) trước khi tạo kịch bản hoặc khởi tạo video.'
       );
       return;
     }
@@ -731,16 +741,20 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    const effProvider = promptPipelinePlan.llm.provider;
+    const effModel = promptPipelinePlan.llm.model;
+    const effVideoModel = promptPipelinePlan.video.modelId || selectedPluginModel || activePluginPreset.name;
+
     setIsGenerating(true);
     setGenerationStep(
-      `Model AI (${selectedModel}) & Plugin (${selectedPluginModel || activePluginPreset.name}) đang phân tích đề tài & gợi ý kịch bản...`
+      `Model AI (${effModel}) & Plugin (${effVideoModel}) đang phân tích đề tài & gợi ý kịch bản...`
     );
     setGenerationPercent(20);
     setKeyErrorNotice(null);
 
     try {
-      const apiKey = getProviderApiKey(selectedProvider, aiConfig);
-      const endpoint = getProvCfg(aiConfig, selectedProvider).endpointUrl;
+      const apiKey = promptPipelinePlan.llm.apiKey || getProviderApiKey(effProvider, aiConfig);
+      const endpoint = promptPipelinePlan.llm.endpointUrl || getProvCfg(aiConfig, effProvider).endpointUrl;
 
       const generated = await generateAiVideoScript({
         prompt: finalPrompt,
@@ -760,11 +774,11 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         attachedAudioUrl: attachedAudio?.objectUrl,
         attachedAudioName: attachedAudio?.name,
         signal: controller.signal,
-        provider: selectedProvider,
-        model: selectedModel,
+        provider: effProvider,
+        model: effModel,
         apiKey,
         endpointUrl: endpoint,
-        fallbackProviders: buildConfiguredFallbackProviders(selectedProvider),
+        fallbackProviders: buildConfiguredFallbackProviders(effProvider),
         preHarvestedResearch: harvestedResearch,
         writersRoomDirective: writersRoomResult?.consolidatedPromptDirective,
         onProgress: (stepText, pct) => {
@@ -862,14 +876,14 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
 
   // Bước 3 & 4: Gửi kịch bản sang công cụ Plugin và chuyển sản phẩm video về Bàn Chờ Duyệt
   const handleDispatchScriptToPlugin = async () => {
-    const finalPrompt = promptText.trim();
+    const finalPrompt = promptPipelinePlan.cleanPrompt;
     if (!finalPrompt) return;
 
-    if (!canStartWorkflow) {
+    if (!canStartWorkflow && !promptPipelinePlan.video.hasCredential) {
       setKeyErrorNotice(
         isPure3DWorkflow
           ? 'Dự án 3D thuần BYOK cần ít nhất 1 LLM API Key, 3D Engine Key/Worker ở mục 5B, hoặc Token Plugin ở mục 3.'
-          : 'Bắt buộc phải kết nối Plugin tạo video (API Token & Endpoint) trước khi gửi tạo dự án.'
+          : 'Bắt buộc phải kết nối Plugin tạo video (API Token & Endpoint hoặc lệnh @plugin:https://...) trước khi gửi tạo dự án.'
       );
       return;
     }
@@ -886,13 +900,15 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
 
       // Nếu chưa chạy gợi ý trước đó, tạo kịch bản ngay
       if (!scriptToDispatch) {
+        const effLlmProv = promptPipelinePlan.llm.provider;
+        const effLlmMod = promptPipelinePlan.llm.model;
         setGenerationStep(
-          `Model AI (${selectedModel}) & Plugin (${selectedPluginModel || activePluginPreset.name}) đang khởi tạo kịch bản...`
+          `Model AI (${effLlmMod}) & Plugin (${promptPipelinePlan.video.modelId || selectedPluginModel || activePluginPreset.name}) đang khởi tạo kịch bản...`
         );
         setGenerationPercent(18);
 
-        const apiKey = getProviderApiKey(selectedProvider, aiConfig);
-        const endpoint = getProvCfg(aiConfig, selectedProvider).endpointUrl;
+        const apiKey = promptPipelinePlan.llm.apiKey || getProviderApiKey(effLlmProv, aiConfig);
+        const endpoint = promptPipelinePlan.llm.endpointUrl || getProvCfg(aiConfig, effLlmProv).endpointUrl;
 
         scriptToDispatch = await generateAiVideoScript({
           prompt: finalPrompt,
@@ -912,11 +928,11 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
           attachedAudioUrl: attachedAudio?.objectUrl,
           attachedAudioName: attachedAudio?.name,
           signal: controller.signal,
-          provider: selectedProvider,
-          model: selectedModel,
+          provider: effLlmProv,
+          model: effLlmMod,
           apiKey,
           endpointUrl: endpoint,
-          fallbackProviders: buildConfiguredFallbackProviders(selectedProvider),
+          fallbackProviders: buildConfiguredFallbackProviders(effLlmProv),
           preHarvestedResearch: harvestedResearch,
           writersRoomDirective: writersRoomResult?.consolidatedPromptDirective,
           onProgress: (stepText, pct) => {
@@ -944,10 +960,14 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         };
       }
 
-      const provMeta = PROVIDERS.find((p) => p.id === selectedProvider);
-      const pluginPreset = PLUGIN_PRESETS.find((p) => p.id === selectedPluginTool) || PLUGIN_PRESETS[0];
-      const pluginEndpoint = effectivePluginEndpoint || pluginPreset.endpointUrl;
-      const pluginToken = effectivePluginToken;
+      const effProvider = promptPipelinePlan.llm.provider;
+      const effModel = promptPipelinePlan.llm.model;
+      const effPluginId = promptPipelinePlan.video.pluginId || selectedPluginTool;
+      const effPluginModel = promptPipelinePlan.video.modelId || selectedPluginModel;
+      const provMeta = PROVIDERS.find((p) => p.id === effProvider);
+      const pluginPreset = PLUGIN_PRESETS.find((p) => p.id === effPluginId) || PLUGIN_PRESETS[0];
+      const pluginEndpoint = promptPipelinePlan.video.endpointUrl || effectivePluginEndpoint || pluginPreset.endpointUrl;
+      const pluginToken = promptPipelinePlan.video.apiKey || effectivePluginToken;
 
       const result = await dispatchScriptToPluginEngine({
         scriptResult: scriptToDispatch,
@@ -959,15 +979,16 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
         attachedImages,
         attachedAudioUrl: attachedAudioRole === 'voiceover' ? attachedAudio?.objectUrl : undefined,
         signal: controller.signal,
-        scriptModelName: selectedPluginModel ? `${selectedModel} → ${selectedPluginModel}` : selectedModel,
-        scriptProviderName: provMeta?.name || selectedProvider,
-        pluginId: selectedPluginTool,
+        scriptModelName: effPluginModel ? `${effModel} → ${effPluginModel}` : effModel,
+        scriptProviderName: provMeta?.name || effProvider,
+        pluginId: effPluginId,
+        pluginModel: effPluginModel,
         pluginEndpoint,
         pluginToken,
         pluginInputMapping: aiConfig.plugin?.inputMapping,
         pluginOutputMapping: aiConfig.plugin?.outputMapping,
         videoAiEngine: aiConfig.videoAiEngine,
-        userPrompt: finalPrompt,
+        userPrompt: promptPipelinePlan.cleanPrompt,
         onProgress: (stepText, pct) => {
           if (!isMountedRef.current || controller.signal.aborted) return;
           setGenerationStep(stepText);

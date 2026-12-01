@@ -100,7 +100,9 @@ export async function deconstructVideoDna(options: {
         ? config.claude?.apiKey
         : activeProvider === 'openai'
           ? config.openai?.apiKey
-          : config.gemini?.apiKey || '';
+          : activeProvider === 'grok'
+            ? config.grok?.apiKey
+            : config.gemini?.apiKey || '';
   const activeModel =
     activeProvider === 'deepseek'
       ? config.deepseek?.model || 'deepseek-chat'
@@ -108,7 +110,19 @@ export async function deconstructVideoDna(options: {
         ? config.claude?.model || 'claude-3-5-sonnet-20241022'
         : activeProvider === 'openai'
           ? config.openai?.model || 'gpt-4o-mini'
-          : config.gemini?.model || 'gemini-2.5-flash';
+          : activeProvider === 'grok'
+            ? config.grok?.model || 'grok-2'
+            : config.gemini?.model || 'gemini-2.5-flash';
+  const activeEndpointUrl =
+    activeProvider === 'deepseek'
+      ? config.deepseek?.endpointUrl || ''
+      : activeProvider === 'claude'
+        ? config.claude?.endpointUrl || ''
+        : activeProvider === 'openai'
+          ? config.openai?.endpointUrl || ''
+          : activeProvider === 'grok'
+            ? config.grok?.endpointUrl || ''
+            : '';
 
   const geminiKey = config.gemini?.apiKey || (activeProvider === 'gemini' ? activeKey : '') || '';
   const geminiEndpoint = 'https://generativelanguage.googleapis.com/v1beta';
@@ -128,6 +142,7 @@ export async function deconstructVideoDna(options: {
         provider: activeKey ? activeProvider : geminiKey ? 'gemini' : activeProvider,
         apiKey: activeKey || geminiKey,
         model: activeKey ? activeModel : geminiModel,
+        endpointUrl: activeKey ? activeEndpointUrl : '',
       }),
     });
 
@@ -295,9 +310,20 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT ĐỐI TƯỢNG JSON (KHÔNG KÈM TEXT GIẢI
     }
   }
 
-  // 3. Fallback: Bản mẫu DNA Video triệu view theo tiêu đề thật
-  onProgress?.('Khởi tạo khuôn mẫu DNA Video Triệu View tối ưu...', 100);
-  return generateCuratedVideoDna(videoUrl, realTitle, realAuthor, videoMeta?.embedUrl, videoMeta?.thumbnailUrl);
+  // 3. Fallback: Bản mẫu DNA Video khi Backend & LLM đều không phản hồi (ghi rõ cảnh báo minh bạch)
+  onProgress?.('⚠️ Không thể kết nối AI phân tích trực tiếp — đang hiển thị khuôn mẫu dự phòng...', 100);
+  const fallbackDna = generateCuratedVideoDna(videoUrl, realTitle, realAuthor, videoMeta?.embedUrl, videoMeta?.thumbnailUrl);
+  return {
+    ...fallbackDna,
+    engineMeta: {
+      mode: 'semantic-fallback',
+      provider: activeProvider,
+      modelUsed: 'Client Fallback Template',
+      warning: activeKey || geminiKey
+        ? 'Backend & LLM API không phản hồi — đang hiển thị dữ liệu mẫu dự phòng (không phải phân tích AI trực tiếp).'
+        : 'Chưa gắn API Key LLM — đang hiển thị dữ liệu mẫu dự phòng.',
+    },
+  };
 }
 
 /**
@@ -322,7 +348,9 @@ export async function synthesizeClonedProject(options: {
         ? config.claude?.apiKey
         : activeProvider === 'openai'
           ? config.openai?.apiKey
-          : config.gemini?.apiKey || '';
+          : activeProvider === 'grok'
+            ? config.grok?.apiKey
+            : config.gemini?.apiKey || '';
 
   const modelName =
     activeProvider === 'deepseek'
@@ -331,7 +359,20 @@ export async function synthesizeClonedProject(options: {
         ? config.claude?.model || 'claude-3-7-sonnet-20250219'
         : activeProvider === 'openai'
           ? config.openai?.model || 'gpt-4o'
-          : config.gemini?.model || 'gemini-2.0-flash';
+          : activeProvider === 'grok'
+            ? config.grok?.model || 'grok-2'
+            : config.gemini?.model || 'gemini-2.0-flash';
+
+  const endpointUrl =
+    activeProvider === 'deepseek'
+      ? config.deepseek?.endpointUrl || ''
+      : activeProvider === 'claude'
+        ? config.claude?.endpointUrl || ''
+        : activeProvider === 'openai'
+          ? config.openai?.endpointUrl || ''
+          : activeProvider === 'grok'
+            ? config.grok?.endpointUrl || ''
+            : '';
 
   const prompt = `Bạn là Chuyên gia Biên kịch & Đạo diễn Video AI cao cấp.
 Bạn được cung cấp một KHUNG XƯƠNG DNA CỦA VIDEO TRIỆU VIEW THÀNH CÔNG:
@@ -384,6 +425,7 @@ TRẢ VỀ ĐỐI TƯỢNG JSON DUY NHẤT:
         provider: activeProvider,
         model: modelName,
         apiKey: apiKey || '',
+        endpointUrl,
       }),
     });
     if (backendRes.ok) {

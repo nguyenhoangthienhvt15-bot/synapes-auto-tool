@@ -24,6 +24,7 @@ export interface PluginDispatchParams {
   scriptModelName: string;
   scriptProviderName: string;
   pluginId: string; // 'zhipu-cogvideox' | 'wavespeed' | 'siliconflow' | 'fal-ai' | 'google-veo' | 'comfyui-kaggle-gpu' | 'kling' | 'runway' | 'luma' | 'sora' | 'pika' | 'hailuo' | 'custom'
+  pluginModel?: string;
   pluginEndpoint?: string;
   pluginToken?: string;
   pluginInputMapping?: string;
@@ -171,6 +172,7 @@ export async function dispatchScriptToPluginEngine(
     scriptModelName,
     scriptProviderName,
     pluginId,
+    pluginModel,
     pluginEndpoint,
     pluginToken,
     pluginInputMapping,
@@ -288,7 +290,7 @@ export async function dispatchScriptToPluginEngine(
       endpointUrl: endpoint,
       inputMapping: pluginInputMapping || preset?.inputMapping || '',
       outputMapping: pluginOutputMapping || preset?.outputMapping || '',
-      modelId: preset?.defaultModel || 'custom-video',
+      modelId: String(pluginModel || '').trim() || preset?.defaultModel || 'custom-video',
       durationSec: 5,
     };
   } else if (hasSavedVideoAiEngine && videoAiEngine) {

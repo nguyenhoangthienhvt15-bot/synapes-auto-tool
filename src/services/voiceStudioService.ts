@@ -1,4 +1,5 @@
 import { StoryboardScene, VoiceProfile, VoiceLanguage } from '../types';
+import { unsealClientSecret } from './userProfileService';
 
 export const VIETNAMESE_VOICE_PROFILES: VoiceProfile[] = [
   {
@@ -1245,13 +1246,15 @@ async function fetchAndDecodeNeuralAudio(
       const profileData = localStorage.getItem(`synapes_user_profile_${user.code}`);
       if (profileData) {
         const parsed = JSON.parse(profileData);
-        if (parsed.aiConfig?.openai?.apiKey && /^sk-(proj-|svcacct-)?[A-Za-z0-9_-]{18,}$/.test(parsed.aiConfig.openai.apiKey)) {
-          savedOpenAiKey = parsed.aiConfig.openai.apiKey;
+        const oaiKey = unsealClientSecret(parsed.aiConfig?.openai?.apiKey, user.code || '');
+        if (oaiKey && /^sk-(proj-|svcacct-)?[A-Za-z0-9_-]{18,}$/.test(oaiKey)) {
+          savedOpenAiKey = oaiKey;
         }
-        if (parsed.aiConfig?.elevenlabs?.apiKey && String(parsed.aiConfig.elevenlabs.apiKey).trim().length > 10) {
-          savedElevenLabsKey = String(parsed.aiConfig.elevenlabs.apiKey).trim();
+        const elKey = unsealClientSecret(parsed.aiConfig?.elevenlabs?.apiKey, user.code || '');
+        if (elKey && elKey.length > 10) {
+          savedElevenLabsKey = elKey;
         } else {
-          const pluginTok = String(parsed.aiConfig?.plugin?.apiToken || '').trim();
+          const pluginTok = unsealClientSecret(parsed.aiConfig?.plugin?.apiToken, user.code || '');
           const pluginUrl = String(parsed.aiConfig?.plugin?.endpointUrl || '').toLowerCase();
           if (pluginTok && (/^sk_[a-f0-9]{36,72}$/i.test(pluginTok) || pluginUrl.includes('elevenlabs'))) {
             savedElevenLabsKey = pluginTok;

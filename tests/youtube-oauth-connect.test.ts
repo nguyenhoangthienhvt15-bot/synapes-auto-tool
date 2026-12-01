@@ -171,4 +171,49 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     const verifyJson = await verifyRes.json();
     expect(verifyJson.success).toBe(false);
   });
+
+  it('6. Facebook & TikTok reject malformed tokens (401), callback sends CSP nonce header, and UI handles disconnected status', async () => {
+    const fbRes = await fetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode: testUserCode,
+        platform: 'facebook',
+        channelName: 'Test Page',
+        handleOrUrl: '@testpage',
+        emailOrId: '123456',
+        oauthToken: 'invalid_prefix_token_1234567890',
+      }),
+    });
+    expect(fbRes.status).toBe(401);
+
+    const ttRes = await fetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode: testUserCode,
+        platform: 'tiktok',
+        channelName: 'Test TikTok',
+        handleOrUrl: '@testtt',
+        emailOrId: 'tt_123456',
+        oauthToken: 'invalid_tiktok_token_1234567890',
+      }),
+    });
+    expect(ttRes.status).toBe(401);
+
+    const cbRes = await fetch(
+      `http://127.0.0.1:${port}/api/oauth/google/callback?state=invalid_state_csp_check`
+    );
+    expect(cbRes.status).toBe(400);
+    expect(cbRes.headers.get('content-security-policy') || '').toContain("script-src 'nonce-");
+
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const uiSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'SocialChannelsView.tsx'),
+      'utf8'
+    );
+    expect(uiSrc).toContain("if (rec.status === 'disconnected')");
+    expect(uiSrc).toContain("setActiveFilter('drive')");
+  });
 });

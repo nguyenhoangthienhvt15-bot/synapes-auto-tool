@@ -29,6 +29,7 @@ echo.
 :: Mo trinh duyet tu dong sau 1 giay de dam bao may chu da san sang
 start "" http://localhost:10000
 
-:: Chay may chu Web Service production toc do cao
+:: Chay may chu Web Service production toc do cao (Fail-Closed)
+set NODE_ENV=production
 node server.js
 pause

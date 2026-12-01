@@ -235,7 +235,7 @@ export function extractByDotPath(obj, pathExpr) {
   return typeof cur === 'string' ? cur.trim() : '';
 }
 
-function extractCommonVideoUrl(json, outputMapping = '') {
+export function extractCommonVideoUrl(json, outputMapping = '') {
   if (!json || typeof json !== 'object') return '';
   if (outputMapping) {
     const mapped = extractByDotPath(json, outputMapping);
@@ -1083,7 +1083,7 @@ export async function submitVideoAiJobServer(options) {
           error: 'Kling Official tạm ngắt mạch bảo vệ do lỗi liên tiếp từ nhà cung cấp. Vui lòng thử lại sau ít phút.',
         };
       }
-      const modelId = String(rawModelId || 'kling-v1-6').trim() || 'kling-v1-6';
+      const modelId = String(rawModelId || 'kling-v2-6').trim() || 'kling-v2-6';
       const endpointKind = cleanImg ? 'image2video' : 'text2video';
       const targetUrl = `https://api.klingai.com/v1/videos/${endpointKind}`;
       const jwtToken = buildKlingJwtToken(apiKey);
@@ -1255,14 +1255,31 @@ export async function submitVideoAiJobServer(options) {
       }
 
       const upstreamId = String(
-        json?.jobId || json?.task_id || json?.id || json?.request_id || json?.data?.task_id || ''
+        json?.jobId || json?.task_id || json?.id || json?.request_id || json?.data?.task_id || json?.data?.id || ''
       ).trim();
-      const pollUrl = String(
+      const rawPollCandidate = String(
         json?.status_url ||
           json?.poll_url ||
           json?.urls?.get ||
-          (upstreamId ? `${targetEndpoint.replace(/\/+$/, '')}/${encodeURIComponent(upstreamId)}` : '')
+          json?.data?.status_url ||
+          json?.data?.poll_url ||
+          json?.data?.urls?.get ||
+          ''
       ).trim();
+      let pollUrl = '';
+      if (rawPollCandidate) {
+        if (/^https:\/\//i.test(rawPollCandidate)) {
+          pollUrl = rawPollCandidate;
+        } else if (rawPollCandidate.startsWith('/')) {
+          try {
+            pollUrl = new URL(rawPollCandidate, targetEndpoint).href;
+          } catch {
+            pollUrl = '';
+          }
+        }
+      } else if (upstreamId) {
+        pollUrl = `${targetEndpoint.replace(/\/+$/, '')}/${encodeURIComponent(upstreamId)}`;
+      }
 
       const jobRecord = {
         jobId,

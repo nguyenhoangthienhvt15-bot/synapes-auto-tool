@@ -46,6 +46,7 @@ export interface RubricCriticScore {
   complianceAndAccuracy: number; // 0..20
   totalScore: number; // 0..100
   passedThreshold: boolean;
+  isHeuristicEstimate?: boolean;
   critiqueNotes: string[];
   autoRefinementsApplied: string[];
 }
@@ -59,6 +60,7 @@ export interface WritersRoomSessionResult {
   foleySfxCues: AgentFoleySfxCue[];
   rubricCritic: RubricCriticScore;
   consolidatedPromptDirective: string;
+  llmError?: string;
 }
 
 function stableHashSeed(input: string): number {
@@ -304,8 +306,10 @@ export async function runMultiAgentWritersRoom(params: {
   );
 
   let roomMode: WritersRoomSessionResult['roomMode'] = 'structured-room-blueprint';
+  let llmError = '';
+  rubricCritic.isHeuristicEstimate = true;
 
-  // Optional live LLM enhancement via /api/ai-proxy if caller provides a valid key
+  // Live LLM multi-agent orchestration via /api/ai-proxy when caller provides a valid key
   if (aiConfig?.apiKey && aiConfig.apiKey.trim().length > 10 && aiConfig.provider) {
     try {
       const response = await fetch('/api/ai-proxy', {
@@ -320,10 +324,10 @@ export async function runMultiAgentWritersRoom(params: {
           apiKey: aiConfig.apiKey.trim(),
           endpointUrl: aiConfig.endpointUrl || '',
           temperature: 0.4,
-          maxTokens: 900,
+          maxTokens: 1600,
           systemPrompt:
-            'Bạn là Multi-Agent Writers Room Coordinator (Story Architect + Cinematographer + Critic + Foley). Trả về JSON thuần {"hookLine": string, "criticBonusNote": string}.',
-          userPrompt: `Tối ưu câu Hook mở đầu 3 giây đầu và nhận xét chuyên môn cho chủ đề "${cleanPrompt}" theo luồng ${route.flowLabel}.`,
+            'Bạn là Multi-Agent Writers Room Coordinator (Story Architect + Cinematographer + Critic + Foley). Trả về JSON thuần {"hookLine": string, "criticBonusNote": string, "rubricScore": number, "scenes": [{"sceneIndex": number, "narrationDraft": string, "cameraMotion": string, "comfyWanPrompt": string, "foleyAccents": string[]}]}.',
+          userPrompt: `Tạo chỉ đạo đa tác tử cho ${storyArchitectScenes.length} cảnh về chủ đề "${cleanPrompt}" theo luồng ${route.flowLabel} (${targetDurationSec}s).`,
         }),
         signal: AbortSignal.timeout(25000),
       });
@@ -331,27 +335,59 @@ export async function runMultiAgentWritersRoom(params: {
         const data = await response.json();
         const rawText = String(data?.text || '').trim();
         if (rawText) {
-          roomMode = 'multi-agent-llm';
           const jsonMatch = rawText.match(/\{[\s\S]*\}/);
           if (jsonMatch) {
             const parsed = JSON.parse(jsonMatch[0]);
+            roomMode = 'multi-agent-llm';
+            rubricCritic.isHeuristicEstimate = false;
             if (typeof parsed.hookLine === 'string' && parsed.hookLine.trim()) {
               storyArchitectScenes[0].narrationDraft = parsed.hookLine.trim();
             }
             if (typeof parsed.criticBonusNote === 'string' && parsed.criticBonusNote.trim()) {
               rubricCritic.critiqueNotes.unshift(`[AI Critic] ${parsed.criticBonusNote.trim()}`);
             }
+            if (typeof parsed.rubricScore === 'number' && parsed.rubricScore >= 0 && parsed.rubricScore <= 100) {
+              rubricCritic.totalScore = Math.round(parsed.rubricScore);
+              rubricCritic.passedThreshold = rubricCritic.totalScore >= 75;
+            }
+            if (Array.isArray(parsed.scenes)) {
+              parsed.scenes.forEach((sc: Record<string, unknown>, idx: number) => {
+                if (idx < storyArchitectScenes.length && typeof sc?.narrationDraft === 'string' && sc.narrationDraft.trim()) {
+                  storyArchitectScenes[idx].narrationDraft = sc.narrationDraft.trim();
+                }
+                if (idx < cinematographerSpecs.length) {
+                  if (typeof sc?.cameraMotion === 'string' && sc.cameraMotion.trim()) {
+                    cinematographerSpecs[idx].cameraMotion = sc.cameraMotion.trim();
+                  }
+                  if (typeof sc?.comfyWanPrompt === 'string' && sc.comfyWanPrompt.trim()) {
+                    cinematographerSpecs[idx].comfyWanPrompt = sc.comfyWanPrompt.trim();
+                  }
+                }
+                if (idx < foleySfxCues.length && Array.isArray(sc?.foleyAccents) && sc.foleyAccents.length > 0) {
+                  foleySfxCues[idx].foleyAccents = sc.foleyAccents.map((x) => String(x)).filter(Boolean);
+                }
+              });
+            }
           }
         }
+      } else {
+        const errJson = await response.json().catch(() => ({}));
+        llmError = String(errJson?.error || `LLM Proxy HTTP ${response.status}`);
       }
-    } catch {
-      // Keep honest structured-room-blueprint mode without claiming live LLM completion
+    } catch (err) {
       roomMode = 'structured-room-blueprint';
+      llmError = err instanceof Error ? err.message : String(err || 'Lỗi kết nối LLM');
+    }
+
+    if (llmError && roomMode !== 'multi-agent-llm') {
+      rubricCritic.critiqueNotes.unshift(
+        `⚠️ Không thể chạy Multi-Agent LLM (${llmError.slice(0, 140)}) — đang hiển thị khung cấu trúc định sẵn (Heuristic Blueprint).`
+      );
     }
   }
 
   const consolidatedPromptDirective = [
-    `[MULTI-AGENT WRITERS ROOM • ${route.flowLabel} • Rubric ${rubricCritic.totalScore}/100]`,
+    `[MULTI-AGENT WRITERS ROOM • ${route.flowLabel} • Rubric ${rubricCritic.totalScore}/100${rubricCritic.isHeuristicEstimate ? ' (Heuristic)' : ' (Live AI)'}]`,
     `[CHARACTER VAULT] Seed=${characterVault[0]?.fixedSeed} | Anchor="${characterVault[0]?.visualAnchorPrompt}"`,
     ...storyArchitectScenes.map((s, idx) => {
       const cam = cinematographerSpecs[idx];
@@ -369,5 +405,6 @@ export async function runMultiAgentWritersRoom(params: {
     foleySfxCues,
     rubricCritic,
     consolidatedPromptDirective,
+    ...(llmError ? { llmError } : {}),
   };
 }

@@ -178,7 +178,7 @@ export async function resolveClientGeoAndTime(req, resolveIpFn = null) {
     return buildClockFromTimezone(mapped.timezone, headerCountry, mapped.countryName, rawIp);
   }
 
-  if (!isPrivateOrLocalIp(rawIp)) {
+  if (!isPrivateOrLocalIp(rawIp) && /^[0-9a-fA-F.:]{3,45}$/.test(rawIp)) {
     const cached = IP_GEO_CACHE.get(rawIp);
     if (cached && Date.now() - cached.cachedAt < 6 * 3600 * 1000) {
       return buildClockFromTimezone(cached.timezone, cached.countryCode, cached.countryName, rawIp);
@@ -267,6 +267,13 @@ export async function handleAnalyticsSystemRoutes(ctx) {
       if (!isValidSync) {
         const auth = requireUserAuth(req, res, '', rawUrl);
         if (!auth) return true;
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          success: false,
+          code: 'FORBIDDEN_ADMIN_ONLY',
+          error: 'Chỉ quản trị viên có SYNAPES_SYNC_SECRET mới được phép truy xuất mã nguồn Apps Script.',
+        }));
+        return true;
       }
       const gasFile = path.resolve(process.cwd(), 'google-apps-script', 'Code.js');
       if (!fs.existsSync(gasFile)) {
@@ -570,12 +577,13 @@ export async function handleAnalyticsSystemRoutes(ctx) {
 
       const slug = match[1];
       const ghUrl = `https://api.github.com/repos/${slug}`;
-      const ghRes = await fetch(ghUrl, {
+      const ghRes = await safeOutboundFetch(ghUrl, {
+        method: 'GET',
         headers: {
           Accept: 'application/vnd.github+json',
           'User-Agent': 'SynapesStudio/2.0',
         },
-        signal: AbortSignal.timeout(7000),
+        timeoutMs: 7000,
       });
 
       if (!ghRes.ok) {
@@ -644,17 +652,18 @@ export async function handleAnalyticsSystemRoutes(ctx) {
   if (cleanUrl === '/api/sheet-gviz' && req.method === 'GET') {
     try {
       const parsedUrl = new URL(rawUrl, 'http://localhost');
-      const sheetId = parsedUrl.searchParams.get('sheetId') || '';
-      const gid = parsedUrl.searchParams.get('gid') || '0';
-      if (!sheetId) {
+      const sheetId = String(parsedUrl.searchParams.get('sheetId') || '').trim();
+      const gid = String(parsedUrl.searchParams.get('gid') || '0').trim();
+      if (!sheetId || !/^[A-Za-z0-9_-]{10,128}$/.test(sheetId) || !/^\d{1,16}$/.test(gid)) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, restricted: true, text: '' }));
         return true;
       }
       const targetUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(sheetId)}/gviz/tq?tqx=out:json&gid=${encodeURIComponent(gid)}&_t=${Date.now()}`;
-      const gvizRes = await fetch(targetUrl, {
+      const gvizRes = await safeOutboundFetch(targetUrl, {
         method: 'GET',
-        redirect: 'manual',
+        maxRedirects: 0,
+        timeoutMs: 6000,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36',
         },
@@ -891,16 +900,11 @@ export async function handleAnalyticsSystemRoutes(ctx) {
     const isFbConnected = userChannels.facebook?.status === 'connected';
     const isYtConnected = userChannels.youtube?.status === 'connected';
 
-    const ttBoostSum = slotBoosts.tiktok.reduce((a, b) => a + b, 0);
-    const fbBoostSum = slotBoosts.facebook.reduce((a, b) => a + b, 0);
     const ytBoostSum = slotBoosts.youtube.reduce((a, b) => a + b, 0);
 
     const ytRealViews = isYtConnected ? Math.max(0, Number(userChannels.youtube?.stats?.viewCount || 0)) : 0;
 
     // Trung thực tuyệt đối (FAKE-04): Không bao giờ nội suy số lượt xem từ số lượng dự án.
-    const hasTtPersonal = ttBoostSum > 0;
-    const hasFbPersonal = fbBoostSum > 0;
-    const hasYtPersonal = ytBoostSum > 0 || ytRealViews > 0;
     const connectedChannelsCount = [isTtConnected, isFbConnected, isYtConnected].filter(Boolean).length;
 
     const benchmarkSeries = slots.map((slot, idx) => {
@@ -944,10 +948,6 @@ export async function handleAnalyticsSystemRoutes(ctx) {
     const benchmarkPeakPoint = [...benchmarkSeries].sort((a, b) => b.total - a.total)[0] || benchmarkSeries[20];
     const peakPoint = grandTotal > 0 ? ([...series].sort((a, b) => b.total - a.total)[0] || benchmarkPeakPoint) : benchmarkPeakPoint;
 
-    const ttEventCount = events.filter((e) => e.platform === 'tiktok').length;
-    const fbEventCount = events.filter((e) => e.platform === 'facebook').length;
-    const ytEventCount = events.filter((e) => e.platform === 'youtube').length;
-
     return {
       success: true,
       hasPersonalData: grandTotal > 0,
@@ -981,10 +981,11 @@ export async function handleAnalyticsSystemRoutes(ctx) {
         youtube: isYtConnected,
       },
       engagementRate: {
-        tiktok: hasTtPersonal && ttEventCount > 0 ? +Math.min(9.5, ttEventCount * 0.45).toFixed(1) : 0,
-        facebook: hasFbPersonal && fbEventCount > 0 ? +Math.min(9.5, fbEventCount * 0.4).toFixed(1) : 0,
-        youtube: hasYtPersonal && ytEventCount > 0 ? +Math.min(9.5, ytEventCount * 0.45).toFixed(1) : 0,
+        tiktok: 0,
+        facebook: 0,
+        youtube: 0,
       },
+      engagementRateSource: 'unavailable_without_platform_analytics_api',
       peakWindow: peakPoint.slot,
       peakTraffic: grandTotal > 0 ? peakPoint.total : 0,
     };

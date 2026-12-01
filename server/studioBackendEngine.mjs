@@ -98,8 +98,27 @@ export const VERIFIED_UNLOCK_IPS = new Map();
 
 // Bảng kiểm soát tần suất thử nghiệm mở khóa & đăng nhập (Rate Limiter Shield)
 const UNLOCK_RATE_LIMITS = new Map(); // IP -> { failedAttempts: number, lockedUntil: number, firstAttemptAt: number }
-const AUTH_RATE_LIMITS = new Map();   // IP -> { count: number, resetAt: number }
+const AUTH_RATE_LIMITS = new Map();   // IP/Account -> { count: number, resetAt: number }
+const PROXY_RATE_LIMITS = new Map();  // IP -> { count: number, resetAt: number }
 const RATE_LIMIT_MAP_MAX_ENTRIES = 1500;
+
+function checkSimpleRateLimit(map, key, maxRequests, windowMs, now = Date.now()) {
+  const rec = map.get(key) || { count: 0, resetAt: now + windowMs };
+  if (now > rec.resetAt) {
+    rec.count = 0;
+    rec.resetAt = now + windowMs;
+  }
+  rec.count++;
+  setBoundedRateLimitEntry(map, key, rec, now);
+  return { allowed: rec.count <= maxRequests, count: rec.count, resetAt: rec.resetAt };
+}
+
+function safeServerErrorDetail(err) {
+  if (process.env.NODE_ENV === 'production' && !process.env.VITEST) {
+    return 'Internal server error';
+  }
+  return String(err?.message || err || 'Internal error');
+}
 
 function setBoundedRateLimitEntry(map, key, value, now = Date.now()) {
   if (map.has(key)) {
@@ -237,6 +256,48 @@ export async function resolveAndValidateSafeUrl(rawUrl, options = {}) {
 }
 
 const MAX_IMAGE_BUFFER_BYTES = 15 * 1024 * 1024; // 15MB limit chống DoS Heap Exhaustion
+const MAX_CACHED_IMAGE_BYTES = 2 * 1024 * 1024;  // Chỉ cache ảnh <= 2MB trong RAM
+const MAX_CACHED_IMAGE_ENTRIES = 40;
+const ALLOWED_RASTER_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
+
+function detectSafeRasterImageMime(buffer, rawContentType) {
+  const baseCt = String(rawContentType || '').split(';')[0].trim().toLowerCase();
+  if (baseCt === 'image/svg+xml' || baseCt.includes('html') || baseCt.includes('xml') || baseCt.includes('javascript')) {
+    return null;
+  }
+  if (!buffer || buffer.length < 4) return null;
+
+  // Reject XML/HTML/SVG payloads disguised as images or octet-stream
+  const headText = buffer.subarray(0, Math.min(256, buffer.length)).toString('utf8').trimStart().toLowerCase();
+  if (headText.startsWith('<svg') || headText.startsWith('<?xml') || headText.startsWith('<!doctype') || headText.startsWith('<html') || headText.startsWith('<script')) {
+    return null;
+  }
+
+  // Magic-byte sniffing for safe raster formats
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer.subarray(0, 6).toString('ascii') === 'GIF87a' || buffer.subarray(0, 6).toString('ascii') === 'GIF89a') return 'image/gif';
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buffer.subarray(8, 12).toString('ascii');
+    if (brand === 'avif' || brand === 'avis' || brand === 'heic' || brand === 'mif1') return 'image/avif';
+  }
+  if (buffer[0] === 0x00 && buffer[1] === 0x00 && buffer[2] === 0x01 && buffer[3] === 0x00) return 'image/x-icon';
+
+  if (ALLOWED_RASTER_IMAGE_MIMES.has(baseCt)) {
+    return baseCt === 'image/jpg' ? 'image/jpeg' : baseCt;
+  }
+  return null;
+}
 
 export async function fetchRemoteBuffer(targetUrl, redirectsLeft = 4, timeoutMs = 8500) {
   const isWikiHost = /wikimedia\.org|wikipedia\.org/i.test(targetUrl);
@@ -249,17 +310,23 @@ export async function fetchRemoteBuffer(targetUrl, redirectsLeft = 4, timeoutMs 
       'User-Agent': isWikiHost
         ? 'SynapesStudioBot/2.0 (https://synapes-auto-tool-web-service.onrender.com; contact@synapes.ai)'
         : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      Accept: 'image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,*/*;q=0.5',
     },
   });
   if (res.status !== 200) {
     throw new Error(`Upstream status ${res.status}`);
   }
-  const contentType = res.headers.get('content-type') || 'image/jpeg';
-  if (!contentType.startsWith('image/') && !contentType.startsWith('application/octet-stream')) {
-    throw new Error(`Invalid content-type: ${contentType}. Only images allowed.`);
+  const rawContentType = res.headers.get('content-type') || 'image/jpeg';
+  const baseCt = rawContentType.split(';')[0].trim().toLowerCase();
+  if (baseCt === 'image/svg+xml' || (!baseCt.startsWith('image/') && baseCt !== 'application/octet-stream')) {
+    throw new Error(`Invalid content-type: ${rawContentType}. Only raster images allowed.`);
   }
-  return { buffer: await res.buffer(), contentType };
+  const buffer = await res.buffer();
+  const safeContentType = detectSafeRasterImageMime(buffer, rawContentType);
+  if (!safeContentType) {
+    throw new Error(`Rejected unsafe or non-raster image payload (${rawContentType}).`);
+  }
+  return { buffer, contentType: safeContentType };
 }
 
 async function fetchTextUrl(targetUrl, timeoutMs = 4200) {
@@ -2562,8 +2629,17 @@ export async function handleStudioApiRequest(req, res) {
         return true;
       }
 
+      const acctLimitKey = `login:acct:${codeClean}`;
+      const existingAcctRec = AUTH_RATE_LIMITS.get(acctLimitKey);
+      if (existingAcctRec && now <= existingAcctRec.resetAt && existingAcctRec.count >= 10) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, message: 'Tài khoản tạm thời bị giới hạn do đăng nhập sai nhiều lần. Vui lòng thử lại sau 5 phút.' }));
+        return true;
+      }
+
       const user = await verifyUserCredentialsServerSide(codeClean, passClean);
       if (user) {
+        AUTH_RATE_LIMITS.delete(acctLimitKey);
         const authToken = issueServerAuthToken(user.code);
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -2585,6 +2661,7 @@ export async function handleStudioApiRequest(req, res) {
         return true;
       }
 
+      checkSimpleRateLimit(AUTH_RATE_LIMITS, acctLimitKey, 10, 5 * 60 * 1000, now);
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
@@ -2595,7 +2672,7 @@ export async function handleStudioApiRequest(req, res) {
       return true;
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: false, error: String(err) }));
+      res.end(JSON.stringify({ success: false, error: safeServerErrorDetail(err) }));
       return true;
     }
   }
@@ -2718,7 +2795,7 @@ export async function handleStudioApiRequest(req, res) {
         AUTH_DIRECTORY_MAP.set(codeClean, {
           code: prev?.code || codeClean,
           clientName: String(body.fullName || prev?.clientName || 'Khách hàng SYNAPES').trim(),
-          registeredGmail: String(body.email || prev?.registeredGmail || '').trim(),
+          registeredGmail: String(prev?.registeredGmail || body.email || '').trim(),
           passwordHash: finalHash,
           passwordHashUpper: null,
           accountStatus: 'custom_password_active',
@@ -3106,6 +3183,19 @@ export async function handleStudioApiRequest(req, res) {
 
       const otp = String(crypto.randomInt(100000, 1000000));
       const otpHmac = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(`${emailClean}::${otp}`).digest('hex');
+      if (FORGOT_OTP_STORE.has(emailClean)) {
+        FORGOT_OTP_STORE.delete(emailClean);
+      } else if (FORGOT_OTP_STORE.size >= 1000) {
+        for (const [k, rec] of FORGOT_OTP_STORE.entries()) {
+          if (!rec || now > Number(rec.expiresAt || 0)) FORGOT_OTP_STORE.delete(k);
+          if (FORGOT_OTP_STORE.size < 1000) break;
+        }
+        while (FORGOT_OTP_STORE.size >= 1000) {
+          const oldest = FORGOT_OTP_STORE.keys().next().value;
+          if (oldest !== undefined) FORGOT_OTP_STORE.delete(oldest);
+          else break;
+        }
+      }
       FORGOT_OTP_STORE.set(emailClean, {
         otpHmac,
         code: matchedEntry.code,
@@ -3464,7 +3554,20 @@ export async function handleStudioApiRequest(req, res) {
   // C. DOMAIN-SAFE CORS IMAGE PROXY (/api/image-proxy?url=...&domain=...)
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/image-proxy') {
+    const imageProxySecHeaders = {
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+      'Access-Control-Allow-Origin': '*',
+    };
     try {
+      const clientIp = getTrustedClientIp(req);
+      const rateCheck = checkSimpleRateLimit(PROXY_RATE_LIMITS, `img:${clientIp}`, 180, 60 * 1000);
+      if (!rateCheck.allowed) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Too many image proxy requests.' }));
+        return true;
+      }
+
       const parsedUrl = new URL(rawUrl, 'http://localhost');
       const explicitUrl = parsedUrl.searchParams.get('url');
       if (explicitUrl && !isSafeExternalUrl(explicitUrl)) {
@@ -3488,10 +3591,10 @@ export async function handleStudioApiRequest(req, res) {
       if (IMAGE_PROXY_CACHE.has(targetUrl)) {
         const cached = IMAGE_PROXY_CACHE.get(targetUrl);
         res.writeHead(200, {
+          ...imageProxySecHeaders,
           'Content-Type': cached.contentType,
           'Content-Length': cached.buffer.length,
           'Cache-Control': 'public, max-age=86400',
-          'Access-Control-Allow-Origin': '*',
           'X-Image-Proxy': 'cache-hit',
         });
         res.end(cached.buffer);
@@ -3499,10 +3602,12 @@ export async function handleStudioApiRequest(req, res) {
       }
 
       let fetched;
+      let isFallback = false;
       try {
         const isPollinations = targetUrl.includes('pollinations.ai');
         fetched = await fetchRemoteBuffer(targetUrl, 4, isPollinations ? 6500 : 8000);
       } catch {
+        isFallback = true;
         try {
           fetched = await fetchRemoteBuffer(fallbackUrl, 4, 7000);
         } catch {
@@ -3511,26 +3616,29 @@ export async function handleStudioApiRequest(req, res) {
         }
       }
 
-      if (IMAGE_PROXY_CACHE.size > 90) {
-        const firstKey = IMAGE_PROXY_CACHE.keys().next().value;
-        IMAGE_PROXY_CACHE.delete(firstKey);
+      if (!isFallback && fetched?.buffer && fetched.buffer.length <= MAX_CACHED_IMAGE_BYTES) {
+        while (IMAGE_PROXY_CACHE.size >= MAX_CACHED_IMAGE_ENTRIES) {
+          const firstKey = IMAGE_PROXY_CACHE.keys().next().value;
+          if (firstKey !== undefined) IMAGE_PROXY_CACHE.delete(firstKey);
+          else break;
+        }
+        IMAGE_PROXY_CACHE.set(targetUrl, fetched);
       }
-      IMAGE_PROXY_CACHE.set(targetUrl, fetched);
 
       res.writeHead(200, {
+        ...imageProxySecHeaders,
         'Content-Type': fetched.contentType,
         'Content-Length': fetched.buffer.length,
         'Cache-Control': 'public, max-age=86400',
-        'Access-Control-Allow-Origin': '*',
-        'X-Image-Proxy': 'live-fetch',
+        'X-Image-Proxy': isFallback ? 'fallback-fetch' : 'live-fetch',
       });
       res.end(fetched.buffer);
     } catch {
       const svgFallback = buildLocalEditorialSvg('SYNAPES Broadcast Visual', 'news');
       res.writeHead(200, {
+        ...imageProxySecHeaders,
         'Content-Type': svgFallback.contentType,
         'Content-Length': svgFallback.buffer.length,
-        'Access-Control-Allow-Origin': '*',
         'X-Image-Proxy': 'svg-fallback',
       });
       res.end(svgFallback.buffer);
@@ -3544,6 +3652,13 @@ export async function handleStudioApiRequest(req, res) {
   // để HTML5 <video> vẽ trực tiếp vào Canvas 60fps không bị lỗi Tainted Canvas.
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/video-proxy') {
+    const clientIp = getTrustedClientIp(req);
+    const vRate = checkSimpleRateLimit(PROXY_RATE_LIMITS, `vid:${clientIp}`, 120, 60 * 1000);
+    if (!vRate.allowed) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: 'Too many video proxy requests.' }));
+      return true;
+    }
     const parsedUrl = new URL(rawUrl, 'http://localhost');
     const domain = parsedUrl.searchParams.get('domain') || 'ai-cyber';
     const idx = Math.max(0, parseInt(parsedUrl.searchParams.get('idx') || '0', 10) || 0);
@@ -3991,13 +4106,63 @@ export async function handleStudioApiRequest(req, res) {
         };
       };
 
+      const OFFICIAL_LLM_HOSTS = {
+        gemini: 'generativelanguage.googleapis.com',
+        claude: 'api.anthropic.com',
+        openai: 'api.openai.com',
+        deepseek: 'api.deepseek.com',
+        grok: 'api.x.ai',
+      };
+      const validateLlmEndpoint = async (prov, rawEp, usesServerKey) => {
+        const ep = String(rawEp || '').trim().replace(/\/+$/, '');
+        if (!ep) return { ok: true, baseUrl: '' };
+        let parsedEp;
+        try {
+          parsedEp = new URL(ep);
+        } catch {
+          return { ok: false, status: 400, reason: 'INVALID_ENDPOINT_URL' };
+        }
+        if (parsedEp.protocol !== 'https:') {
+          return { ok: false, status: 403, reason: 'HTTPS_REQUIRED' };
+        }
+        const expectedHost = OFFICIAL_LLM_HOSTS[String(prov || '').toLowerCase()];
+        if (usesServerKey && parsedEp.hostname.toLowerCase() !== expectedHost) {
+          return { ok: false, status: 403, reason: 'SERVER_KEY_ENDPOINT_EXFIL_BLOCKED' };
+        }
+        const safety = await resolveAndValidateSafeUrl(ep);
+        if (!safety.ok) {
+          return { ok: false, status: 403, reason: safety.reason || 'SSRF_BLOCKED' };
+        }
+        return { ok: true, baseUrl: ep };
+      };
+
+      const usingServerPrimaryKey = Boolean(
+        (!provider || provider === 'gemini') &&
+          envGeminiKey &&
+          !(cleanKey.length >= 10 && !/^api-key-(kling|runway|luma|hailuo|pika)/i.test(cleanKey))
+      );
+
+      if (usingServerPrimaryKey && endpointUrl) {
+        const epCheck = await validateLlmEndpoint('gemini', endpointUrl, true);
+        if (!epCheck.ok) {
+          res.writeHead(epCheck.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            success: false,
+            code: 'ENDPOINT_NOT_ALLOWED',
+            error: 'Không được phép chuyển hướng khóa máy chủ sang endpoint tùy chỉnh.',
+          }));
+          return true;
+        }
+      }
+
       const attemptConfigs = [];
       if (cleanKey.length >= 5 || (provider === 'gemini' && effectiveGeminiKey)) {
         attemptConfigs.push({
           provider: provider || 'gemini',
           model: model || '',
           apiKey: provider === 'gemini' ? effectiveGeminiKey || cleanKey : cleanKey,
-          endpointUrl: endpointUrl || '',
+          endpointUrl: usingServerPrimaryKey ? 'https://generativelanguage.googleapis.com/v1beta' : (endpointUrl || ''),
+          usesServerSecret: usingServerPrimaryKey,
         });
       }
       for (const fp of fallbackQueue) {
@@ -4010,6 +4175,7 @@ export async function handleStudioApiRequest(req, res) {
             model: fp.model || '',
             apiKey: String(fp.apiKey).trim(),
             endpointUrl: fp.endpointUrl || '',
+            usesServerSecret: Boolean(envGeminiKey && String(fp.apiKey).trim() === envGeminiKey),
           });
         }
       }
@@ -4019,6 +4185,7 @@ export async function handleStudioApiRequest(req, res) {
           model: 'gemini-2.0-flash',
           apiKey: envGeminiKey,
           endpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          usesServerSecret: true,
         });
       }
 
@@ -4036,6 +4203,16 @@ export async function handleStudioApiRequest(req, res) {
         attemptedProviders.push(`${curProvider}:${curModel || 'default'}`);
 
         try {
+          if (curEndpoint) {
+            const epValidation = await validateLlmEndpoint(curProvider, curEndpoint, Boolean(cfg.usesServerSecret));
+            if (!epValidation.ok) {
+              lastStatusCode = epValidation.status || 403;
+              lastErr = `Endpoint blocked (${epValidation.reason})`;
+              failoverReason = `${curProvider.toUpperCase()} endpoint rejected`;
+              continue;
+            }
+          }
+
           if (curProvider === 'gemini') {
             const base = (curEndpoint || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
             const requestedMod = String(curModel || 'gemini-2.5-flash').replace(/^models\//, '').trim();
@@ -4043,10 +4220,12 @@ export async function handleStudioApiRequest(req, res) {
             const candidates = Array.from(
               new Set([
                 ...(!isNonScriptModel && requestedMod ? [requestedMod] : []),
+                'gemini-3-flash-preview',
+                'gemini-3.1-pro-preview',
+                'gemini-3.1-flash-lite-preview',
                 'gemini-2.5-flash',
                 'gemini-2.5-pro',
                 'gemini-2.0-flash',
-                'gemini-1.5-pro',
               ])
             );
 
@@ -4199,7 +4378,7 @@ export async function handleStudioApiRequest(req, res) {
             continue;
           }
 
-          // OpenAI / DeepSeek / Grok
+          // OpenAI / DeepSeek / Grok (hỗ trợ cả OpenAI Reasoning o1/o3/o4/gpt-5, DeepSeek-R1 & Custom OpenAI-compatible Endpoint)
           const defaultBase =
             curProvider === 'openai'
               ? 'https://api.openai.com/v1'
@@ -4216,24 +4395,47 @@ export async function handleStudioApiRequest(req, res) {
               : userPrompt;
           const targetMod =
             curModel || (curProvider === 'openai' ? 'gpt-4o' : curProvider === 'deepseek' ? 'deepseek-chat' : 'grok-2');
+          const isOpenAiReasoning =
+            curProvider === 'openai' && /^(?:o1|o3|o4|gpt-5)(?:[-_.]|$)/i.test(targetMod);
+          const isDeepSeekReasoner =
+            curProvider === 'deepseek' && /reasoner|r1/i.test(targetMod);
           const payload = {
             model: targetMod,
             messages: [
               { role: 'system', content: systemPrompt },
               { role: 'user', content: userContent },
             ],
-            temperature: 0.65,
-            max_tokens: 6000,
+            ...(isOpenAiReasoning
+              ? { max_completion_tokens: 6000 }
+              : isDeepSeekReasoner
+                ? { max_tokens: 6000 }
+                : { temperature: 0.65, max_tokens: 6000 }),
           };
-          if (curProvider !== 'grok') {
+          if (curProvider !== 'grok' && !isDeepSeekReasoner) {
             payload.response_format = { type: 'json_object' };
           }
-          const resp = await postJsonHttps(
+          let resp = await postJsonHttps(
             `${base}/chat/completions`,
             { Authorization: `Bearer ${curKey}` },
             payload,
             14000
           );
+          if (resp.status === 400) {
+            // Tự động tương thích khi model/gateway không hỗ trợ response_format hoặc temperature/max_tokens
+            const compatPayload = {
+              model: targetMod,
+              messages: payload.messages,
+              ...(isOpenAiReasoning || /max_completion_tokens/i.test(resp.text || '')
+                ? { max_completion_tokens: 6000 }
+                : { max_tokens: 6000 }),
+            };
+            resp = await postJsonHttps(
+              `${base}/chat/completions`,
+              { Authorization: `Bearer ${curKey}` },
+              compatPayload,
+              14000
+            );
+          }
           if (resp.status === 200) {
             const parsed = JSON.parse(resp.text);
             const outText = parsed?.choices?.[0]?.message?.content || '';
@@ -4290,7 +4492,7 @@ export async function handleStudioApiRequest(req, res) {
     if (!auth) return true;
     try {
       const body = await readJsonBody(req);
-      const { videoUrl, videoData, manualTranscript, provider, apiKey, model } = body || {};
+      const { videoUrl, videoData, manualTranscript, provider, apiKey, model, endpointUrl } = body || {};
 
       let meta = {
         title: '',
@@ -4342,7 +4544,28 @@ export async function handleStudioApiRequest(req, res) {
       // Nếu có Khóa API LLM (BYOK), gọi mô hình phân tích chi tiết dựa trên dữ liệu thật + Multimodal Thumbnail Vision + Hypit SVML
       if (apiKey && String(apiKey).trim().length > 5) {
         const cleanKey = String(apiKey).trim();
-        const cleanMod = String(model || (cleanProv === 'openai' ? 'gpt-4o-mini' : cleanProv === 'deepseek' ? 'deepseek-chat' : cleanProv === 'claude' ? 'claude-3-5-sonnet-20241022' : 'gemini-2.5-flash')).replace(/^models\//, '').trim();
+        const cleanMod = String(
+          model ||
+            (cleanProv === 'openai'
+              ? 'gpt-4o-mini'
+              : cleanProv === 'deepseek'
+                ? 'deepseek-chat'
+                : cleanProv === 'grok'
+                  ? 'grok-2'
+                  : cleanProv === 'claude'
+                    ? 'claude-3-5-sonnet-20241022'
+                    : 'gemini-2.5-flash')
+        )
+          .replace(/^models\//, '')
+          .trim();
+        let validatedCustomBase = '';
+        const rawEp = String(endpointUrl || '').trim().replace(/\/+$/, '');
+        if (rawEp && /^https:\/\//i.test(rawEp)) {
+          const epSafety = await resolveAndValidateSafeUrl(rawEp);
+          if (epSafety.ok) {
+            validatedCustomBase = rawEp;
+          }
+        }
 
         const chaptersText = Array.isArray(meta.chapters) && meta.chapters.length > 0
           ? meta.chapters.map((c, i) => `  ${i + 1}. [${c.timestamp || formatTimeMmSs(c.startSec || 0)}] ${c.title}`).join('\n')
@@ -4454,9 +4677,10 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
           const candidateDeconstructModels = Array.from(
             new Set([
               cleanMod,
+              'gemini-3-flash-preview',
+              'gemini-3.1-pro-preview',
               'gemini-2.5-flash',
               'gemini-2.5-pro',
-              'gemini-2.0-flash',
             ])
           );
           for (const tryMod of candidateDeconstructModels) {
@@ -4511,10 +4735,17 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
             }
             if (dna) break;
           }
-        } else if (cleanProv === 'openai' || cleanProv === 'deepseek') {
-          const apiUrl = cleanProv === 'deepseek'
-            ? 'https://api.deepseek.com/chat/completions'
-            : 'https://api.openai.com/v1/chat/completions';
+        } else if (cleanProv === 'openai' || cleanProv === 'deepseek' || cleanProv === 'grok') {
+          const defaultBase =
+            cleanProv === 'deepseek'
+              ? 'https://api.deepseek.com/v1'
+              : cleanProv === 'grok'
+                ? 'https://api.x.ai/v1'
+                : 'https://api.openai.com/v1';
+          const apiUrl = `${validatedCustomBase || defaultBase}/chat/completions`;
+          const isReasoningMod =
+            (cleanProv === 'openai' && /^(?:o1|o3|o4|gpt-5)(?:[-_.]|$)/i.test(cleanMod)) ||
+            (cleanProv === 'deepseek' && /reasoner|r1/i.test(cleanMod));
           const resp = await postJsonHttps(
             apiUrl,
             { Authorization: `Bearer ${cleanKey}` },
@@ -4524,7 +4755,7 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
                 { role: 'system', content: 'Return only valid JSON matching the requested schema.' },
                 { role: 'user', content: promptText }
               ],
-              temperature: 0.2
+              ...(isReasoningMod ? {} : { temperature: 0.2 }),
             }
           ).catch((e) => ({ status: 500, text: String(e?.message || e) }));
           if (resp.status === 200 && resp.text) {
@@ -4540,8 +4771,9 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
             byokWarning = `${cleanProv} (${cleanMod}) -> HTTP ${resp.status}`;
           }
         } else if (cleanProv === 'claude') {
+          const claudeBase = validatedCustomBase || 'https://api.anthropic.com/v1';
           const resp = await postJsonHttps(
-            'https://api.anthropic.com/v1/messages',
+            `${claudeBase}/messages`,
             { 'x-api-key': cleanKey, 'anthropic-version': '2023-06-01' },
             {
               model: cleanMod,
@@ -4602,7 +4834,7 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
     if (!auth) return true;
     try {
       const body = await readJsonBody(req);
-      const { dna, newTopic, targetAudience, provider, model, apiKey } = body || {};
+      const { dna, newTopic, targetAudience, provider, model, apiKey, endpointUrl } = body || {};
 
       if (!dna || !newTopic) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -4612,7 +4844,28 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
 
       const cleanKey = apiKey ? String(apiKey).trim() : '';
       const cleanProv = String(provider || 'gemini').toLowerCase();
-      const cleanMod = String(model || (cleanProv === 'openai' ? 'gpt-4o-mini' : cleanProv === 'deepseek' ? 'deepseek-chat' : cleanProv === 'claude' ? 'claude-3-5-sonnet-20241022' : 'gemini-2.0-flash')).replace(/^models\//, '').trim();
+      const cleanMod = String(
+        model ||
+          (cleanProv === 'openai'
+            ? 'gpt-4o-mini'
+            : cleanProv === 'deepseek'
+              ? 'deepseek-chat'
+              : cleanProv === 'grok'
+                ? 'grok-2'
+                : cleanProv === 'claude'
+                  ? 'claude-3-5-sonnet-20241022'
+                  : 'gemini-2.0-flash')
+      )
+        .replace(/^models\//, '')
+        .trim();
+      let validatedSynthBase = '';
+      const rawSynthEp = String(endpointUrl || '').trim().replace(/\/+$/, '');
+      if (rawSynthEp && /^https:\/\//i.test(rawSynthEp)) {
+        const epSafety = await resolveAndValidateSafeUrl(rawSynthEp);
+        if (epSafety.ok) {
+          validatedSynthBase = rawSynthEp;
+        }
+      }
 
       let llmResult = null;
       if (cleanKey.length > 5) {
@@ -4658,7 +4911,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
           let usedSynthMod = cleanMod;
           if (cleanProv === 'gemini') {
             const candidateSynthModels = Array.from(
-              new Set([cleanMod, 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'])
+              new Set([cleanMod, 'gemini-3-flash-preview', 'gemini-3.1-pro-preview', 'gemini-2.5-flash', 'gemini-2.5-pro'])
             );
             for (const tryMod of candidateSynthModels) {
               const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(tryMod)}:generateContent`;
@@ -4674,10 +4927,17 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
                 }
               }
             }
-          } else if (cleanProv === 'openai' || cleanProv === 'deepseek') {
-            const apiUrl = cleanProv === 'deepseek'
-              ? 'https://api.deepseek.com/chat/completions'
-              : 'https://api.openai.com/v1/chat/completions';
+          } else if (cleanProv === 'openai' || cleanProv === 'deepseek' || cleanProv === 'grok') {
+            const defaultBase =
+              cleanProv === 'deepseek'
+                ? 'https://api.deepseek.com/v1'
+                : cleanProv === 'grok'
+                  ? 'https://api.x.ai/v1'
+                  : 'https://api.openai.com/v1';
+            const apiUrl = `${validatedSynthBase || defaultBase}/chat/completions`;
+            const isReasoningMod =
+              (cleanProv === 'openai' && /^(?:o1|o3|o4|gpt-5)(?:[-_.]|$)/i.test(cleanMod)) ||
+              (cleanProv === 'deepseek' && /reasoner|r1/i.test(cleanMod));
             const resp = await postJsonHttps(
               apiUrl,
               { Authorization: `Bearer ${cleanKey}` },
@@ -4687,7 +4947,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
                   { role: 'system', content: 'Return only valid JSON matching the requested schema.' },
                   { role: 'user', content: synthPrompt }
                 ],
-                temperature: 0.4
+                ...(isReasoningMod ? {} : { temperature: 0.4 }),
               }
             );
             if (resp.status === 200 && resp.text) {
@@ -4695,8 +4955,9 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
               rawText = parsed?.choices?.[0]?.message?.content || '';
             }
           } else if (cleanProv === 'claude') {
+            const claudeBase = validatedSynthBase || 'https://api.anthropic.com/v1';
             const resp = await postJsonHttps(
-              'https://api.anthropic.com/v1/messages',
+              `${claudeBase}/messages`,
               { 'x-api-key': cleanKey, 'anthropic-version': '2023-06-01' },
               {
                 model: cleanMod,
@@ -4963,7 +5224,94 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
         return true;
       }
 
-      console.log(`[STITCH ENGINE] Đã lưu Master Timeline Manifest cho ${safeProjId} (${manifestRecord.clipCount} phân cảnh, FFmpeg=${ffmpegInstalled})`);
+      // Nếu FFmpeg đã cài trên máy chủ và các clip trỏ tới tệp đã lưu thuộc đúng chủ sở hữu -> ghép MP4 thật bằng FFmpeg concat demuxer
+      let renderedVideoUrl = '';
+      let renderedJobId = '';
+      let videoRendered = false;
+      if (ffmpegInstalled && Array.isArray(clips) && clips.length > 0) {
+        try {
+          const userDirName = String(auth.userCode || 'PUBLIC').trim().toUpperCase().replace(/[^A-Za-z0-9_-]/g, '_') || 'PUBLIC';
+          const userVideosDir = path.resolve(process.cwd(), 'data', 'rendered_videos', userDirName);
+          const resolvedClipPaths = [];
+          const renderJobsMap = globalThis.__SYNAPES_RENDER_JOBS;
+          for (const clip of clips) {
+            const rawSrc = String(clip?.url || clip?.videoUrl || clip?.clipUrl || '').trim();
+            const m = /\/api\/render-jobs\/saved\?jobId=([^&]+)/i.exec(rawSrc);
+            if (!m) continue;
+            const cJobId = decodeURIComponent(m[1]).trim();
+            const rec = renderJobsMap instanceof Map ? renderJobsMap.get(cJobId) : null;
+            if (!rec || !rec.savedFilePath) continue;
+            if (String(rec.ownerUserCode || '').trim().toUpperCase() !== auth.userCode.toUpperCase()) continue;
+            const absPath = path.resolve(String(rec.savedFilePath));
+            const rel = path.relative(userVideosDir, absPath);
+            if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(absPath)) {
+              resolvedClipPaths.push(absPath);
+            }
+          }
+
+          if (resolvedClipPaths.length > 0) {
+            fs.mkdirSync(userVideosDir, { recursive: true });
+            const outJobId = `stitch_${safeProjId}_${Date.now()}`;
+            const listPath = path.join(userVideosDir, `${outJobId}_concat.txt`);
+            const outMp4Path = path.join(userVideosDir, `${outJobId}.mp4`);
+            const concatBody = resolvedClipPaths
+              .map((p) => `file '${p.replace(/'/g, "'\\''")}'`)
+              .join('\n');
+            fs.writeFileSync(listPath, concatBody, 'utf8');
+            try {
+              const ffRun = spawnSync(
+                'ffmpeg',
+                [
+                  '-y',
+                  '-f',
+                  'concat',
+                  '-safe',
+                  '0',
+                  '-i',
+                  listPath,
+                  '-c:v',
+                  'libx264',
+                  '-preset',
+                  'veryfast',
+                  '-pix_fmt',
+                  'yuv420p',
+                  '-c:a',
+                  'aac',
+                  '-movflags',
+                  '+faststart',
+                  outMp4Path,
+                ],
+                { encoding: 'utf8', timeout: 120000 }
+              );
+              if (ffRun.status === 0 && fs.existsSync(outMp4Path) && fs.statSync(outMp4Path).size > 256) {
+                videoRendered = true;
+                renderedJobId = outJobId;
+                renderedVideoUrl = `/api/render-jobs/saved?jobId=${encodeURIComponent(outJobId)}`;
+                if (renderJobsMap instanceof Map) {
+                  renderJobsMap.set(outJobId, {
+                    jobId: outJobId,
+                    ownerUserCode: auth.userCode,
+                    status: 'completed',
+                    provider: 'ffmpeg-headless-stitch',
+                    savedFilePath: outMp4Path,
+                    savedContentType: 'video/mp4',
+                    savedBytes: fs.statSync(outMp4Path).size,
+                    videoUrl: renderedVideoUrl,
+                    createdAt: now,
+                    updatedAt: now,
+                  });
+                }
+              }
+            } finally {
+              if (fs.existsSync(listPath)) fs.rmSync(listPath, { force: true });
+            }
+          }
+        } catch {
+          videoRendered = false;
+        }
+      }
+
+      console.log(`[STITCH ENGINE] Đã lưu Master Timeline Manifest cho ${safeProjId} (${manifestRecord.clipCount} phân cảnh, FFmpeg=${ffmpegInstalled}, Rendered=${videoRendered})`);
 
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -4979,12 +5327,16 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
           clipCount: manifestRecord.clipCount,
           ffmpegInstalled,
           dockerWorkerConfigured: isDockerWorkerConfigured,
-          mode: 'timeline_manifest_persisted',
-          clientWebCodecsRecommended: true,
+          videoRendered,
+          ...(videoRendered ? { jobId: renderedJobId, videoUrl: renderedVideoUrl } : {}),
+          mode: videoRendered ? 'ffmpeg_rendered_mp4' : 'timeline_manifest_persisted',
+          clientWebCodecsRecommended: !videoRendered,
           capcutSupported: true,
-          message: ffmpegInstalled
-            ? `Đã lưu Master Timeline Manifest #${jobTaskId} (${manifestRecord.clipCount} phân cảnh) ở định dạng JSON. Để xuất video MP4/WebM hoàn chỉnh hãy dùng trình ghép trực tiếp trên trình duyệt (WebCodecs) hoặc gói dự án CapCut.`
-            : `Đã lưu Master Timeline Manifest (${manifestRecord.clipCount} phân cảnh). Hãy dùng trình ghép trực tiếp trên trình duyệt (WebCodecs MP4) hoặc xuất gói dự án CapCut.`,
+          message: videoRendered
+            ? `Đã ghép & kết xuất MP4 hoàn chỉnh bằng FFmpeg Headless (${manifestRecord.clipCount} phân cảnh)!`
+            : ffmpegInstalled
+              ? `Đã lưu Master Timeline Manifest #${jobTaskId} (${manifestRecord.clipCount} phân cảnh) ở định dạng JSON. Để xuất video MP4/WebM hoàn chỉnh hãy dùng trình ghép trực tiếp trên trình duyệt (WebCodecs) hoặc gói dự án CapCut.`
+              : `Đã lưu Master Timeline Manifest (${manifestRecord.clipCount} phân cảnh). Hãy dùng trình ghép trực tiếp trên trình duyệt (WebCodecs MP4) hoặc xuất gói dự án CapCut.`,
           timestamp: now,
         })
       );
@@ -5001,7 +5353,12 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
     if (await handleVoiceStudioRoutes(ctx)) return true;
   }
 
-  if (cleanUrl.startsWith('/api/oauth/google/') || cleanUrl.startsWith('/api/channels/') || cleanUrl.startsWith('/api/drive/')) {
+  if (
+    cleanUrl.startsWith('/api/oauth/google/') ||
+    cleanUrl.startsWith('/api/channels/') ||
+    cleanUrl.startsWith('/api/drive/') ||
+    cleanUrl.startsWith('/api/schedule/')
+  ) {
     if (await handleSocialDriveRoutes(ctx)) return true;
   }
 

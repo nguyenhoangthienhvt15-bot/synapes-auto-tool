@@ -521,8 +521,15 @@ def build_fastapi_app() -> "Any":
     configured_token = os.environ.get("SYNAPES_3D_WORKER_TOKEN", "").strip()
     worker_auth_token = configured_token or secrets.token_urlsafe(32)
     if not configured_token:
+        token_file = artifacts_dir / ".ephemeral_worker_token"
+        token_file.write_text(worker_auth_token, encoding="utf-8")
+        try:
+            os.chmod(token_file, 0o600)
+        except OSError:
+            pass
+        masked = f"{worker_auth_token[:4]}...{worker_auth_token[-4:]}"
         print(
-            f"[SYNAPES 3D WORKER SECURITY] Generated ephemeral worker token (set SYNAPES_3D_WORKER_TOKEN to override): {worker_auth_token}",
+            f"[SYNAPES 3D WORKER SECURITY] Ephemeral worker token generated ({masked}) and written to {token_file} (set SYNAPES_3D_WORKER_TOKEN in production).",
             flush=True,
         )
 

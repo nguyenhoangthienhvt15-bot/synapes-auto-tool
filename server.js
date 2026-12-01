@@ -3,6 +3,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { handleStudioApiRequest, IP_BLACKLIST, getTrustedClientIp } from './server/studioBackendEngine.mjs';
 
@@ -105,9 +106,10 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function getLockoutHtml(clientIp, bannedUntilIso) {
+function getLockoutHtml(clientIp, bannedUntilIso, cspNonce = '') {
   const safeIp = escapeHtml(clientIp);
   const safeUntil = escapeHtml(bannedUntilIso);
+  const safeNonce = escapeHtml(cspNonce);
   const incidentCode = `SEC-SRV-${Date.now().toString(36).toUpperCase()}`;
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -284,7 +286,7 @@ function getLockoutHtml(clientIp, bannedUntilIso) {
     Liên hệ hỗ trợ kỹ thuật để cấp quyền truy cập hợp lệ.
   </div>
 
-  <script>
+  <script nonce="${safeNonce}">
     const passInput = document.getElementById('synapes-master-pass');
     const unlockBtn = document.getElementById('synapes-master-unlock-btn');
     const feedback = document.getElementById('synapes-unlock-feedback');
@@ -366,10 +368,12 @@ const server = http.createServer(async (req, res) => {
     if (Date.now() < banInfo.bannedUntil) {
       const acceptsHtml = req.headers.accept?.includes('text/html') || cleanUrl === '/' || cleanUrl.endsWith('.html');
       if (acceptsHtml) {
-        const html = getLockoutHtml(clientIp, new Date(banInfo.bannedUntil).toISOString());
+        const lockNonce = crypto.randomBytes(16).toString('base64');
+        const html = getLockoutHtml(clientIp, new Date(banInfo.bannedUntil).toISOString(), lockNonce);
         res.writeHead(403, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store, no-cache, must-revalidate',
+          'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${lockNonce}'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'self';`,
         });
         res.end(html);
         return;
@@ -414,14 +418,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Security & Performance Headers
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
+  const trustProxy = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+  const forwardedProto = trustProxy ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : '';
+  const isHttps = Boolean(req.socket?.encrypted) || forwardedProto === 'https';
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://docs.google.com https://*.googleusercontent.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' blob: data: https: wss:; object-src 'self' blob: data:; frame-src 'self' blob: data: https://www.youtube.com https://www.youtube-nocookie.com https://www.tiktok.com https://www.instagram.com https://www.facebook.com https://player.vimeo.com; frame-ancestors 'self';"
+    "default-src 'self'; script-src 'self' https://docs.google.com https://*.googleusercontent.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' blob: data: https: wss:; object-src 'self' blob: data:; frame-src 'self' blob: data: https://www.youtube.com https://www.youtube-nocookie.com https://www.tiktok.com https://www.instagram.com https://www.facebook.com https://player.vimeo.com; frame-ancestors 'self';"
   );
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('Keep-Alive', 'timeout=65, max=1000');

@@ -33,12 +33,19 @@ function pruneGoogleOAuthStates() {
 }
 
 function resolveRequestOrigin(req) {
-  const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const trustProxy = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+  const rawProto = trustProxy
+    ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
+    : '';
   const proto = rawProto === 'https' || rawProto === 'http'
     ? rawProto
     : (req.socket?.encrypted ? 'https' : 'http');
-  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-  if (!rawHost || /[\s/\\]/.test(rawHost)) {
+  const rawHost = (
+    trustProxy
+      ? String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      : String(req.headers.host || '')
+  ).split(',')[0].trim();
+  if (!rawHost || !/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(rawHost)) {
     return 'http://localhost:10000';
   }
   return `${proto}://${rawHost}`;
@@ -67,7 +74,7 @@ function safeJsonForInlineScript(obj) {
     .replace(/\//g, '\\/');
 }
 
-function renderOAuthCallbackHtml({ statusCode = 200, success, platform, message, payload = null, targetOrigin = '*' }) {
+function renderOAuthCallbackHtml({ statusCode = 200, success, platform, message, payload = null, targetOrigin = '' }) {
   const safePayload = {
     type: 'SYNAPES_GOOGLE_OAUTH_RESULT',
     success: Boolean(success),
@@ -75,6 +82,10 @@ function renderOAuthCallbackHtml({ statusCode = 200, success, platform, message,
     message: String(message || ''),
     channel: payload || null,
   };
+  const safeOrigin = /^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(String(targetOrigin || ''))
+    ? String(targetOrigin)
+    : '';
+  const cspNonce = crypto.randomBytes(16).toString('base64');
   const titleText = success ? 'Kết Nối OAuth 2.0 Thành Công' : 'Xác Thực Google OAuth 2.0 Thất Bại';
   const badgeColor = success ? '#059669' : '#dc2626';
   const html = `<!doctype html>
@@ -97,14 +108,16 @@ function renderOAuthCallbackHtml({ statusCode = 200, success, platform, message,
     <span class="badge">${success ? 'OAUTH VERIFIED' : 'OAUTH ERROR'}</span>
     <h1>${escapeHtmlText(titleText)}</h1>
     <p>${escapeHtmlText(message)}</p>
-    <button type="button" onclick="window.close()">Đóng cửa sổ và quay lại Studio</button>
+    <button id="oauth-close-btn" type="button">Đóng cửa sổ và quay lại Studio</button>
   </div>
-  <script>
+  <script nonce="${cspNonce}">
     (function(){
       var data = ${safeJsonForInlineScript(safePayload)};
-      var origin = ${safeJsonForInlineScript(targetOrigin || '*')};
+      var origin = ${safeJsonForInlineScript(safeOrigin)};
+      var btn = document.getElementById('oauth-close-btn');
+      if (btn) btn.addEventListener('click', function(){ try { window.close(); } catch (e) {} });
       try {
-        if (window.opener && !window.opener.closed) {
+        if (window.opener && !window.opener.closed && origin) {
           window.opener.postMessage(data, origin);
         }
       } catch (e) {}
@@ -113,7 +126,11 @@ function renderOAuthCallbackHtml({ statusCode = 200, success, platform, message,
   </script>
 </body>
 </html>`;
-  return { statusCode, html };
+  return {
+    statusCode,
+    html,
+    cspHeader: `default-src 'self'; script-src 'nonce-${cspNonce}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self';`,
+  };
 }
 
 async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube') {
@@ -344,6 +361,67 @@ async function refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSec
   }
 }
 
+async function exchangeFacebookLongLivedToken({ accessToken, appId, appSecret }) {
+  if (!accessToken || !appId || !appSecret) {
+    return { ok: false, error: 'Missing META_APP_ID / META_APP_SECRET for long-lived token exchange.' };
+  }
+  try {
+    const qs = new URLSearchParams({
+      grant_type: 'fb_exchange_token',
+      client_id: appId,
+      client_secret: appSecret,
+      fb_exchange_token: accessToken,
+    });
+    const resp = await fetch(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(7000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.access_token) {
+      return { ok: false, error: String(data?.error?.message || `HTTP ${resp.status}`) };
+    }
+    return {
+      ok: true,
+      access_token: String(data.access_token),
+      expires_in: Number(data.expires_in || 5184000),
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+async function refreshTikTokOAuthAccessToken({ refreshToken, clientKey, clientSecret }) {
+  if (!refreshToken || !clientKey || !clientSecret) {
+    return { ok: false, error: 'Missing TikTok refresh_token or TIKTOK_CLIENT_KEY/SECRET.' };
+  }
+  try {
+    const params = new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    });
+    const resp = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+      signal: AbortSignal.timeout(7000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.access_token) {
+      return { ok: false, error: String(data?.error_description || data?.message || `HTTP ${resp.status}`) };
+    }
+    return {
+      ok: true,
+      access_token: String(data.access_token),
+      refresh_token: String(data.refresh_token || refreshToken),
+      expires_in: Number(data.expires_in || 86400),
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
 export async function handleSocialDriveRoutes(ctx) {
   const {
     req,
@@ -555,13 +633,23 @@ export async function handleSocialDriveRoutes(ctx) {
         return { valid: false, statusCode: 401, reason: 'Token Facebook/Meta Graph API phải bắt đầu bằng tiền tố EAA hợp lệ.' };
       }
       try {
-        const fbRes = await fetch(`https://graph.facebook.com/me?fields=id&access_token=${encodeURIComponent(token)}`, {
+        const fbRes = await fetch(`https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(token)}`, {
           signal: AbortSignal.timeout(4500),
         });
         if (!fbRes.ok) {
           return { valid: false, statusCode: 401, reason: `Meta Graph API từ chối Access Token (HTTP ${fbRes.status}).` };
         }
-        return { valid: true, token, masked, verificationMode: 'meta_graph_verified' };
+        const fbJson = await fbRes.json().catch(() => ({}));
+        return {
+          valid: true,
+          token,
+          masked,
+          verificationMode: 'meta_graph_verified',
+          profile: {
+            channelId: String(fbJson?.id || ''),
+            channelName: String(fbJson?.name || ''),
+          },
+        };
       } catch {
         return { valid: false, statusCode: 401, reason: 'Không thể xác thực Token trực tuyến với Meta Graph API.' };
       }
@@ -571,7 +659,42 @@ export async function handleSocialDriveRoutes(ctx) {
       if (!/^(?:act|clt)\.[A-Za-z0-9\-_.]{20,}$/.test(token)) {
         return { valid: false, statusCode: 401, reason: 'Token TikTok Open API phải bắt đầu bằng act. hoặc clt. hợp lệ.' };
       }
-      return { valid: true, token, masked, verificationMode: 'tiktok_token_format_verified' };
+      try {
+        const ttRes = await fetch('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url', {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!ttRes.ok) {
+          return {
+            valid: false,
+            statusCode: 401,
+            reason: `TikTok Open API từ chối Access Token (HTTP ${ttRes.status}). Vui lòng kiểm tra lại OAuth Token.`,
+          };
+        }
+        const ttJson = await ttRes.json().catch(() => ({}));
+        const ttUser = ttJson?.data?.user || {};
+        return {
+          valid: true,
+          token,
+          masked,
+          verificationMode: 'tiktok_openapi_verified',
+          profile: {
+            channelId: String(ttUser.open_id || ''),
+            channelName: String(ttUser.display_name || ''),
+            avatarUrl: String(ttUser.avatar_url || ''),
+          },
+        };
+      } catch {
+        return {
+          valid: false,
+          statusCode: 401,
+          reason: 'Không thể xác thực Access Token trực tuyến với TikTok Open API.',
+        };
+      }
     }
 
     return { valid: false, statusCode: 401, reason: 'Định dạng OAuth Token không được nền tảng hỗ trợ.' };
@@ -694,40 +817,40 @@ export async function handleSocialDriveRoutes(ctx) {
     pruneGoogleOAuthStates();
     const pending = state ? googleOAuthPendingStates.get(state) : null;
     if (!pending) {
-      const { statusCode, html } = renderOAuthCallbackHtml({
+      const { statusCode, html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 400,
         success: false,
         platform: 'youtube',
         message: 'Phiên xác thực OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch). Vui lòng thử lại từ SYNAPES Studio.',
       });
-      res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
       res.end(html);
       return true;
     }
     googleOAuthPendingStates.delete(state);
 
     if (oauthError) {
-      const { html } = renderOAuthCallbackHtml({
+      const { html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 400,
         success: false,
         platform: pending.platform,
         targetOrigin: pending.origin,
         message: `Google OAuth từ chối cấp quyền (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}).`,
       });
-      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
       res.end(html);
       return true;
     }
 
     if (!code) {
-      const { html } = renderOAuthCallbackHtml({
+      const { html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 400,
         success: false,
         platform: pending.platform,
         targetOrigin: pending.origin,
         message: 'Thiếu Authorization Code trả về từ Google OAuth 2.0.',
       });
-      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
       res.end(html);
       return true;
     }
@@ -753,28 +876,28 @@ export async function handleSocialDriveRoutes(ctx) {
       const tokenJson = await tokenRes.json().catch(() => ({}));
       if (!tokenRes.ok || !tokenJson?.access_token) {
         const reason = String(tokenJson?.error_description || tokenJson?.error || `HTTP ${tokenRes.status}`);
-        const { html } = renderOAuthCallbackHtml({
+        const { html, cspHeader } = renderOAuthCallbackHtml({
           statusCode: 400,
           success: false,
           platform: pending.platform,
           targetOrigin: pending.origin,
           message: `Không thể đổi Authorization Code lấy OAuth Token (${reason}). Kiểm tra Client ID / Client Secret và Authorized Redirect URI.`,
         });
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
         res.end(html);
         return true;
       }
 
       const verified = await fetchGoogleTokenInfoAndProfile(tokenJson.access_token, pending.platform);
       if (!verified.valid) {
-        const { statusCode, html } = renderOAuthCallbackHtml({
+        const { statusCode, html, cspHeader } = renderOAuthCallbackHtml({
           statusCode: verified.statusCode || 403,
           success: false,
           platform: pending.platform,
           targetOrigin: pending.origin,
           message: verified.reason,
         });
-        res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
         res.end(html);
         return true;
       }
@@ -839,6 +962,8 @@ export async function handleSocialDriveRoutes(ctx) {
             folderUrl: '',
             maskedToken: masked,
             encryptedOAuthToken: encryptSecretAes256Gcm(accessToken),
+            ...(refreshToken ? { encryptedRefreshToken: encryptSecretAes256Gcm(refreshToken), hasRefreshToken: true } : {}),
+            oauthClientId: pending.clientId,
             verificationMode: 'google_oauth2_pkce_verified',
             connectedAt: nowIso,
             connected: true,
@@ -852,7 +977,7 @@ export async function handleSocialDriveRoutes(ctx) {
         ? `Đã đăng nhập Google (${resolvedEmail}) và đồng bộ kênh YouTube "${resolvedName}" (${resolvedHandle}).`
         : profile.warning || `Đã đăng nhập Google (${resolvedEmail}) qua OAuth 2.0 PKCE.`;
 
-      const { html } = renderOAuthCallbackHtml({
+      const { html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 200,
         success: true,
         platform: pf,
@@ -860,18 +985,18 @@ export async function handleSocialDriveRoutes(ctx) {
         message: okMsg,
         payload: publicChannel,
       });
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
       res.end(html);
       return true;
     } catch (err) {
-      const { html } = renderOAuthCallbackHtml({
+      const { html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 500,
         success: false,
         platform: pending.platform,
         targetOrigin: pending.origin,
         message: 'Lỗi xử lý callback Google OAuth 2.0: ' + String(err?.message || err),
       });
-      res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
       res.end(html);
       return true;
     }
@@ -943,8 +1068,22 @@ export async function handleSocialDriveRoutes(ctx) {
       }
 
       const nowIso = new Date().toISOString();
-      const expiresAt = tokenCheck.expiresIn
-        ? new Date(Date.now() + Number(tokenCheck.expiresIn) * 1000).toISOString()
+      let finalToken = tokenCheck.token;
+      let finalExpiresIn = Number(tokenCheck.expiresIn || 0);
+      if (platform === 'facebook' && process.env.META_APP_ID && process.env.META_APP_SECRET) {
+        const exchanged = await exchangeFacebookLongLivedToken({
+          accessToken: finalToken,
+          appId: String(process.env.META_APP_ID).trim(),
+          appSecret: String(process.env.META_APP_SECRET).trim(),
+        });
+        if (exchanged.ok && exchanged.access_token) {
+          finalToken = exchanged.access_token;
+          finalExpiresIn = exchanged.expires_in;
+        }
+      }
+      const optionalRefreshToken = String(body.refreshToken || '').trim();
+      const expiresAt = finalExpiresIn
+        ? new Date(Date.now() + finalExpiresIn * 1000).toISOString()
         : '';
       const channelEntry = {
         platform,
@@ -958,9 +1097,10 @@ export async function handleSocialDriveRoutes(ctx) {
         grantedScopes: tokenCheck.grantedScopes || [],
         expiresAt,
         maskedToken: tokenCheck.masked,
-        encryptedOAuthToken: encryptSecretAes256Gcm(tokenCheck.token),
+        encryptedOAuthToken: encryptSecretAes256Gcm(finalToken),
+        ...(optionalRefreshToken ? { encryptedRefreshToken: encryptSecretAes256Gcm(optionalRefreshToken), hasRefreshToken: true } : {}),
         verificationMode: tokenCheck.verificationMode,
-        tokenLength: tokenCheck.token.length,
+        tokenLength: finalToken.length,
         connectedAt: nowIso,
         status: 'connected',
         stats: profile.channelId
@@ -1164,6 +1304,178 @@ export async function handleSocialDriveRoutes(ctx) {
         return true;
       }
 
+      const isFacebookLive =
+        platform === 'facebook' &&
+        rec.verificationMode === 'meta_graph_verified' &&
+        Boolean(rec.encryptedOAuthToken);
+
+      if (isFacebookLive) {
+        const accessToken = decryptSecretAes256Gcm(rec.encryptedOAuthToken);
+        let fbOk = false;
+        let fbProfile = null;
+        let fbErrMsg = '';
+        if (accessToken) {
+          try {
+            const fbRes = await fetch(
+              `https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(accessToken)}`,
+              { signal: AbortSignal.timeout(5000) }
+            );
+            const fbJson = await fbRes.json().catch(() => ({}));
+            if (fbRes.ok && fbJson?.id) {
+              fbOk = true;
+              fbProfile = fbJson;
+            } else {
+              fbErrMsg = String(fbJson?.error?.message || `Meta Graph API HTTP ${fbRes.status}`);
+            }
+          } catch {
+            fbErrMsg = 'Không thể kết nối Meta Graph API để xác thực Token.';
+          }
+        }
+        if (!fbOk) {
+          await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+            const freshRegistry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+            if (freshRegistry[userCode]?.facebook) {
+              freshRegistry[userCode].facebook = { ...freshRegistry[userCode].facebook, status: 'reauth_needed' };
+              writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshRegistry);
+            }
+          });
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              code: 'OAUTH_TOKEN_EXPIRED',
+              status: 'reauth_needed',
+              error: fbErrMsg || 'Facebook Access Token đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.',
+            })
+          );
+          return true;
+        }
+        rec.status = 'connected';
+        if (fbProfile?.id) rec.channelId = String(fbProfile.id);
+        if (fbProfile?.name && !rec.channelName) rec.channelName = String(fbProfile.name);
+        await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+          const freshRegistry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+          if (!freshRegistry[userCode]) freshRegistry[userCode] = {};
+          freshRegistry[userCode].facebook = rec;
+          writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshRegistry);
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            liveVerified: true,
+            uploadSupported: true,
+            platform,
+            projectId,
+            ...serializePublicChannelRecord(rec),
+            verifiedAt: new Date().toISOString(),
+          })
+        );
+        return true;
+      }
+
+      const isTikTokLive =
+        platform === 'tiktok' &&
+        rec.verificationMode === 'tiktok_openapi_verified' &&
+        Boolean(rec.encryptedOAuthToken);
+
+      if (isTikTokLive) {
+        let accessToken = decryptSecretAes256Gcm(rec.encryptedOAuthToken);
+        const checkTikTokToken = async (tok) => {
+          if (!tok) return { ok: false, status: 401, error: 'Không giải mã được TikTok Access Token.' };
+          try {
+            const ttRes = await fetch(
+              'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url',
+              {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${tok}`, Accept: 'application/json' },
+                signal: AbortSignal.timeout(5000),
+              }
+            );
+            const ttJson = await ttRes.json().catch(() => ({}));
+            if (ttRes.ok) {
+              return { ok: true, user: ttJson?.data?.user || {} };
+            }
+            return {
+              ok: false,
+              status: ttRes.status,
+              error: String(ttJson?.error?.message || `TikTok Open API HTTP ${ttRes.status}`),
+            };
+          } catch {
+            return { ok: false, status: 502, error: 'Không thể kết nối TikTok Open API để xác thực Token.' };
+          }
+        };
+
+        let ttCheck = await checkTikTokToken(accessToken);
+        if (
+          !ttCheck.ok &&
+          rec.encryptedRefreshToken &&
+          process.env.TIKTOK_CLIENT_KEY &&
+          process.env.TIKTOK_CLIENT_SECRET
+        ) {
+          const refreshTok = decryptSecretAes256Gcm(rec.encryptedRefreshToken);
+          const refreshed = await refreshTikTokOAuthAccessToken({
+            refreshToken: refreshTok,
+            clientKey: String(process.env.TIKTOK_CLIENT_KEY).trim(),
+            clientSecret: String(process.env.TIKTOK_CLIENT_SECRET).trim(),
+          });
+          if (refreshed.ok && refreshed.access_token) {
+            accessToken = refreshed.access_token;
+            rec.encryptedOAuthToken = encryptSecretAes256Gcm(accessToken);
+            rec.encryptedRefreshToken = encryptSecretAes256Gcm(refreshed.refresh_token);
+            rec.maskedToken =
+              accessToken.length > 10 ? `${accessToken.slice(0, 6)}...${accessToken.slice(-4)}` : '****';
+            rec.tokenLength = accessToken.length;
+            rec.expiresAt = new Date(Date.now() + refreshed.expires_in * 1000).toISOString();
+            ttCheck = await checkTikTokToken(accessToken);
+          }
+        }
+
+        if (!ttCheck.ok) {
+          await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+            const freshRegistry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+            if (freshRegistry[userCode]?.tiktok) {
+              freshRegistry[userCode].tiktok = { ...freshRegistry[userCode].tiktok, status: 'reauth_needed' };
+              writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshRegistry);
+            }
+          });
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              code: 'OAUTH_TOKEN_EXPIRED',
+              status: 'reauth_needed',
+              error: ttCheck.error || 'TikTok Access Token đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.',
+            })
+          );
+          return true;
+        }
+
+        rec.status = 'connected';
+        if (ttCheck.user?.open_id) rec.channelId = String(ttCheck.user.open_id);
+        if (ttCheck.user?.display_name) rec.channelName = String(ttCheck.user.display_name);
+        if (ttCheck.user?.avatar_url) rec.avatarUrl = String(ttCheck.user.avatar_url);
+        await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+          const freshRegistry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+          if (!freshRegistry[userCode]) freshRegistry[userCode] = {};
+          freshRegistry[userCode].tiktok = rec;
+          writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshRegistry);
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            liveVerified: true,
+            uploadSupported: true,
+            platform,
+            projectId,
+            ...serializePublicChannelRecord(rec),
+            verifiedAt: new Date().toISOString(),
+          })
+        );
+        return true;
+      }
+
       if (rec.status !== 'connected') {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(
@@ -1176,11 +1488,16 @@ export async function handleSocialDriveRoutes(ctx) {
         return true;
       }
 
+      const uploadSupported = platform === 'youtube' || platform === 'facebook' || platform === 'tiktok';
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
           success: true,
           liveVerified: false,
+          uploadSupported,
+          uploadNotice: uploadSupported
+            ? `Kênh ${platform.toUpperCase()} sẵn sàng tải video trực tiếp qua API.`
+            : `Nền tảng ${platform.toUpperCase()} hiện chỉ xác thực kết nối kênh.`,
           platform,
           projectId,
           channelName: rec.channelName,
@@ -1361,6 +1678,300 @@ export async function handleSocialDriveRoutes(ctx) {
           watchUrl,
           privacyStatus: publishAtIso ? 'private' : privacyStatus,
           scheduledPublishAt: publishAtIso || null,
+          publishedAt: new Date().toISOString(),
+        })
+      );
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      res.writeHead(msg.includes('Payload Too Large') ? 413 : 500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: msg }));
+      return true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // REAL META GRAPH API V21.0 VIDEO UPLOAD (/api/channels/publish-facebook)
+  // --------------------------------------------------------------------------
+  if (cleanUrl === '/api/channels/publish-facebook' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req, 65 * 1024 * 1024)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+
+      const title = String(body.title || '').trim().slice(0, 255);
+      const description = String(body.description || '').trim().slice(0, 5000);
+      const rawVideo = String(body.videoBase64 || '').trim();
+      const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
+      const mimeType = String(body.mimeType || (base64Match ? base64Match[1] : 'video/mp4')).toLowerCase();
+      const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
+
+      if (!title || !base64Payload || base64Payload.length < 128) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'MISSING_VIDEO_BINARY', error: 'Thiếu tiêu đề hoặc dữ liệu video hợp lệ để tải lên Meta Graph API.' }));
+        return true;
+      }
+      const videoBuffer = Buffer.from(base64Payload, 'base64');
+      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: `Kích thước tệp video không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).` }));
+        return true;
+      }
+
+      const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+      const fbRec = registry[userCode]?.facebook;
+      if (!fbRec || fbRec.status !== 'connected' || !fbRec.encryptedOAuthToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'FACEBOOK_OAUTH_REQUIRED', error: 'Chưa kết nối Meta/Facebook Page Access Token hợp lệ.' }));
+        return true;
+      }
+      const accessToken = decryptSecretAes256Gcm(fbRec.encryptedOAuthToken);
+      if (!accessToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Không thể giải mã Facebook Access Token trên máy chủ.' }));
+        return true;
+      }
+
+      const targetPageId = String(body.pageId || fbRec.channelId || 'me').trim().replace(/[^a-zA-Z0-9_]/g, '') || 'me';
+      const rawPublishAt = String(body.publishAt || '').trim();
+      let scheduledUnix = 0;
+      if (rawPublishAt) {
+        const ms = Date.parse(rawPublishAt);
+        if (Number.isFinite(ms) && ms > Date.now() + 10 * 60 * 1000) {
+          scheduledUnix = Math.floor(ms / 1000);
+        }
+      }
+
+      const form = new FormData();
+      form.append('title', title);
+      form.append('description', description || title);
+      if (scheduledUnix > 0) {
+        form.append('published', 'false');
+        form.append('scheduled_publish_time', String(scheduledUnix));
+      }
+      const ext = mimeType.includes('webm') ? 'webm' : 'mp4';
+      form.append('source', new Blob([videoBuffer], { type: mimeType }), `synapes_video.${ext}`);
+
+      const fbRes = await safeOutboundFetch(
+        `https://graph-video.facebook.com/v21.0/${encodeURIComponent(targetPageId)}/videos`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}` },
+          body: form,
+          timeoutMs: 60000,
+        }
+      );
+      const fbData = await fbRes.json().catch(() => ({}));
+      if (!fbRes.ok || !fbData?.id) {
+        if (fbRes.status === 401 || fbData?.error?.code === 190) {
+          await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+            const freshReg = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+            if (freshReg[userCode]?.facebook) {
+              freshReg[userCode].facebook = { ...freshReg[userCode].facebook, status: 'reauth_needed' };
+              writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshReg);
+            }
+          });
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              code: 'OAUTH_TOKEN_EXPIRED',
+              status: 'reauth_needed',
+              error: 'Facebook Access Token đã hết hạn hoặc bị thu hồi. Vui lòng kết nối lại kênh.',
+            })
+          );
+          return true;
+        }
+        res.writeHead(fbRes.status >= 400 ? fbRes.status : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'FACEBOOK_UPLOAD_FAILED',
+            error: String(fbData?.error?.message || `Meta Graph Video Upload thất bại (HTTP ${fbRes.status})`),
+          })
+        );
+        return true;
+      }
+
+      const videoId = String(fbData.id);
+      const postUrl = `https://www.facebook.com/watch/?v=${encodeURIComponent(videoId)}`;
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          platform: 'facebook',
+          videoId,
+          postUrl,
+          scheduledPublishAt: scheduledUnix > 0 ? new Date(scheduledUnix * 1000).toISOString() : null,
+          publishedAt: new Date().toISOString(),
+        })
+      );
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      res.writeHead(msg.includes('Payload Too Large') ? 413 : 500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: msg }));
+      return true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // REAL TIKTOK CONTENT POSTING API V2 UPLOAD (/api/channels/publish-tiktok)
+  // --------------------------------------------------------------------------
+  if (cleanUrl === '/api/channels/publish-tiktok' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req, 65 * 1024 * 1024)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+
+      const title = String(body.title || '').trim().slice(0, 150);
+      const rawVideo = String(body.videoBase64 || '').trim();
+      const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
+      const mimeType = String(body.mimeType || (base64Match ? base64Match[1] : 'video/mp4')).toLowerCase();
+      const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
+
+      if (!title || !base64Payload || base64Payload.length < 128) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'MISSING_VIDEO_BINARY', error: 'Thiếu tiêu đề hoặc dữ liệu video hợp lệ để tải lên TikTok Content Posting API.' }));
+        return true;
+      }
+      const videoBuffer = Buffer.from(base64Payload, 'base64');
+      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: `Kích thước tệp video không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).` }));
+        return true;
+      }
+
+      const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+      const ttRec = registry[userCode]?.tiktok;
+      if (!ttRec || ttRec.status !== 'connected' || !ttRec.encryptedOAuthToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'TIKTOK_OAUTH_REQUIRED', error: 'Chưa kết nối TikTok OAuth Access Token hợp lệ.' }));
+        return true;
+      }
+      let accessToken = decryptSecretAes256Gcm(ttRec.encryptedOAuthToken);
+      if (!accessToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Không thể giải mã TikTok Access Token trên máy chủ.' }));
+        return true;
+      }
+
+      const callTikTokInit = async (tok) =>
+        safeOutboundFetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          body: JSON.stringify({
+            post_info: {
+              title,
+              privacy_level: String(body.privacyLevel || 'SELF_ONLY'),
+              disable_duet: false,
+              disable_comment: false,
+              disable_stitch: false,
+            },
+            source_info: {
+              source: 'FILE_UPLOAD',
+              video_size: videoBuffer.length,
+              chunk_size: videoBuffer.length,
+              total_chunk_count: 1,
+            },
+          }),
+          timeoutMs: 25000,
+        });
+
+      // Bước 1: Khởi tạo phiên upload FILE_UPLOAD với TikTok Content Posting API v2 (tự refresh nếu 401 và có refresh_token)
+      let initRes = await callTikTokInit(accessToken);
+      if (initRes.status === 401 && ttRec.encryptedRefreshToken && process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET) {
+        const refreshTok = decryptSecretAes256Gcm(ttRec.encryptedRefreshToken);
+        const refreshed = await refreshTikTokOAuthAccessToken({
+          refreshToken: refreshTok,
+          clientKey: String(process.env.TIKTOK_CLIENT_KEY).trim(),
+          clientSecret: String(process.env.TIKTOK_CLIENT_SECRET).trim(),
+        });
+        if (refreshed.ok && refreshed.access_token) {
+          accessToken = refreshed.access_token;
+          await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+            const freshReg = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+            if (freshReg[userCode]?.tiktok) {
+              freshReg[userCode].tiktok = {
+                ...freshReg[userCode].tiktok,
+                encryptedOAuthToken: encryptSecretAes256Gcm(accessToken),
+                encryptedRefreshToken: encryptSecretAes256Gcm(refreshed.refresh_token),
+                expiresAt: new Date(Date.now() + refreshed.expires_in * 1000).toISOString(),
+                status: 'connected',
+              };
+              writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshReg);
+            }
+          });
+          initRes = await callTikTokInit(accessToken);
+        }
+      }
+
+      const initData = await initRes.json().catch(() => ({}));
+      const uploadUrl = String(initData?.data?.upload_url || '').trim();
+      const publishId = String(initData?.data?.publish_id || '').trim();
+      if (!initRes.ok || !uploadUrl || !publishId) {
+        if (initRes.status === 401) {
+          await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+            const freshReg = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+            if (freshReg[userCode]?.tiktok) {
+              freshReg[userCode].tiktok = { ...freshReg[userCode].tiktok, status: 'reauth_needed' };
+              writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshReg);
+            }
+          });
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              code: 'OAUTH_TOKEN_EXPIRED',
+              status: 'reauth_needed',
+              error: 'TikTok Access Token đã hết hạn hoặc bị thu hồi. Vui lòng kết nối lại kênh.',
+            })
+          );
+          return true;
+        }
+        res.writeHead(initRes.status >= 400 ? initRes.status : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'TIKTOK_INIT_FAILED',
+            error: String(initData?.error?.message || `TikTok Upload Init thất bại (HTTP ${initRes.status})`),
+          })
+        );
+        return true;
+      }
+
+      // Bước 2: Đẩy nhị phân video lên upload_url được TikTok cấp (kiểm tra HTTPS + SSRF)
+      const putRes = await safeOutboundFetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(videoBuffer.length),
+          'Content-Range': `bytes 0-${videoBuffer.length - 1}/${videoBuffer.length}`,
+        },
+        body: videoBuffer,
+        timeoutMs: 60000,
+      });
+      if (!putRes.ok) {
+        res.writeHead(putRes.status >= 400 ? putRes.status : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'TIKTOK_UPLOAD_PUT_FAILED', error: `TikTok binary upload thất bại (HTTP ${putRes.status})` }));
+        return true;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          platform: 'tiktok',
+          publishId,
+          status: 'uploaded_to_tiktok',
+          handleOrUrl: ttRec.handleOrUrl || '',
           publishedAt: new Date().toISOString(),
         })
       );
@@ -1717,6 +2328,92 @@ export async function handleSocialDriveRoutes(ctx) {
         })
       );
       return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // PERSISTENT SCHEDULED PUBLISH QUEUE (/api/schedule/jobs) — PER-USER ISOLATED
+  // --------------------------------------------------------------------------
+  if (cleanUrl === '/api/schedule/jobs' && (req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE')) {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    const userCode = auth.userCode;
+    const SCHEDULE_JOBS_FILE = path.resolve(process.cwd(), 'data', 'scheduled_jobs.json');
+
+    try {
+      if (req.method === 'GET') {
+        const reg = readJsonRegistry(SCHEDULE_JOBS_FILE, {});
+        const jobs = Array.isArray(reg[userCode]) ? reg[userCode] : [];
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, jobs }));
+        return true;
+      }
+
+      if (req.method === 'POST') {
+        const body = (await readJsonBody(req)) || {};
+        const projectId = String(body.projectId || '').trim().slice(0, 80);
+        const title = String(body.title || '').trim().slice(0, 180);
+        const scheduledAtIso = String(body.scheduledAtIso || '').trim();
+        const platforms = Array.isArray(body.platforms)
+          ? body.platforms.map((p) => String(p || '').toLowerCase()).filter((p) => ['youtube', 'tiktok', 'facebook', 'instagram', 'threads'].includes(p))
+          : ['youtube'];
+        if (!projectId || !scheduledAtIso || Number.isNaN(Date.parse(scheduledAtIso))) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ success: false, error: 'Thiếu projectId hoặc thời điểm hẹn giờ ISO hợp lệ.' }));
+          return true;
+        }
+        const jobId = String(body.id || `sched_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`).replace(/[^a-zA-Z0-9_-]/g, '');
+        const entry = {
+          id: jobId,
+          ownerUserCode: userCode,
+          projectId,
+          title: title || projectId,
+          platforms: platforms.length > 0 ? platforms : ['youtube'],
+          scheduledAtIso: new Date(Date.parse(scheduledAtIso)).toISOString(),
+          savedVideoJobId: String(body.savedVideoJobId || '').trim().slice(0, 80),
+          status: 'scheduled',
+          updatedAt: new Date().toISOString(),
+        };
+        const updatedJobs = await withFileLock(SCHEDULE_JOBS_FILE, () => {
+          const reg = readJsonRegistry(SCHEDULE_JOBS_FILE, {});
+          const list = Array.isArray(reg[userCode]) ? reg[userCode] : [];
+          const idx = list.findIndex((j) => j.id === jobId || j.projectId === projectId);
+          if (idx >= 0) list[idx] = entry;
+          else list.push(entry);
+          reg[userCode] = list.slice(-200);
+          writeJsonRegistry(SCHEDULE_JOBS_FILE, reg);
+          return reg[userCode];
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, job: entry, jobs: updatedJobs }));
+        return true;
+      }
+
+      if (req.method === 'DELETE') {
+        const parsed = new URL(rawUrl, 'http://localhost');
+        const targetId = String(parsed.searchParams.get('id') || '').trim();
+        if (!targetId) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ success: false, error: 'Thiếu id lịch phát sóng cần xóa.' }));
+          return true;
+        }
+        const result = await withFileLock(SCHEDULE_JOBS_FILE, () => {
+          const reg = readJsonRegistry(SCHEDULE_JOBS_FILE, {});
+          const list = Array.isArray(reg[userCode]) ? reg[userCode] : [];
+          const next = list.filter((j) => j.id !== targetId);
+          const removed = next.length !== list.length;
+          reg[userCode] = next;
+          writeJsonRegistry(SCHEDULE_JOBS_FILE, reg);
+          return { removed, jobs: next };
+        });
+        res.writeHead(result.removed ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: result.removed, jobs: result.jobs }));
+        return true;
+      }
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));

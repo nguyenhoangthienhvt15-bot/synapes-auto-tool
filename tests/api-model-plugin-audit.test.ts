@@ -8,7 +8,8 @@ import {
   issueServerAuthToken,
   _seedTestAuthAccount,
 } from '../server/studioBackendEngine.mjs';
-import { discoverModelsFromKey } from '../src/services/aiModelDiscoveryService';
+import { discoverModelsFromKey, getProviderModels } from '../src/services/aiModelDiscoveryService';
+import { parsePromptPipelineCommands } from '../src/services/promptPipelineOrchestrator';
 import {
   saveUserProfile,
   restoreUserProfileFromServer,
@@ -521,5 +522,326 @@ describe('Detailed Audit & Acceptance: API Key Binding, Model Discovery & Plugin
     } finally {
       lookupSpy.mockRestore();
     }
+  });
+
+  it('D1. OpenAI-compatible custom endpoint keeps non-gpt chat models & keyless Plugin URL caches discovered models', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://openrouter.ai/api/v1/models') {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'meta-llama/llama-3.3-70b-instruct' },
+              { id: 'qwen/qwen-2.5-72b-instruct' },
+              { id: 'whisper-1' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === '/api/plugin/discover-models') {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            vendor: 'hook.keyless.example.com',
+            endpoint: 'https://hook.keyless.example.com/render',
+            models: [
+              { id: 'wan-2.2-custom', name: 'Wan 2.2 Custom', tag: 'Webhook Live', isLiveFromKey: true },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const openRouterRes = await discoverModelsFromKey(
+      'openai',
+      'sk-or-v1-testkey1234567890',
+      'https://openrouter.ai/api/v1'
+    );
+    expect(openRouterRes.success).toBe(true);
+    expect(openRouterRes.models.map((m) => m.id)).toContain('meta-llama/llama-3.3-70b-instruct');
+    expect(openRouterRes.models.map((m) => m.id)).toContain('qwen/qwen-2.5-72b-instruct');
+    expect(openRouterRes.models.map((m) => m.id)).not.toContain('whisper-1');
+
+    const keylessRes = await discoverModelsFromKey(
+      'plugin',
+      '',
+      'https://hook.keyless.example.com/render'
+    );
+    expect(keylessRes.success).toBe(true);
+    const restoredPluginModels = getProviderModels('plugin', {
+      mode: 'plugin',
+      activeProvider: 'plugin',
+      gemini: { apiKey: '', model: 'gemini-2.5-flash' },
+      openai: { apiKey: '', model: 'gpt-4o' },
+      claude: { apiKey: '', model: 'claude-3-7-sonnet-20250219' },
+      deepseek: { apiKey: '', model: 'deepseek-chat' },
+      grok: { apiKey: '', model: 'grok-2' },
+      plugin: { apiToken: '', endpointUrl: 'https://hook.keyless.example.com/render', name: 'custom-webhook' },
+    });
+    expect(restoredPluginModels.map((m) => m.id)).toContain('wan-2.2-custom');
+  });
+
+  it('D2. Custom Plugin URL async webhook resolves relative nested status_url, interpolates {{model}}, polls, persists & streams MP4', async () => {
+    const lookupSpy = vi
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as Awaited<ReturnType<typeof dns.promises.lookup>>);
+
+    const fakeMp4 = Buffer.alloc(128, 0x20);
+    fakeMp4.write('ftypisom', 4, 'ascii');
+    let capturedSubmitBody: Record<string, unknown> = {};
+    let capturedGenericAuthHeader: string | null = 'UNSET';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://async-hook.example.com/v1/render') {
+        capturedSubmitBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            task_id: 'async_99',
+            data: { status_url: '/v1/tasks/async_99' },
+          }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://async-hook.example.com/v1/tasks/async_99') {
+        return new Response(
+          JSON.stringify({
+            status: 'completed',
+            data: { media: { mp4: 'https://cdn.example.com/async_99.mp4' } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://cdn.example.com/async_99.mp4') {
+        return new Response(fakeMp4, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
+      if (url === 'https://generic-hook.example.com/run') {
+        const hdrs = (init?.headers || {}) as Record<string, string>;
+        capturedGenericAuthHeader = hdrs.Authorization ?? null;
+        return new Response(
+          JSON.stringify({ status: 'completed', out: { clip: 'https://cdn.example.com/async_99.mp4' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const dispatchRes = await requestJson(
+        port,
+        'POST',
+        '/api/plugin/dispatch',
+        {
+          provider: 'custom',
+          modelId: 'my-wan-2.2-pro',
+          endpoint: 'https://async-hook.example.com/v1/render',
+          allowKeylessWebhook: true,
+          prompt: 'Flying car over Saigon skyline',
+          inputMapping: '{"prompt":"{{prompt}}","model":"{{model}}","duration":{{duration}}}',
+          outputMapping: 'data.media.mp4',
+        },
+        { Authorization: `Bearer ${authToken}` }
+      );
+      expect(dispatchRes.status).toBe(200);
+      expect(dispatchRes.json.status).toBe('processing');
+      expect(capturedSubmitBody.model).toBe('my-wan-2.2-pro');
+      const jobId = String(dispatchRes.json.jobId || '');
+      expect(jobId).toBeTruthy();
+
+      const pollRes = await requestJson(
+        port,
+        'GET',
+        `/api/render-jobs/status?jobId=${encodeURIComponent(jobId)}`,
+        undefined,
+        { Authorization: `Bearer ${authToken}` }
+      );
+      expect(pollRes.status).toBe(200);
+      expect(pollRes.json.status).toBe('completed');
+      expect(pollRes.json.videoUrl).toBe(`/api/render-jobs/saved?jobId=${encodeURIComponent(jobId)}`);
+
+      // Stream saved MP4 with Range request
+      const savedRes = await requestJson(
+        port,
+        'GET',
+        `/api/render-jobs/saved?jobId=${encodeURIComponent(jobId)}`,
+        undefined,
+        { Authorization: `Bearer ${authToken}`, Range: 'bytes=0-15' }
+      );
+      expect(savedRes.status).toBe(206);
+      expect(savedRes.text.length).toBe(16);
+
+      // Generic branch keyless dispatch omits empty Authorization header & extracts outputMapping
+      const genericRes = await requestJson(
+        port,
+        'POST',
+        '/api/plugin/dispatch',
+        {
+          provider: 'custom',
+          endpoint: 'https://generic-hook.example.com/run',
+          allowKeylessWebhook: true,
+          outputMapping: 'out.clip',
+          payload: { job: 'generic-1' },
+        },
+        { Authorization: `Bearer ${authToken}` }
+      );
+      expect(genericRes.status).toBe(200);
+      expect(capturedGenericAuthHeader).toBeNull();
+      expect(genericRes.json.status).toBe('completed');
+      expect(genericRes.json.videoUrl).toContain('/api/render-jobs/saved?jobId=');
+    } finally {
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it('D3. Wiring checks: CreateProjectModal passes pluginModel, AiEngineSettingsView syncs plugin.model, OpenAI reasoning & Grok supported', () => {
+    const createModalSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'CreateProjectModal.tsx'),
+      'utf8'
+    );
+    expect(createModalSrc).toContain('pluginModel: selectedPluginModel');
+
+    const settingsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'AiEngineSettingsView.tsx'),
+      'utf8'
+    );
+    expect(settingsSrc).toContain('model: nextModels.plugin');
+    expect(settingsSrc).toContain('model: models.plugin');
+
+    const studioPanelSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'VideoAiSceneStudioPanel.tsx'),
+      'utf8'
+    );
+    expect(studioPanelSrc).toContain('isCommercialKeyRequiredHost');
+
+    const engineSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'server', 'studioBackendEngine.mjs'),
+      'utf8'
+    );
+    expect(engineSrc).toContain('max_completion_tokens: 6000');
+    expect(engineSrc).toContain("cleanProv === 'grok'");
+  });
+
+  it('E1. /api/plugin/discover-models verifies Kling JWT HS256, RunwayML, fal.ai, Zhipu, and Claude keys', async () => {
+    const lookupSpy = vi
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as Awaited<ReturnType<typeof dns.promises.lookup>>);
+
+    let capturedKlingAuth = '';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const hdrs = (init?.headers || {}) as Record<string, string>;
+      if (url.includes('api.klingai.com/v1/videos/text2video')) {
+        capturedKlingAuth = hdrs.Authorization || '';
+        return new Response(JSON.stringify({ code: 0, data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('api.dev.runwayml.com/v1/organization')) {
+        return new Response(JSON.stringify({ creditBalance: 420 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('api.fal.ai/v1/models')) {
+        return new Response(
+          JSON.stringify({ models: [{ endpoint_id: 'fal-ai/kling-video/v1.6/standard/image-to-video', metadata: { display_name: 'Kling 1.6 via fal' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open.bigmodel.cn/api/paas/v4/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'cogvideox-flash' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const klingRes = await requestJson(
+        port,
+        'POST',
+        '/api/plugin/discover-models',
+        { apiKey: 'klingAccessKey123:klingSecretKey987654321', endpoint: 'https://api.klingai.com/v1/videos/text2video' },
+        { Authorization: `Bearer ${authToken}` }
+      );
+      expect(klingRes.status).toBe(200);
+      expect(klingRes.json.success).toBe(true);
+      expect(klingRes.json.discoveryMode).toBe('kling_jwt_verified');
+      // Verify JWT HS256 format (Bearer header.payload.sig)
+      expect(capturedKlingAuth).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+
+      const runwayRes = await requestJson(
+        port,
+        'POST',
+        '/api/plugin/discover-models',
+        { apiKey: 'key_runwayLiveToken1234567890abcdef', endpoint: 'https://api.dev.runwayml.com/v1/image_to_video' },
+        { Authorization: `Bearer ${authToken}` }
+      );
+      expect(runwayRes.status).toBe(200);
+      expect(runwayRes.json.success).toBe(true);
+      expect(runwayRes.json.discoveryMode).toBe('runway_org_verified');
+
+      const falRes = await requestJson(
+        port,
+        'POST',
+        '/api/plugin/discover-models',
+        { apiKey: 'falKeyId:falKeySecret999999', endpoint: 'https://queue.fal.run' },
+        { Authorization: `Bearer ${authToken}` }
+      );
+      expect(falRes.status).toBe(200);
+      expect(falRes.json.success).toBe(true);
+      expect(falRes.json.discoveryMode).toBe('fal_key_verified');
+
+      const zhipuRes = await requestJson(
+        port,
+        'POST',
+        '/api/plugin/discover-models',
+        { apiKey: 'zhipuLiveApiKey1234567890', endpoint: 'https://open.bigmodel.cn/api/paas/v4/videos/generations' },
+        { Authorization: `Bearer ${authToken}` }
+      );
+      expect(zhipuRes.status).toBe(200);
+      expect(zhipuRes.json.success).toBe(true);
+      expect(zhipuRes.json.discoveryMode).toBe('zhipu_verified');
+    } finally {
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it('E2. Prompt-Command Orchestrator combines LLM (GPT/Claude) + Video (Kling/Custom Plugin URL) + ElevenLabs Voice independently', () => {
+    const mockConfig = {
+      mode: 'gemini' as const,
+      activeProvider: 'gemini' as const,
+      gemini: { apiKey: 'AIzaSyGeminiKey1234567890', model: 'gemini-2.5-flash' },
+      openai: { apiKey: 'sk-proj-OpenAiKey1234567890', model: 'gpt-4o' },
+      claude: { apiKey: 'sk-ant-ClaudeKey1234567890', model: 'claude-3-7-sonnet-20250219' },
+      deepseek: { apiKey: '', model: 'deepseek-chat' },
+      grok: { apiKey: '', model: 'grok-2' },
+      plugin: { apiToken: 'plg_token_12345', endpointUrl: 'https://hook.example.com/v1', name: 'custom-webhook' },
+      videoAiEngine: { provider: 'kling-official' as const, apiKey: 'ak_kling_123:sk_kling_987654321', modelId: 'kling-v2-master', durationSec: 5 },
+      elevenlabs: { apiKey: 'sk_1234567890abcdef1234567890abcdef12345678', voiceId: '21m00Tcm4TlvDq8ikWAM' },
+    };
+
+    const plan1 = parsePromptPipelineCommands(
+      '@gpt:gpt-4o @kling:kling-v2-master @elevenlabs Làm video giới thiệu siêu xe điện tương lai',
+      mockConfig,
+      { provider: 'gemini', model: 'gemini-2.5-flash', pluginId: 'runway', pluginModel: 'gen4_turbo', pluginEndpoint: '', pluginToken: '' }
+    );
+    expect(plan1.hasDirectives).toBe(true);
+    expect(plan1.cleanPrompt).toBe('Làm video giới thiệu siêu xe điện tương lai');
+    expect(plan1.llm.provider).toBe('openai');
+    expect(plan1.llm.model).toBe('gpt-4o');
+    expect(plan1.llm.apiKey).toBe('sk-proj-OpenAiKey1234567890');
+    expect(plan1.video.pluginId).toBe('kling');
+    expect(plan1.video.modelId).toBe('kling-v2-master');
+    expect(plan1.video.apiKey).toBe('ak_kling_123:sk_kling_987654321');
+    expect(plan1.voice.preferredEngine).toBe('elevenlabs');
+    expect(plan1.voice.hasElevenLabsKey).toBe(true);
+
+    const plan2 = parsePromptPipelineCommands(
+      '@claude @plugin:https://n8n.example.com/webhook/video-gen @voice:elevenlabs Bản tin công nghệ AI 2026',
+      mockConfig,
+      { provider: 'gemini', model: 'gemini-2.5-flash', pluginId: 'kling', pluginModel: 'kling-v1-6', pluginEndpoint: '', pluginToken: '' }
+    );
+    expect(plan2.llm.provider).toBe('claude');
+    expect(plan2.video.pluginId).toBe('custom');
+    expect(plan2.video.endpointUrl).toBe('https://n8n.example.com/webhook/video-gen');
+    expect(plan2.video.hasCredential).toBe(true);
+    expect(plan2.cleanPrompt).toBe('Bản tin công nghệ AI 2026');
   });
 });

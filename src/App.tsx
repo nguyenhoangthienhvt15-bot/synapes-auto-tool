@@ -419,7 +419,10 @@ export function App() {
         return false;
       }
     } catch {
-      // Tiếp tục cơ chế xác thực nội bộ nếu máy chủ chưa khả dụng / offline
+      // Không fallback sang mật khẩu cục bộ ở môi trường production
+      if (import.meta.env.PROD) {
+        return false;
+      }
     }
 
     // 1. Đồng bộ nếu máy chủ chưa cung cấp auth endpoint

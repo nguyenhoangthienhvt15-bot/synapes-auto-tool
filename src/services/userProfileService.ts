@@ -27,11 +27,85 @@ export interface UserProfileData {
   driveEmail: string;
   driveConnected: boolean;
   projects: Project[];
+  customVoices?: unknown[];
+  coreVideoRepos?: unknown[];
   preferences?: UserPersonalizationPrefs;
 }
 
 const ACTIVE_SESSION_KEY = 'synapes_active_user_session';
 const USER_DATA_PREFIX = 'synapes_user_profile_';
+const CLIENT_VAULT_PREFIX = 'enc:cli:v1:';
+
+function deriveClientVaultStream(seedStr: string, length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < seedStr.length; i += 1) {
+    h1 ^= seedStr.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= seedStr.charCodeAt(i) + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  for (let i = 0; i < length; i += 1) {
+    h1 = Math.imul(h1 ^ (h1 >>> 13), 0x5bd1e995);
+    h2 = Math.imul(h2 ^ (h2 >>> 15), 0x27d4eb2d);
+    out[i] = ((h1 ^ h2 ^ (i * 31)) >>> 0) & 0xff;
+  }
+  return out;
+}
+
+export function sealClientSecret(plain: string | undefined, userCode: string): string {
+  const raw = String(plain || '').trim();
+  if (!raw || raw.startsWith(CLIENT_VAULT_PREFIX)) return raw;
+  const bytes = new TextEncoder().encode(raw);
+  const stream = deriveClientVaultStream(`SYNAPES_CLI_VAULT::${userCode.trim().toUpperCase()}`, bytes.length);
+  const masked = new Uint8Array(bytes.length);
+  for (let i = 0; i < bytes.length; i += 1) {
+    masked[i] = bytes[i] ^ stream[i];
+  }
+  let bin = '';
+  for (let i = 0; i < masked.length; i += 1) bin += String.fromCharCode(masked[i]);
+  return `${CLIENT_VAULT_PREFIX}${btoa(bin)}`;
+}
+
+export function unsealClientSecret(stored: string | undefined, userCode: string): string {
+  const raw = String(stored || '').trim();
+  if (!raw.startsWith(CLIENT_VAULT_PREFIX)) return raw;
+  try {
+    const b64 = raw.slice(CLIENT_VAULT_PREFIX.length);
+    const bin = atob(b64);
+    const masked = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) masked[i] = bin.charCodeAt(i);
+    const stream = deriveClientVaultStream(`SYNAPES_CLI_VAULT::${userCode.trim().toUpperCase()}`, masked.length);
+    const plain = new Uint8Array(masked.length);
+    for (let i = 0; i < masked.length; i += 1) {
+      plain[i] = masked[i] ^ stream[i];
+    }
+    return new TextDecoder().decode(plain);
+  } catch {
+    return '';
+  }
+}
+
+function transformAiConfigSecrets(
+  aiConfig: AIProviderConfig | undefined,
+  userCode: string,
+  fn: (val: string | undefined, code: string) => string
+): AIProviderConfig {
+  const base = aiConfig ? JSON.parse(JSON.stringify(aiConfig)) : { ...EMPTY_AI_CONFIG };
+  for (const [, v] of Object.entries(base)) {
+    if (v && typeof v === 'object') {
+      const rec = v as Record<string, unknown>;
+      if (typeof rec.apiKey === 'string' && rec.apiKey.trim()) {
+        rec.apiKey = fn(rec.apiKey, userCode);
+      }
+      if (typeof rec.apiToken === 'string' && rec.apiToken.trim()) {
+        rec.apiToken = fn(rec.apiToken, userCode);
+      }
+    }
+  }
+  return base as AIProviderConfig;
+}
 
 export const EMPTY_AI_CONFIG: AIProviderConfig = {
   mode: 'gemini',
@@ -271,7 +345,7 @@ export function getUserProfile(
         code: codeClean,
         name: parsed.name || fallbackName,
         email: parsed.email || fallbackEmail,
-        aiConfig: sanitizedAiConfig,
+        aiConfig: transformAiConfigSecrets(sanitizedAiConfig, codeClean, unsealClientSecret),
         channels: sanitizedChannels,
         driveEmail: parsed.driveConnected ? (parsed.driveEmail || '') : '',
         driveConnected: !!parsed.driveConnected,
@@ -324,7 +398,8 @@ export function getAuthHeaders(userCode?: string): Record<string, string> {
     const code = String(userCode || '').trim().toUpperCase();
     let token = '';
     if (code) {
-      token = sessionStorage.getItem(`synapes_auth_token_${code}`) || localStorage.getItem(`synapes_auth_token_${code}`) || '';
+      token = sessionStorage.getItem(`synapes_auth_token_${code}`) || '';
+      localStorage.removeItem(`synapes_auth_token_${code}`);
     }
     if (!token) {
       const activeRaw = localStorage.getItem(ACTIVE_SESSION_KEY) || localStorage.getItem('synapes_active_user_v1');
@@ -332,10 +407,8 @@ export function getAuthHeaders(userCode?: string): Record<string, string> {
         const activeUser = JSON.parse(activeRaw);
         const activeCode = String(activeUser?.code || '').trim().toUpperCase();
         if (activeCode) {
-          token =
-            sessionStorage.getItem(`synapes_auth_token_${activeCode}`) ||
-            localStorage.getItem(`synapes_auth_token_${activeCode}`) ||
-            '';
+          token = sessionStorage.getItem(`synapes_auth_token_${activeCode}`) || '';
+          localStorage.removeItem(`synapes_auth_token_${activeCode}`);
         }
       }
     }
@@ -514,6 +587,19 @@ export async function restoreUserProfileFromServer(
             serverProfile.aiConfig?.videoAiEngine?.endpointUrl
           ),
         },
+        elevenlabs: {
+          ...(localProfile.aiConfig?.elevenlabs || {}),
+          ...(serverProfile.aiConfig?.elevenlabs || {}),
+          apiKey: pickNonEmpty(
+            localProfile.aiConfig?.elevenlabs?.apiKey,
+            serverProfile.aiConfig?.elevenlabs?.apiKey
+          ),
+          voiceId: pickNonEmpty(
+            localProfile.aiConfig?.elevenlabs?.voiceId,
+            serverProfile.aiConfig?.elevenlabs?.voiceId,
+            '21m00Tcm4TlvDq8ikWAM'
+          ),
+        },
       };
       const merged: UserProfileData = {
         ...localProfile,
@@ -528,7 +614,21 @@ export async function restoreUserProfileFromServer(
           lastBackupChecksum: data.sha256Checksum,
         },
       };
-      localStorage.setItem(storageKey, JSON.stringify(merged));
+      const sealedForStorage: UserProfileData = {
+        ...merged,
+        aiConfig: transformAiConfigSecrets(merged.aiConfig, codeClean, sealClientSecret),
+      };
+      localStorage.setItem(storageKey, JSON.stringify(sealedForStorage));
+      try {
+        if (Array.isArray(merged.customVoices) && merged.customVoices.length > 0) {
+          localStorage.setItem('synapes_voicestudio_custom_voices', JSON.stringify(merged.customVoices));
+        }
+        if (Array.isArray(merged.coreVideoRepos) && merged.coreVideoRepos.length > 0) {
+          localStorage.setItem('synapes_core_video_repos_v1', JSON.stringify(merged.coreVideoRepos));
+        }
+      } catch {
+        // ignore storage quota errors during extras hydration
+      }
       return {
         success: true,
         profile: merged,
@@ -592,7 +692,11 @@ export function saveUserProfile(
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
-        existing = { ...existing, ...parsed };
+        existing = {
+          ...existing,
+          ...parsed,
+          aiConfig: transformAiConfigSecrets(parsed.aiConfig, codeClean, unsealClientSecret),
+        };
       }
     }
   } catch {
@@ -604,9 +708,13 @@ export function saveUserProfile(
     ...data,
     code: codeClean,
   };
+  const sealedUpdated: UserProfileData = {
+    ...updated,
+    aiConfig: transformAiConfigSecrets(updated.aiConfig, codeClean, sealClientSecret),
+  };
 
   try {
-    localStorage.setItem(storageKey, JSON.stringify(updated));
+    localStorage.setItem(storageKey, JSON.stringify(sealedUpdated));
   } catch (err) {
     console.warn(`LocalStorage quota exceeded for ${codeClean}, pruning transient media cache & syncing immediately`, err);
     const pruneTransientMedia = (p: Project): Project => ({
@@ -644,5 +752,24 @@ export function saveUserProfile(
       void syncUserProfileToServer(codeClean, updated);
     }, 650)
   );
+}
+
+/**
+ * Đồng bộ dữ liệu mở rộng (giọng nhân bản VoiceStudio, kho Core Video Repos) lên Profile máy chủ
+ * của tài khoản đang đăng nhập để tránh mất dữ liệu khi đổi trình duyệt / xóa localStorage.
+ */
+export function syncWorkspaceExtrasToActiveProfile(patch: {
+  customVoices?: unknown[];
+  coreVideoRepos?: unknown[];
+}): void {
+  try {
+    const rawSession = localStorage.getItem(ACTIVE_SESSION_KEY);
+    if (!rawSession) return;
+    const session = JSON.parse(rawSession) as { code?: string; isLoggedIn?: boolean } | null;
+    if (!session?.isLoggedIn || !session?.code) return;
+    saveUserProfile(session.code, patch);
+  } catch {
+    // ignore if no active session
+  }
 }
 

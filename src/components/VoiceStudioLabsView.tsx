@@ -7,6 +7,7 @@ import {
 import {
   AIProviderConfig, Project, UserAccount, VoiceProfile
 } from '../types';
+import { syncWorkspaceExtrasToActiveProfile } from '../services/userProfileService';
 import {
   ALL_VOICE_PROFILES,
   VIETNAMESE_VOICE_PROFILES,
@@ -306,6 +307,9 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
   useEffect(() => {
     try {
       localStorage.setItem('synapes_voicestudio_custom_voices', JSON.stringify(customVoices));
+      if (customVoices.length > 0) {
+        syncWorkspaceExtrasToActiveProfile({ customVoices });
+      }
     } catch {
       /* ignore storage error */
     }
@@ -606,19 +610,21 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
         }
       }
 
-      // 3. If ElevenLabs BYOK is selected and configured
+      // 3. If ElevenLabs BYOK is selected and configured (gọi qua Backend Proxy /api/tts để chống CORS & bảo vệ key)
       if (!generatedUrl && cloneEngine === 'byok-eleven' && aiConfig.elevenlabs?.apiKey && cloneMode !== 'direct-voice-remaster') {
         try {
           const voiceId = aiConfig.elevenlabs.voiceId || '21m00Tcm4TlvDq8ikWAM';
-          const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+          const res = await fetch('/api/tts', {
             method: 'POST',
+            credentials: 'include',
             headers: {
-              'xi-api-key': aiConfig.elevenlabs.apiKey,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({
               text: cloneTargetText,
-              model_id: 'eleven_multilingual_v2',
+              lang: 'vi',
+              elevenlabsKey: aiConfig.elevenlabs.apiKey,
+              elevenlabsVoiceId: voiceId,
             }),
           });
           if (res.ok) {

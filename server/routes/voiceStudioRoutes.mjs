@@ -697,14 +697,44 @@ function fetchElevenLabsSpeech(apiKey, text, voiceId = '21m00Tcm4TlvDq8ikWAM') {
   });
 }
 
+const VOICE_RATE_LIMITS = new Map();
+function checkVoiceRateLimit(clientIp, maxReq = 90) {
+  const now = Date.now();
+  const rec = VOICE_RATE_LIMITS.get(clientIp) || { count: 0, resetAt: now + 60000 };
+  if (now > rec.resetAt) {
+    rec.count = 0;
+    rec.resetAt = now + 60000;
+  }
+  rec.count++;
+  VOICE_RATE_LIMITS.set(clientIp, rec);
+  if (VOICE_RATE_LIMITS.size > 1000) {
+    for (const [k, v] of VOICE_RATE_LIMITS.entries()) {
+      if (now > v.resetAt) VOICE_RATE_LIMITS.delete(k);
+      if (VOICE_RATE_LIMITS.size <= 800) break;
+    }
+  }
+  return rec.count <= maxReq;
+}
+
 export async function handleVoiceStudioRoutes(ctx) {
-  const { req, res, rawUrl, cleanUrl, readJsonBody } = ctx;
+  const { req, res, rawUrl, cleanUrl, readJsonBody, getTrustedClientIp } = ctx;
 
   if (cleanUrl === '/api/tts' && (req.method === 'GET' || req.method === 'POST')) {
     try {
+      const clientIp = typeof getTrustedClientIp === 'function' ? getTrustedClientIp(req) : '127.0.0.1';
+      if (!checkVoiceRateLimit(`tts:${clientIp}`, 90)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Too many TTS requests' }));
+        return true;
+      }
       const parsedUrl = new URL(rawUrl, 'http://localhost');
+      if (parsedUrl.searchParams.has('openaiKey') || parsedUrl.searchParams.has('elevenlabsKey')) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'API keys must not be passed in URL query parameters. Use POST body or headers.' }));
+        return true;
+      }
       const postBody = req.method === 'POST' ? ((await readJsonBody(req, 512 * 1024)) || {}) : {};
-      const text = String(postBody.text || parsedUrl.searchParams.get('text') || 'Xin chào').trim();
+      const text = String(postBody.text || parsedUrl.searchParams.get('text') || 'Xin chào').trim().slice(0, 5000);
       const lang = String(postBody.lang || parsedUrl.searchParams.get('lang') || 'vi');
       const reqVoice = String(postBody.voice || parsedUrl.searchParams.get('voice') || '');
       const preferredEngine = String(postBody.preferredEngine || parsedUrl.searchParams.get('preferredEngine') || '').trim();
@@ -712,9 +742,9 @@ export async function handleVoiceStudioRoutes(ctx) {
       const voice = reqVoice || langMeta.defaultVoice;
       const ratePct = _normalizeEdgeProsodyParam(postBody.rate || parsedUrl.searchParams.get('rate') || '+0%', '%', -50, 80);
       const pitchHz = _normalizeEdgeProsodyParam(postBody.pitch || parsedUrl.searchParams.get('pitch') || '+0Hz', 'Hz', -65, 65);
-      const openaiKey = String(postBody.openaiKey || req.headers['x-openai-api-key'] || parsedUrl.searchParams.get('openaiKey') || '').trim();
+      const openaiKey = String(postBody.openaiKey || req.headers['x-openai-api-key'] || '').trim();
       const openaiVoice = String(postBody.openaiVoice || parsedUrl.searchParams.get('openaiVoice') || 'onyx').trim();
-      const elevenlabsKey = String(postBody.elevenlabsKey || req.headers['xi-api-key'] || parsedUrl.searchParams.get('elevenlabsKey') || '').trim();
+      const elevenlabsKey = String(postBody.elevenlabsKey || req.headers['xi-api-key'] || '').trim();
       const elevenlabsVoiceId = String(postBody.elevenlabsVoiceId || parsedUrl.searchParams.get('elevenlabsVoiceId') || '21m00Tcm4TlvDq8ikWAM').trim();
 
       let mp3Buffer = null;
@@ -790,7 +820,6 @@ export async function handleVoiceStudioRoutes(ctx) {
           'google-neural-dsp',
           'openai-studio-hd',
           'elevenlabs-multilingual-v2',
-          'whisper-asr-vad',
           'wsola-vocal-tract-dsp',
         ],
       })
@@ -800,8 +829,16 @@ export async function handleVoiceStudioRoutes(ctx) {
 
   if (cleanUrl === '/api/voicestudio/translate-dub' && req.method === 'POST') {
     try {
+      const clientIp = typeof getTrustedClientIp === 'function' ? getTrustedClientIp(req) : '127.0.0.1';
+      if (!checkVoiceRateLimit(`dub:${clientIp}`, 60)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Too many translation requests' }));
+        return true;
+      }
       const body = await readJsonBody(req);
-      const lines = Array.isArray(body?.lines) ? body.lines.map((l) => String(l || '').trim()) : [];
+      const lines = Array.isArray(body?.lines)
+        ? body.lines.slice(0, 50).map((l) => String(l || '').trim().slice(0, 2000))
+        : [];
       const targetLang = String(body?.targetLang || 'en').trim().toLowerCase();
 
       if (lines.length === 0) {
@@ -938,6 +975,7 @@ export async function handleVoiceStudioRoutes(ctx) {
       res.end(
         JSON.stringify({
           ok: true,
+          analysisMode: 'rule_based_heuristic',
           gender,
           age,
           inferredGender: gender,

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { CoreVideoRepo, Skill } from '../types';
 import { MCP_VIDEO_SERVERS, SYSTEM_CORE_VIDEO_REPOS } from '../data/mockData';
 import { McpVideoToolsHub } from './McpVideoToolsHub';
+import { syncWorkspaceExtrasToActiveProfile } from '../services/userProfileService';
 import { Sparkles, Plus, Upload, Trash2, X, GitBranch, ExternalLink, Cpu } from 'lucide-react';
 
 export const CORE_VIDEO_REPOS_STORAGE_KEY = 'synapes_core_video_repos_v1';
@@ -51,6 +52,7 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
   useEffect(() => {
     try {
       localStorage.setItem(CORE_VIDEO_REPOS_STORAGE_KEY, JSON.stringify(coreRepos));
+      syncWorkspaceExtrasToActiveProfile({ coreVideoRepos: coreRepos });
     } catch {
       // ignore storage quota errors
     }

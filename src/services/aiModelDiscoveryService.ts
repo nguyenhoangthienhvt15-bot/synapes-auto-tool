@@ -757,7 +757,14 @@ export function getProviderModels(
 ): DiscoveredModel[] {
   const meta = PROVIDERS.find((p) => p.id === provider);
   const key = getProviderApiKey(provider, config);
-  const cached = key && key.trim().length > 5 ? getCachedDiscoveredModels(provider, key) : null;
+  const pluginCacheToken =
+    provider === 'plugin'
+      ? (key && key.trim().length > 5 ? key : String(config?.plugin?.endpointUrl || '').trim())
+      : key;
+  const cached =
+    pluginCacheToken && pluginCacheToken.trim().length > 5
+      ? getCachedDiscoveredModels(provider, pluginCacheToken)
+      : null;
   if (cached && cached.length > 0) {
     return dedupeModelsById(cached);
   }
@@ -1159,18 +1166,22 @@ export async function discoverModelsFromKey(
       const json = (await resp.json()) as { data?: Array<{ id?: string }> };
       const rawList = Array.isArray(json?.data) ? json.data : [];
 
+      const isOfficialOpenAi = /^https:\/\/api\.openai\.com(?:\/|$)/i.test(baseEndpoint);
       const filtered: DiscoveredModel[] = [];
       for (const m of rawList) {
         const id = String(m.id || '');
         const lower = id.toLowerCase();
 
-        // Chỉ lấy các model GPT, o1, o3, o4, chatgpt
-        if (
-          (lower.startsWith('gpt-') ||
+        // Với api.openai.com chính chủ: lọc GPT/o1/o3/o4/chatgpt; với OpenAI-compatible gateway (OpenRouter/Groq/Together/LiteLLM): giữ mọi chat model hợp lệ
+        const matchesProviderPrefix = isOfficialOpenAi
+          ? lower.startsWith('gpt-') ||
             lower.startsWith('o1') ||
             lower.startsWith('o3') ||
             lower.startsWith('o4') ||
-            lower.startsWith('chatgpt-')) &&
+            lower.startsWith('chatgpt-')
+          : Boolean(id);
+        if (
+          matchesProviderPrefix &&
           !isNonScriptModelId(lower) &&
           !lower.includes('search') &&
           !lower.includes('vision-preview')
@@ -1468,7 +1479,10 @@ export async function discoverModelsFromKey(
         : [];
 
       if (pluginRes.ok && pluginData?.success && realModels.length > 0) {
-        cacheDiscoveredModels('plugin', realModels, cleanKey);
+        const pluginCacheKey = cleanKey || detectedEndpoint || cleanEndpoint;
+        if (pluginCacheKey) {
+          cacheDiscoveredModels('plugin', realModels, pluginCacheKey);
+        }
         return {
           success: true,
           models: realModels,

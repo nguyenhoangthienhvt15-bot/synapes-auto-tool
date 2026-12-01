@@ -83,8 +83,16 @@ export const VideoAiSceneStudioPanel: React.FC<VideoAiSceneStudioPanelProps> = (
       : Boolean(rawSavedEngine?.apiKey && rawSavedEngine.apiKey.trim().length >= 8);
 
   const pluginUrlClean = String(aiConfig?.plugin?.endpointUrl || '').trim();
+  const pluginTokenClean = String(aiConfig?.plugin?.apiToken || '').trim();
+  const isCommercialKeyRequiredHost =
+    /(?:api\.klingai\.com|api\.dev\.runwayml\.com|api\.lumalabs\.ai|api\.pika\.art|api\.openai\.com|api\.minimax\.chat|api\.minimaxi\.chat|open\.bigmodel\.cn|api\.wavespeed\.ai|api\.siliconflow\.com|queue\.fal\.run|generativelanguage\.googleapis\.com)/i.test(
+      pluginUrlClean
+    );
   const hasConfiguredCustomPluginUrl =
-    /^https:\/\//i.test(pluginUrlClean) && !pluginUrlClean.includes('your-custom-api.com');
+    /^https:\/\//i.test(pluginUrlClean) &&
+    !pluginUrlClean.includes('your-custom-api.com') &&
+    !pluginUrlClean.includes('your-comfyui-worker.trycloudflare.com') &&
+    (!isCommercialKeyRequiredHost || pluginTokenClean.length >= 6);
 
   const videoEngine: VideoAiEngineConfig =
     !hasSavedVideoAiCred && hasConfiguredCustomPluginUrl

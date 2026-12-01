@@ -313,9 +313,50 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
         const data = await resp.json().catch(() => ({}));
         if (resp.ok && data?.success) {
           verifiedChannels.push(pf);
-          if (pf === 'tiktok' || pf === 'facebook') {
-            if (data.handleOrUrl) verifiedPublishedUrls[pf] = data.handleOrUrl;
-            manualExportNotes.push(`${pf.toUpperCase()}: Cần xuất tệp MP4 để đăng thủ công`);
+          if (pf === 'facebook' || pf === 'tiktok') {
+            if (localVideoBlob && localVideoBlob.size > 0 && localVideoBlob.size <= 40 * 1024 * 1024) {
+              setPublishStepText(
+                pf === 'facebook'
+                  ? 'Đang tải video lên Meta Graph API v21.0 (Facebook)...'
+                  : 'Đang tải video lên TikTok Content Posting API v2...'
+              );
+              const buf = await localVideoBlob.arrayBuffer();
+              const videoBase64 = arrayBufferToBase64(buf);
+              let publishAtIso: string | undefined;
+              if (isScheduled) {
+                const parsedDt = new Date(`${dStr}T${tStr}:00`);
+                if (!Number.isNaN(parsedDt.getTime())) publishAtIso = parsedDt.toISOString();
+              }
+              const pubEndpoint = pf === 'facebook' ? '/api/channels/publish-facebook' : '/api/channels/publish-tiktok';
+              const pubResp = await fetch(pubEndpoint, {
+                method: 'POST',
+                credentials: 'include',
+                headers,
+                body: JSON.stringify({
+                  title: project.metadata?.title || project.title,
+                  description: project.metadata?.description || project.title,
+                  publishAt: publishAtIso,
+                  videoBase64,
+                  mimeType: localVideoMime,
+                }),
+              });
+              const pubData = await pubResp.json().catch(() => ({}));
+              if (pubResp.ok && pubData?.success) {
+                ytUploadSucceeded = true;
+                const urlOut = String(pubData.postUrl || data.handleOrUrl || '');
+                if (urlOut) verifiedPublishedUrls[pf] = urlOut;
+                ytUploadNotes.push(
+                  pf === 'facebook'
+                    ? `Facebook đã tải video lên thành công (${urlOut || pubData.videoId})`
+                    : `TikTok đã nhận video (publishId: ${pubData.publishId})`
+                );
+              } else {
+                failedChannels.push(`${pf.toUpperCase()} Upload (${pubData?.error || 'Lỗi API đăng video'})`);
+              }
+            } else {
+              if (data.handleOrUrl) verifiedPublishedUrls[pf] = data.handleOrUrl;
+              manualExportNotes.push(`${pf.toUpperCase()}: Chưa có tệp MP4/WebM để tải trực tiếp qua API`);
+            }
           } else if (pf === 'youtube') {
             if (localVideoBlob && localVideoBlob.size > 0 && localVideoBlob.size <= 40 * 1024 * 1024) {
               setPublishStepText('Đang tải video lên YouTube Data API v3 (Resumable Upload)...');

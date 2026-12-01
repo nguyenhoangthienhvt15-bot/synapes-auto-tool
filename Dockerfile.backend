@@ -24,8 +24,9 @@ COPY server.js ./
 COPY server ./server
 COPY google-apps-script ./google-apps-script
 COPY workflows ./workflows
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data && chown -R node:node /app
 
+USER node
 ENV NODE_ENV=production
 EXPOSE 10000
 

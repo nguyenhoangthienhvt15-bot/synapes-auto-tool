@@ -26,6 +26,10 @@ services:
         generateValue: true
       - key: SYNAPES_MASTER_KEY
         generateValue: true
+      - key: SWARM_INTERNAL_TOKEN
+        generateValue: true
+      - key: LITELLM_MASTER_KEY
+        generateValue: true
     headers:
       - path: /*
         name: X-Frame-Options

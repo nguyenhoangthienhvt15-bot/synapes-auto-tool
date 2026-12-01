@@ -34,7 +34,9 @@ COPY server.js ./
 COPY server ./server
 COPY google-apps-script ./google-apps-script
 COPY workflows ./workflows
+RUN chown -R node:node /app
 
+USER node
 EXPOSE 10000
 
 CMD ["node", "server.js"]
