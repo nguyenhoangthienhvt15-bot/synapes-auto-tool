@@ -311,7 +311,7 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
           },
         }));
         const storageLabel =
-          data.storageMode === 'google_drive_oauth_and_server_aes256'
+          data.isCloudDriveSynced || data.storageMode === 'google_drive_api_v3' || data.storageMode === 'google_drive_oauth_and_server_aes256'
             ? `Google Drive API v3 (ID: ${data.googleDriveFileId || 'cloud'}) & Kho máy chủ AES-256-GCM`
             : 'Kho Lưu Trữ Máy Chủ AES-256-GCM (Chưa tải lên Google Drive Cloud — cần OAuth Drive)';
         showToast(`✅ Đã đồng bộ gói dữ liệu & phụ đề SRT của [${proj.title}] lên ${storageLabel}!`);

@@ -5354,7 +5354,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
   }
 
   if (
-    cleanUrl.startsWith('/api/oauth/google/') ||
+    cleanUrl.startsWith('/api/oauth/') ||
     cleanUrl.startsWith('/api/channels/') ||
     cleanUrl.startsWith('/api/drive/') ||
     cleanUrl.startsWith('/api/schedule/')

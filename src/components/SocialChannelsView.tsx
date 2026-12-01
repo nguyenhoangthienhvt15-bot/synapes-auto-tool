@@ -265,9 +265,12 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       : propsChannels && propsChannels.length > 0
         ? sanitizeDisconnectedChannels(propsChannels)
         : storedChannelsFallback;
-  const setChannels = (next: ConnectedChannelAccount[]) => {
-    setChannelOverride({ baseRef: propsChannels, list: next });
-  };
+  const setChannels = useCallback(
+    (next: ConnectedChannelAccount[]) => {
+      setChannelOverride({ baseRef: propsChannels, list: next });
+    },
+    [propsChannels]
+  );
 
   const [filterOverride, setFilterOverride] = useState<{
     base: 'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive';
@@ -283,6 +286,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [loginModalPlatform, setLoginModalPlatform] = useState<'youtube' | 'tiktok' | 'facebook' | 'drive' | null>(null);
   const [loginTab, setLoginTab] = useState<'oauth_popup' | 'manual_token'>('oauth_popup');
   const [oauthConfig, setOauthConfig] = useState<{ serverConfigured: boolean; redirectUri: string } | null>(null);
+  const [providersConfig, setProvidersConfig] = useState<{
+    google: { serverConfigured: boolean; redirectUri: string };
+    facebook: { serverConfigured: boolean; redirectUri: string };
+    tiktok: { serverConfigured: boolean; redirectUri: string };
+  } | null>(null);
   const [inputLoginHint, setInputLoginHint] = useState('');
   const [inputOAuthClientId, setInputOAuthClientId] = useState('');
   const [inputOAuthClientSecret, setInputOAuthClientSecret] = useState('');
@@ -323,18 +331,43 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
   useEffect(() => () => stopOAuthPoll(), []);
 
-  // Tải cấu hình Google OAuth 2.0 & đồng bộ trạng thái kênh xác thực thực trên máy chủ
+  // Tải cấu hình OAuth 2.0 đa nền tảng & đồng bộ trạng thái kênh xác thực thực trên máy chủ (atomic)
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/oauth/google/config-status')
+    const originFallback = typeof window !== 'undefined' ? window.location.origin : '';
+    fetch('/api/oauth/providers/config-status')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (!cancelled && d?.success) {
-          setOauthConfig({
-            serverConfigured: Boolean(d.serverConfigured),
-            redirectUri: String(d.redirectUri || `${window.location.origin}/api/oauth/google/callback`),
+        if (cancelled) return;
+        if (d?.success && d.google) {
+          const gCfg = {
+            serverConfigured: Boolean(d.google.serverConfigured),
+            redirectUri: String(d.google.redirectUri || `${originFallback}/api/oauth/google/callback`),
+          };
+          setOauthConfig(gCfg);
+          setProvidersConfig({
+            google: gCfg,
+            facebook: {
+              serverConfigured: Boolean(d.facebook?.serverConfigured),
+              redirectUri: String(d.facebook?.redirectUri || `${originFallback}/api/oauth/facebook/callback`),
+            },
+            tiktok: {
+              serverConfigured: Boolean(d.tiktok?.serverConfigured),
+              redirectUri: String(d.tiktok?.redirectUri || `${originFallback}/api/oauth/tiktok/callback`),
+            },
           });
+          return;
         }
+        return fetch('/api/oauth/google/config-status')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((gd) => {
+            if (!cancelled && gd?.success) {
+              setOauthConfig({
+                serverConfigured: Boolean(gd.serverConfigured),
+                redirectUri: String(gd.redirectUri || `${originFallback}/api/oauth/google/callback`),
+              });
+            }
+          });
       })
       .catch(() => {});
 
@@ -344,15 +377,27 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       };
     }
 
-    fetch('/api/channels/status', {
-      credentials: 'include',
-      headers: { ...getAuthHeaders(currentUser.code) },
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (cancelled || !d?.success || !d.channels) return;
-        let next = channelsRef.current;
-        const serverMap = d.channels as Record<string, ServerChannelRecord>;
+    Promise.all([
+      fetch('/api/channels/status', {
+        credentials: 'include',
+        headers: { ...getAuthHeaders(currentUser.code) },
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch('/api/drive/status', {
+        credentials: 'include',
+        headers: { ...getAuthHeaders(currentUser.code) },
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]).then(([chData, driveData]) => {
+      if (cancelled) return;
+      let next = channelsRef.current;
+      let changed = false;
+
+      if (chData?.success && chData.channels) {
+        changed = true;
+        const serverMap = chData.channels as Record<string, ServerChannelRecord>;
         for (const pf of ['youtube', 'tiktok', 'facebook'] as const) {
           const rec = serverMap[pf];
           next = mergeServerChannelRecord(
@@ -363,45 +408,47 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         if (serverMap.drive) {
           next = mergeServerChannelRecord(next, serverMap.drive);
         }
-        setChannels(next);
-        onUpdateChannelsRef.current?.(next);
-      })
-      .catch(() => {});
+      }
 
-    fetch('/api/drive/status', {
-      credentials: 'include',
-      headers: { ...getAuthHeaders(currentUser.code) },
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (cancelled || !d?.success) return;
+      if (driveData?.success) {
+        changed = true;
+        const driveStatus: 'connected' | 'disconnected' | 'reauth_needed' =
+          driveData.status === 'reauth_needed'
+            ? 'reauth_needed'
+            : driveData.connected
+              ? 'connected'
+              : 'disconnected';
         const driveRec: ServerChannelRecord = {
           platform: 'drive',
-          channelName: d.accountName || (d.email ? `Google Drive (${d.email})` : 'Google Drive Storage'),
-          handleOrUrl: d.folderUrl || d.email || 'Chưa liên kết Google Drive',
-          emailOrId: d.email || '',
-          maskedToken: d.maskedToken || '',
-          verificationMode: d.verificationMode || '',
-          connectedAt: d.connectedAt || '',
-          status: d.connected ? 'connected' : 'disconnected',
+          channelName: driveData.accountName || (driveData.email ? `Google Drive (${driveData.email})` : 'Google Drive Storage'),
+          handleOrUrl: driveData.folderUrl || driveData.email || 'Chưa liên kết Google Drive',
+          emailOrId: driveData.email || '',
+          maskedToken: driveData.maskedToken || '',
+          verificationMode: driveData.verificationMode || '',
+          hasRefreshToken: Boolean(driveData.hasRefreshToken),
+          connectedAt: driveData.connectedAt || '',
+          status: driveStatus,
         };
-        const next = mergeServerChannelRecord(channelsRef.current, driveRec);
+        next = mergeServerChannelRecord(next, driveRec);
+      }
+
+      if (changed) {
         setChannels(next);
         onUpdateChannelsRef.current?.(next);
-      })
-      .catch(() => {});
+      }
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [currentUser?.isLoggedIn, currentUser?.code]);
+  }, [currentUser?.isLoggedIn, currentUser?.code, setChannels]);
 
-  // Lắng nghe kết quả OAuth 2.0 callback từ popup Google
+  // Lắng nghe kết quả OAuth 2.0 callback từ popup Google / Facebook / TikTok
   useEffect(() => {
     const handleOAuthMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       const msg = event.data;
-      if (!msg || msg.type !== 'SYNAPES_GOOGLE_OAUTH_RESULT') return;
+      if (!msg || (msg.type !== 'SYNAPES_GOOGLE_OAUTH_RESULT' && msg.type !== 'SYNAPES_OAUTH_RESULT')) return;
 
       stopOAuthPoll();
       setIsSubmittingLogin(false);
@@ -420,14 +467,14 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         }
         setLoginModalPlatform(null);
         setAuthError(null);
-        showToast(msg.message || `Đã đăng nhập Google và liên kết kênh "${msg.channel.channelName}" thành công!`);
+        showToast(msg.message || `Đã xác thực OAuth và liên kết kênh "${msg.channel.channelName}" thành công!`);
       } else {
-        setAuthError(msg.message || 'Xác thực Google OAuth 2.0 thất bại.');
+        setAuthError(msg.message || 'Xác thực OAuth 2.0 thất bại.');
       }
     };
     window.addEventListener('message', handleOAuthMessage);
     return () => window.removeEventListener('message', handleOAuthMessage);
-  }, [showToast]);
+  }, [showToast, setChannels]);
 
   const handleCopyText = async (key: 'redirect' | 'scopes', text: string) => {
     try {
@@ -446,64 +493,105 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       return;
     }
     stopOAuthPoll();
-    const isGooglePlatform = platform === 'youtube' || platform === 'drive';
     const userEmail = String(currentUser?.email || '').trim();
     const gmailHint = userEmail.includes('@') && !userEmail.endsWith('.example.com') ? userEmail : '';
 
     setLoginModalPlatform(platform);
-    setLoginTab(isGooglePlatform ? 'oauth_popup' : 'manual_token');
+    setLoginTab('oauth_popup');
     setInputLoginHint(gmailHint);
+    setInputOAuthClientId('');
+    setInputOAuthClientSecret('');
     setInputChannelName('');
     setInputHandle('');
-    setInputEmailOrId(gmailHint);
+    setInputEmailOrId(platform === 'youtube' || platform === 'drive' ? gmailHint : '');
     setInputOAuthToken('');
     setInputRefreshToken('');
     setAuthError(null);
     setIsSubmittingLogin(false);
   };
 
-  const handleStartGoogleOAuthPopup = async () => {
+  const handleStartOAuthPopup = async () => {
     if (!loginModalPlatform || isSubmittingLogin) return;
     const plat = loginModalPlatform;
-    if (plat !== 'youtube' && plat !== 'drive') return;
+    const isGoogle = plat === 'youtube' || plat === 'drive';
+    const providerKey = isGoogle ? 'google' : plat;
+    const serverReady = isGoogle
+      ? Boolean(providersConfig?.google?.serverConfigured ?? oauthConfig?.serverConfigured)
+      : Boolean(providersConfig?.[providerKey]?.serverConfigured);
 
     const clientIdClean = inputOAuthClientId.trim();
-    if (!oauthConfig?.serverConfigured && !clientIdClean) {
-      setAuthError(
-        'Máy chủ chưa cấu hình sẵn Google OAuth Client ID. Vui lòng nhập OAuth Client ID (*.apps.googleusercontent.com) từ Google Cloud Console bên trên, hoặc chuyển sang Tab 2 "Xác thực qua Access Token (ya29.a0...)" để kết nối nhanh qua Google OAuth Playground.'
-      );
-      return;
+    const clientSecretClean = inputOAuthClientSecret.trim();
+
+    if (!serverReady) {
+      if (isGoogle && !clientIdClean) {
+        setAuthError(
+          'Máy chủ chưa cấu hình sẵn Google OAuth Client ID. Vui lòng nhập OAuth Client ID (*.apps.googleusercontent.com) bên trên, hoặc chuyển sang Tab 2 để dán Access Token (ya29.a0...) từ Google OAuth Playground.'
+        );
+        return;
+      }
+      if (plat === 'facebook' && (!clientIdClean || !clientSecretClean)) {
+        setAuthError(
+          'Máy chủ chưa cấu hình META_APP_ID / META_APP_SECRET. Vui lòng nhập Meta App ID & App Secret bên trên, hoặc chuyển sang Tab 2 để dán Page Access Token (EAA...) từ Graph API Explorer.'
+        );
+        return;
+      }
+      if (plat === 'tiktok' && (!clientIdClean || !clientSecretClean)) {
+        setAuthError(
+          'Máy chủ chưa cấu hình TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET. Vui lòng nhập TikTok Client Key & Client Secret bên trên, hoặc chuyển sang Tab 2 để dán Access Token (act...).'
+        );
+        return;
+      }
     }
 
     setAuthError(null);
     setIsSubmittingLogin(true);
     const popup = window.open(
       'about:blank',
-      'synapes_google_oauth',
-      'width=540,height=700,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+      `synapes_${providerKey}_oauth`,
+      'width=560,height=720,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
     );
 
+    const startEndpoint = isGoogle
+      ? '/api/oauth/google/start'
+      : plat === 'facebook'
+        ? '/api/oauth/facebook/start'
+        : '/api/oauth/tiktok/start';
+
+    const payloadBody = isGoogle
+      ? {
+          userCode: currentUser?.code || '',
+          platform: plat,
+          loginHint: inputLoginHint.trim(),
+          clientId: clientIdClean,
+          clientSecret: clientSecretClean,
+        }
+      : plat === 'facebook'
+        ? {
+            userCode: currentUser?.code || '',
+            appId: clientIdClean,
+            appSecret: clientSecretClean,
+          }
+        : {
+            userCode: currentUser?.code || '',
+            clientKey: clientIdClean,
+            clientSecret: clientSecretClean,
+          };
+
     try {
-      const resp = await fetch('/api/oauth/google/start', {
+      const resp = await fetch(startEndpoint, {
         method: 'POST',
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           ...getAuthHeaders(currentUser?.code),
         },
-        body: JSON.stringify({
-          userCode: currentUser?.code || '',
-          platform: plat,
-          loginHint: inputLoginHint.trim(),
-          clientId: clientIdClean,
-          clientSecret: inputOAuthClientSecret.trim(),
-        }),
+        body: JSON.stringify(payloadBody),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data?.success || !data?.authUrl) {
         if (popup && !popup.closed) popup.close();
         setIsSubmittingLogin(false);
-        setAuthError(data?.error || 'Không thể khởi tạo phiên đăng nhập Google OAuth 2.0.');
+        setAuthError(data?.error || `Không thể khởi tạo phiên đăng nhập OAuth 2.0 cho ${plat.toUpperCase()}.`);
         return;
       }
 
@@ -511,10 +599,10 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         popup.location.href = data.authUrl;
         popup.focus();
       } else {
-        const reopened = window.open(data.authUrl, 'synapes_google_oauth', 'width=540,height=700');
+        const reopened = window.open(data.authUrl, `synapes_${providerKey}_oauth`, 'width=560,height=720');
         if (!reopened) {
           setIsSubmittingLogin(false);
-          setAuthError('Trình duyệt đã chặn cửa sổ popup Google Sign-In. Vui lòng cho phép popup cho trang web này rồi bấm thử lại.');
+          setAuthError('Trình duyệt đã chặn cửa sổ popup OAuth. Vui lòng cho phép popup cho trang web này rồi bấm thử lại.');
           return;
         }
       }
@@ -530,7 +618,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     } catch (err) {
       if (popup && !popup.closed) popup.close();
       setIsSubmittingLogin(false);
-      setAuthError('Lỗi kết nối máy chủ khi tạo Google OAuth URL: ' + String((err as Error)?.message || err));
+      setAuthError('Lỗi kết nối máy chủ khi tạo OAuth URL: ' + String((err as Error)?.message || err));
     }
   };
 
@@ -539,16 +627,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     if (!loginModalPlatform || isSubmittingLogin) return;
 
     const plat = loginModalPlatform;
-    const isGooglePlatform = plat === 'youtube' || plat === 'drive';
     const channelNameClean = inputChannelName.trim();
     const handleClean = inputHandle.trim();
     const emailOrIdClean = inputEmailOrId.trim();
     const tokenClean = inputOAuthToken.trim();
 
-    if (!isGooglePlatform && (channelNameClean.length < 2 || handleClean.length < 2 || !emailOrIdClean)) {
-      setAuthError('Vui lòng nhập đầy đủ Tên Kênh, @Handle/URL và Email/Client ID.');
-      return;
-    }
     if (tokenClean.length < 16) {
       setAuthError('OAuth Access Token / API Key phải có ít nhất 16 ký tự hợp lệ.');
       return;
@@ -1036,25 +1119,25 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
         {activeGuide === 'google' && (
           <ol className="list-decimal list-inside space-y-2 text-zinc-600 leading-relaxed text-xs">
-            <li><strong>Cách 1 (Google Cloud Console OAuth 2.0):</strong> Tạo Web Application Client tại <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Google Cloud Credentials</a>, bật <strong>YouTube Data API v3</strong> và thêm Authorized Redirect URI <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">{oauthConfig?.redirectUri || '/api/oauth/google/callback'}</code>.</li>
-            <li><strong>Cách 2 (Nhanh qua OAuth 2.0 Playground):</strong> Truy cập <a href="https://developers.google.com/oauthplayground/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">OAuth 2.0 Playground</a>, cấp quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">youtube.readonly</code> + <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">youtube.upload</code> rồi dán Access Token (<code className="font-mono">ya29.a0...</code>).</li>
+            <li><strong>Cách 1 (Đăng nhập 1-Click OAuth 2.0):</strong> Tạo Web Application Client tại <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Google Cloud Credentials</a>, bật <strong>YouTube Data API v3</strong> &amp; <strong>Google Drive API</strong> và thêm Authorized Redirect URI <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">{providersConfig?.google?.redirectUri || oauthConfig?.redirectUri || '/api/oauth/google/callback'}</code>.</li>
+            <li><strong>Cách 2 (Nhanh qua OAuth 2.0 Playground):</strong> Truy cập <a href="https://developers.google.com/oauthplayground/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">OAuth 2.0 Playground</a>, cấp quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">youtube.readonly</code> + <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">youtube.upload</code> (hoặc <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">drive.file</code>) rồi dán Access Token (<code className="font-mono">ya29.a0...</code>).</li>
             <li>Hệ thống tự động gọi <code className="font-mono">tokeninfo</code> &amp; <code className="font-mono">youtube/v3/channels?mine=true</code> để xác thực tài khoản Google và đồng bộ Tên Kênh, <code className="font-mono">@handle</code>, Avatar &amp; Subscriber thật.</li>
           </ol>
         )}
 
         {activeGuide === 'tiktok' && (
           <ol className="list-decimal list-inside space-y-2 text-zinc-600 leading-relaxed text-xs">
-            <li>Truy cập <a href="https://developers.tiktok.com" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">TikTok for Developers</a>.</li>
-            <li>Đăng nhập tài khoản TikTok Creator / TikTok Shop Affiliate của bạn.</li>
-            <li>Cấp quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">video.publish</code> để công cụ tải video ngắn và tự động gắn link sản phẩm.</li>
+            <li><strong>Cách 1 (Đăng nhập 1-Click OAuth 2.0):</strong> Tạo ứng dụng tại <a href="https://developers.tiktok.com/apps/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">TikTok for Developers</a>, bật <strong>Login Kit</strong> + <strong>Content Posting API</strong> và thêm Redirect URI <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">{providersConfig?.tiktok?.redirectUri || '/api/oauth/tiktok/callback'}</code>.</li>
+            <li><strong>Cách 2 (Dán Access Token thủ công):</strong> Dán TikTok Access Token (<code className="font-mono">act.xxx...</code>) có quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">user.info.basic</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">video.upload</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">video.publish</code> (kèm Refresh Token nếu muốn tự gia hạn 24h).</li>
+            <li>Hệ thống tự động xác thực trực tuyến qua <code className="font-mono">open.tiktokapis.com/v2/user/info/</code> và mã hóa AES-256-GCM trên máy chủ.</li>
           </ol>
         )}
 
         {activeGuide === 'meta' && (
           <ol className="list-decimal list-inside space-y-2 text-zinc-600 leading-relaxed text-xs">
-            <li>Truy cập <a href="https://developers.facebook.com" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Meta for Developers</a>.</li>
-            <li>Đăng nhập tài khoản Facebook quản trị Fanpage của bạn -&gt; Graph API Explorer.</li>
-            <li>Cấp quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_manage_posts</code> và <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">reels_upload</code>, sau đó nhấn Generate Page Access Token.</li>
+            <li><strong>Cách 1 (Đăng nhập 1-Click OAuth 2.0):</strong> Tạo Business App tại <a href="https://developers.facebook.com/apps/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Meta for Developers</a>, bật <strong>Facebook Login</strong> và thêm Valid OAuth Redirect URI <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">{providersConfig?.facebook?.redirectUri || '/api/oauth/facebook/callback'}</code>.</li>
+            <li><strong>Cách 2 (Graph API Explorer):</strong> Mở <a href="https://developers.facebook.com/tools/explorer/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Graph API Explorer</a>, cấp quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_show_list</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_manage_posts</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_read_engagement</code> và chọn <strong>Page Access Token</strong> (<code className="font-mono">EAA...</code>).</li>
+            <li>Hệ thống tự động gọi <code className="font-mono">graph.facebook.com/v21.0/me/accounts</code> để đồng bộ Fanpage &amp; nâng cấp Long-Lived Token (60 ngày).</li>
           </ol>
         )}
 
@@ -1078,13 +1161,31 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       {/* POPUP ĐĂNG NHẬP & ỦY QUYỀN TÀI KHOẢN KÊNH MỚI */}
       {loginModalPlatform && (() => {
         const isGooglePlatform = loginModalPlatform === 'youtube' || loginModalPlatform === 'drive';
-        const effectiveRedirectUri =
-          oauthConfig?.redirectUri ||
-          `${typeof window !== 'undefined' ? window.location.origin : ''}/api/oauth/google/callback`;
+        const isFacebook = loginModalPlatform === 'facebook';
+        const isTikTok = loginModalPlatform === 'tiktok';
+        const originFallback = typeof window !== 'undefined' ? window.location.origin : '';
+        const providerServerConfigured = isGooglePlatform
+          ? Boolean(providersConfig?.google?.serverConfigured ?? oauthConfig?.serverConfigured)
+          : isFacebook
+            ? Boolean(providersConfig?.facebook?.serverConfigured)
+            : Boolean(providersConfig?.tiktok?.serverConfigured);
+        const effectiveRedirectUri = isGooglePlatform
+          ? providersConfig?.google?.redirectUri || oauthConfig?.redirectUri || `${originFallback}/api/oauth/google/callback`
+          : isFacebook
+            ? providersConfig?.facebook?.redirectUri || `${originFallback}/api/oauth/facebook/callback`
+            : providersConfig?.tiktok?.redirectUri || `${originFallback}/api/oauth/tiktok/callback`;
         const playgroundScopes =
           loginModalPlatform === 'drive'
             ? 'https://www.googleapis.com/auth/drive.file\nhttps://www.googleapis.com/auth/userinfo.email'
             : 'https://www.googleapis.com/auth/youtube.readonly\nhttps://www.googleapis.com/auth/youtube.upload\nhttps://www.googleapis.com/auth/userinfo.email';
+        const providerDisplayName =
+          loginModalPlatform === 'youtube'
+            ? 'Google (YouTube)'
+            : loginModalPlatform === 'drive'
+              ? 'Google (Drive)'
+              : isFacebook
+                ? 'Facebook (Meta)'
+                : 'TikTok';
 
         return (
           <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
@@ -1096,15 +1197,15 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   </div>
                   <div>
                     <h3 className="text-zinc-900 font-semibold text-xs uppercase tracking-wider font-mono">
-                      Đăng Nhập Tài Khoản {loginModalPlatform === 'youtube' ? 'YouTube' : loginModalPlatform === 'tiktok' ? 'TikTok' : loginModalPlatform === 'facebook' ? 'Facebook' : 'Google Drive'}
+                      Đăng Nhập Tài Khoản {loginModalPlatform === 'youtube' ? 'YouTube' : isTikTok ? 'TikTok' : isFacebook ? 'Facebook' : 'Google Drive'}
                     </h3>
                     <p className="text-zinc-500 text-xs">
                       {loginModalPlatform === 'drive'
                         ? 'Ủy quyền Google Drive API (drive.file) qua OAuth 2.0 thực tế'
-                        : loginModalPlatform === 'tiktok'
+                        : isTikTok
                           ? 'Ủy quyền TikTok Content Posting API v2 (video.upload, video.publish)'
-                          : loginModalPlatform === 'facebook'
-                            ? 'Ủy quyền Meta Graph API v21.0 (pages_manage_posts, reels_upload)'
+                          : isFacebook
+                            ? 'Ủy quyền Meta Graph API v21.0 (pages_manage_posts, pages_show_list)'
                             : 'Ủy quyền OAuth 2.0 & YouTube Data API v3 để đồng bộ kênh thật'}
                     </p>
                   </div>
@@ -1122,40 +1223,38 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                 </button>
               </div>
 
-              {isGooglePlatform && (
-                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-zinc-100 border border-black/5 text-[11px] font-medium">
-                  <button
-                    type="button"
-                    data-testid="yt-oauth-tab-popup"
-                    onClick={() => {
-                      setLoginTab('oauth_popup');
-                      setAuthError(null);
-                    }}
-                    className={`py-1.5 px-2.5 rounded-md transition cursor-pointer ${
-                      loginTab === 'oauth_popup'
-                        ? 'bg-white text-zinc-900 shadow-2xs font-semibold'
-                        : 'text-zinc-600 hover:text-zinc-900'
-                    }`}
-                  >
-                    1. Đăng nhập Google (OAuth 2.0)
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="yt-oauth-tab-token"
-                    onClick={() => {
-                      setLoginTab('manual_token');
-                      setAuthError(null);
-                    }}
-                    className={`py-1.5 px-2.5 rounded-md transition cursor-pointer ${
-                      loginTab === 'manual_token'
-                        ? 'bg-white text-zinc-900 shadow-2xs font-semibold'
-                        : 'text-zinc-600 hover:text-zinc-900'
-                    }`}
-                  >
-                    2. Access Token (OAuth Playground)
-                  </button>
-                </div>
-              )}
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-zinc-100 border border-black/5 text-[11px] font-medium">
+                <button
+                  type="button"
+                  data-testid="yt-oauth-tab-popup"
+                  onClick={() => {
+                    setLoginTab('oauth_popup');
+                    setAuthError(null);
+                  }}
+                  className={`py-1.5 px-2.5 rounded-md transition cursor-pointer ${
+                    loginTab === 'oauth_popup'
+                      ? 'bg-white text-zinc-900 shadow-2xs font-semibold'
+                      : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
+                >
+                  1. Đăng nhập {isGooglePlatform ? 'Google' : isFacebook ? 'Facebook' : 'TikTok'} (OAuth 2.0)
+                </button>
+                <button
+                  type="button"
+                  data-testid="yt-oauth-tab-token"
+                  onClick={() => {
+                    setLoginTab('manual_token');
+                    setAuthError(null);
+                  }}
+                  className={`py-1.5 px-2.5 rounded-md transition cursor-pointer ${
+                    loginTab === 'manual_token'
+                      ? 'bg-white text-zinc-900 shadow-2xs font-semibold'
+                      : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
+                >
+                  2. Access Token ({isGooglePlatform ? 'OAuth Playground' : isFacebook ? 'Graph Explorer' : 'Thủ công'})
+                </button>
+              </div>
 
               {authError && (
                 <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] flex items-start gap-2">
@@ -1164,37 +1263,57 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                 </div>
               )}
 
-              {isGooglePlatform && loginTab === 'oauth_popup' ? (
+              {loginTab === 'oauth_popup' ? (
                 <div className="space-y-3.5 text-xs">
-                  <div>
-                    <label className="text-zinc-700 font-medium block mb-1">
-                      Tài khoản Google dự kiến đăng nhập (login_hint)
-                    </label>
-                    <input
-                      type="email"
-                      data-testid="google-oauth-login-hint"
-                      placeholder="tai-khoan-google-cua-ban@gmail.com"
-                      value={inputLoginHint}
-                      onChange={(e) => setInputLoginHint(e.target.value)}
-                      className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 font-mono focus:outline-none focus:bg-white focus:border-zinc-900"
-                    />
-                  </div>
+                  {isGooglePlatform && (
+                    <div>
+                      <label className="text-zinc-700 font-medium block mb-1">
+                        Tài khoản Google dự kiến đăng nhập (login_hint)
+                      </label>
+                      <input
+                        type="email"
+                        data-testid="google-oauth-login-hint"
+                        placeholder="tai-khoan-google-cua-ban@gmail.com"
+                        value={inputLoginHint}
+                        onChange={(e) => setInputLoginHint(e.target.value)}
+                        className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 font-mono focus:outline-none focus:bg-white focus:border-zinc-900"
+                      />
+                    </div>
+                  )}
 
-                  {oauthConfig?.serverConfigured ? (
+                  {providerServerConfigured ? (
                     <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] flex items-start gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
                       <span>
-                        Máy chủ đã cấu hình sẵn Google OAuth 2.0 Client. Nhấn nút bên dưới để mở trang đăng nhập Google chính thức (<code className="font-mono">accounts.google.com</code>) và cấp quyền cho kênh YouTube của bạn.
+                        Máy chủ đã cấu hình sẵn <strong>{providerDisplayName} OAuth 2.0</strong>. Nhấn nút bên dưới để mở trang đăng nhập chính thức và tự động đồng bộ kênh + gia hạn Token an toàn.
                       </span>
                     </div>
                   ) : (
                     <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] space-y-2.5">
                       <div className="font-semibold flex items-center gap-1.5">
                         <AlertCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
-                        <span>Cấu hình OAuth Client ID (hoặc chuyển Tab 2 nếu dùng OAuth Playground)</span>
+                        <span>
+                          {isGooglePlatform
+                            ? 'Cấu hình Google OAuth Client ID (hoặc dùng Tab 2 nếu có Token Playground)'
+                            : isFacebook
+                              ? 'Cấu hình Meta App ID & Secret (hoặc dùng Tab 2 nếu có Page Token)'
+                              : 'Cấu hình TikTok Client Key & Secret (hoặc dùng Tab 2 nếu có Access Token)'}
+                        </span>
                       </div>
                       <p className="text-amber-900 leading-relaxed">
-                        Biến môi trường <code className="font-mono">GOOGLE_CLIENT_ID</code> trên máy chủ chưa được nạp. Để đăng nhập bằng cửa sổ Google chính thức, tạo Web Application OAuth Client tại Google Cloud Console và thêm đúng Redirect URI sau:
+                        {isGooglePlatform ? (
+                          <>
+                            Biến <code className="font-mono">GOOGLE_CLIENT_ID</code> trên máy chủ chưa được nạp. Thêm đúng Redirect URI sau vào Google Cloud Console rồi dán Client ID bên dưới:
+                          </>
+                        ) : isFacebook ? (
+                          <>
+                            Biến <code className="font-mono">META_APP_ID</code> / <code className="font-mono">META_APP_SECRET</code> chưa được nạp trên máy chủ. Thêm đúng Valid OAuth Redirect URI sau vào Meta App (Facebook Login) rồi nhập thông số:
+                          </>
+                        ) : (
+                          <>
+                            Biến <code className="font-mono">TIKTOK_CLIENT_KEY</code> / <code className="font-mono">TIKTOK_CLIENT_SECRET</code> chưa được nạp trên máy chủ. Thêm đúng Redirect URI sau vào TikTok Login Kit rồi nhập thông số:
+                          </>
+                        )}
                       </p>
                       <div className="flex items-center gap-1.5 bg-white border border-amber-200 rounded px-2 py-1.5">
                         <code
@@ -1216,12 +1335,22 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                       <div className="space-y-2 pt-1">
                         <div>
                           <label className="text-amber-950 font-medium block mb-1">
-                            Google OAuth Client ID *
+                            {isGooglePlatform
+                              ? 'Google OAuth Client ID *'
+                              : isFacebook
+                                ? 'Meta App ID *'
+                                : 'TikTok Client Key *'}
                           </label>
                           <input
                             type="text"
                             data-testid="google-oauth-client-id"
-                            placeholder="123456789-xxxx.apps.googleusercontent.com"
+                            placeholder={
+                              isGooglePlatform
+                                ? '123456789-xxxx.apps.googleusercontent.com'
+                                : isFacebook
+                                  ? '1234567890123456'
+                                  : 'awxxxxxxxxxxxxxx'
+                            }
                             value={inputOAuthClientId}
                             onChange={(e) => setInputOAuthClientId(e.target.value)}
                             className="w-full bg-white border border-amber-300 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
@@ -1229,12 +1358,16 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                         </div>
                         <div>
                           <label className="text-amber-950 font-medium block mb-1">
-                            Google OAuth Client Secret (khuyên dùng cho Offline Refresh Token)
+                            {isGooglePlatform
+                              ? 'Google OAuth Client Secret (khuyên dùng cho Offline Refresh Token)'
+                              : isFacebook
+                                ? 'Meta App Secret * (tự động nâng cấp Long-Lived Page Token)'
+                                : 'TikTok Client Secret * (tự động cấp Refresh Token 365 ngày)'}
                           </label>
                           <input
                             type="password"
                             data-testid="google-oauth-client-secret"
-                            placeholder="GOCSPX-..."
+                            placeholder={isGooglePlatform ? 'GOCSPX-...' : 'Nhập Secret từ Developer Portal'}
                             value={inputOAuthClientSecret}
                             onChange={(e) => setInputOAuthClientSecret(e.target.value)}
                             className="w-full bg-white border border-amber-300 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
@@ -1244,12 +1377,24 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
                       <div className="pt-1 flex items-center justify-between">
                         <a
-                          href="https://console.cloud.google.com/apis/credentials"
+                          href={
+                            isGooglePlatform
+                              ? 'https://console.cloud.google.com/apis/credentials'
+                              : isFacebook
+                                ? 'https://developers.facebook.com/apps/'
+                                : 'https://developers.tiktok.com/apps/'
+                          }
                           target="_blank"
                           rel="noreferrer"
                           className="text-[11px] font-medium text-amber-950 underline inline-flex items-center gap-1"
                         >
-                          <span>Mở Google Cloud Credentials</span>
+                          <span>
+                            {isGooglePlatform
+                              ? 'Mở Google Cloud Credentials'
+                              : isFacebook
+                                ? 'Mở Meta for Developers'
+                                : 'Mở TikTok for Developers'}
+                          </span>
                           <ExternalLink className="w-3 h-3" />
                         </a>
                         <button
@@ -1269,7 +1414,23 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/5 text-zinc-600 text-[11px] flex items-start gap-2">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0 mt-0.5" />
                     <span>
-                      Sau khi bạn đăng nhập tài khoản Google (<strong className="font-mono">{inputLoginHint || 'tai-khoan-google-cua-ban@gmail.com'}</strong>) và bấm Cho phép, hệ thống tự động gọi <strong>YouTube Data API v3</strong> để đồng bộ Tên Kênh, <code className="font-mono">@handle</code>, Avatar, Số Subscriber &amp; Số video thật.
+                      {loginModalPlatform === 'drive' ? (
+                        <>
+                          Sau khi bạn đăng nhập tài khoản Google và bấm Cho phép, hệ thống tự động xác thực <strong>Google Drive API v3 (drive.file)</strong> và lưu mã hóa AES-256-GCM kèm Refresh Token.
+                        </>
+                      ) : isFacebook ? (
+                        <>
+                          Sau khi xác nhận trên Facebook, hệ thống tự động đổi <strong>Long-Lived Token (60 ngày)</strong> và truy vấn <code className="font-mono">/me/accounts</code> để đồng bộ Fanpage quản trị của bạn.
+                        </>
+                      ) : isTikTok ? (
+                        <>
+                          Sau khi xác nhận trên TikTok, hệ thống tự động lưu <strong>Access Token + Refresh Token</strong> mã hóa AES-256-GCM và đồng bộ hồ sơ TikTok Creator thật qua Open API v2.
+                        </>
+                      ) : (
+                        <>
+                          Sau khi bạn đăng nhập tài khoản Google (<strong className="font-mono">{inputLoginHint || 'tai-khoan-google-cua-ban@gmail.com'}</strong>) và bấm Cho phép, hệ thống tự động gọi <strong>YouTube Data API v3</strong> để đồng bộ Tên Kênh, <code className="font-mono">@handle</code>, Avatar, Số Subscriber &amp; Số video thật.
+                        </>
+                      )}
                     </span>
                   </div>
 
@@ -1287,12 +1448,16 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     <button
                       type="button"
                       data-testid="google-oauth-start-btn"
-                      onClick={handleStartGoogleOAuthPopup}
+                      onClick={handleStartOAuthPopup}
                       disabled={isSubmittingLogin}
                       className="btn-primary disabled:opacity-60 inline-flex items-center gap-1.5"
                     >
                       <LogIn className="w-3.5 h-3.5" />
-                      <span>{isSubmittingLogin ? 'Đang chờ Google OAuth...' : 'Đăng nhập bằng Google (OAuth 2.0)'}</span>
+                      <span>
+                        {isSubmittingLogin
+                          ? `Đang chờ ${providerDisplayName} OAuth...`
+                          : `Đăng nhập bằng ${isGooglePlatform ? 'Google' : isFacebook ? 'Facebook' : 'TikTok'} (OAuth 2.0)`}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1331,9 +1496,49 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     </div>
                   )}
 
+                  {isFacebook && (
+                    <div className="p-3 rounded-lg bg-zinc-50 border border-black/10 text-[11px] text-zinc-700 space-y-1.5">
+                      <div className="font-semibold text-zinc-900 flex items-center justify-between gap-2">
+                        <span>Lấy Page Access Token từ Meta Graph API Explorer:</span>
+                        <a
+                          href="https://developers.facebook.com/tools/explorer/"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-zinc-900 underline inline-flex items-center gap-1 font-medium flex-shrink-0"
+                        >
+                          <span>Graph Explorer</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <p className="text-zinc-600">
+                        Chọn App → <strong>User or Page</strong> → chọn <strong>Page Access Token</strong> của Fanpage (quyền <code className="font-mono">pages_manage_posts, pages_read_engagement</code>) rồi dán vào ô bên dưới. Tên &amp; Page ID sẽ tự động đồng bộ từ Meta Graph API v21.0.
+                      </p>
+                    </div>
+                  )}
+
+                  {isTikTok && (
+                    <div className="p-3 rounded-lg bg-zinc-50 border border-black/10 text-[11px] text-zinc-700 space-y-1.5">
+                      <div className="font-semibold text-zinc-900 flex items-center justify-between gap-2">
+                        <span>Kết nối bằng TikTok Open API v2 Access Token:</span>
+                        <a
+                          href="https://developers.tiktok.com/apps/"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-zinc-900 underline inline-flex items-center gap-1 font-medium flex-shrink-0"
+                        >
+                          <span>TikTok Portal</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <p className="text-zinc-600">
+                        Dán Access Token (<code className="font-mono">act.xxx...</code>) có quyền <code className="font-mono">user.info.basic, video.upload, video.publish</code>. Tên hiển thị &amp; Avatar sẽ tự động đọc từ TikTok Open API v2.
+                      </p>
+                    </div>
+                  )}
+
                   <div>
                     <label className="text-zinc-700 font-medium block mb-1">
-                      OAuth 2.0 Access Token / API Key * (tối thiểu 16 ký tự)
+                      OAuth 2.0 Access Token * (tối thiểu 16 ký tự)
                     </label>
                     <input
                       type="password"
@@ -1343,9 +1548,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                       placeholder={
                         loginModalPlatform === 'youtube'
                           ? 'ya29.a0... (Dán Access Token từ Google OAuth Playground)'
-                          : loginModalPlatform === 'tiktok'
+                          : isTikTok
                             ? 'act.xxx... (TikTok Creator Content Posting Token)'
-                            : loginModalPlatform === 'facebook'
+                            : isFacebook
                               ? 'EAABsb... (Meta Graph Page Access Token)'
                               : 'ya29.a0... (Google Drive OAuth Token)'
                       }
@@ -1355,7 +1560,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     />
                   </div>
 
-                  {loginModalPlatform === 'tiktok' && (
+                  {isTikTok && (
                     <div>
                       <label className="text-zinc-700 font-medium block mb-1">
                         TikTok Refresh Token (tùy chọn — bật tự động gia hạn Token 24h)
@@ -1376,12 +1581,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                         ? 'Email Google Drive (tự động nhận diện nếu để trống)'
                         : isGooglePlatform
                           ? 'Email Quản Trị / Gmail (tùy chọn — tự động đọc từ Google)'
-                          : 'Email Quản Trị / Client ID *'}
+                          : 'Email Quản Trị / Page ID / Open ID (tùy chọn — tự động đọc từ API)'}
                     </label>
                     <input
                       type="text"
-                      required={!isGooglePlatform}
-                      placeholder={isGooglePlatform ? 'tai-khoan-google-cua-ban@gmail.com' : 'name@company.com hoặc Channel/Page ID'}
+                      placeholder={isGooglePlatform ? 'tai-khoan-google-cua-ban@gmail.com' : 'Để trống để tự động đồng bộ từ API'}
                       value={inputEmailOrId}
                       onChange={(e) => setInputEmailOrId(e.target.value)}
                       className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 font-mono focus:outline-none focus:bg-white focus:border-zinc-900"
@@ -1391,14 +1595,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
                       <label className="text-zinc-700 font-medium block mb-1">
-                        {isGooglePlatform
-                          ? 'Tên Kênh (tự động lấy từ YouTube)'
-                          : 'Tên Kênh / Fanpage *'}
+                        Tên Kênh / Fanpage (tự động lấy từ API)
                       </label>
                       <input
                         type="text"
-                        required={!isGooglePlatform}
-                        placeholder={isGooglePlatform ? 'Tự động đồng bộ từ API' : 'Ví dụ: Kênh Tin Công Nghệ'}
+                        placeholder="Tự động đồng bộ từ API"
                         value={inputChannelName}
                         onChange={(e) => setInputChannelName(e.target.value)}
                         className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 focus:outline-none focus:bg-white focus:border-zinc-900"
@@ -1406,14 +1607,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     </div>
                     <div>
                       <label className="text-zinc-700 font-medium block mb-1">
-                        {isGooglePlatform
-                          ? '@Handle (tự động lấy từ YouTube)'
-                          : 'Handle / URL Kênh (@...) *'}
+                        @Handle / URL Kênh (tự động lấy từ API)
                       </label>
                       <input
                         type="text"
-                        required={!isGooglePlatform}
-                        placeholder={isGooglePlatform ? '@tu_dong_dong_bo' : 'Ví dụ: @ten_kenh_cua_ban'}
+                        placeholder="@tu_dong_dong_bo"
                         value={inputHandle}
                         onChange={(e) => setInputHandle(e.target.value)}
                         className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 font-mono focus:outline-none focus:bg-white focus:border-zinc-900"
@@ -1425,10 +1623,12 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     <Check className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
                     <span>
                       {loginModalPlatform === 'drive'
-                        ? 'Máy chủ xác thực live qua oauth2.googleapis.com/tokeninfo và kiểm tra phạm vi drive.file.'
+                        ? 'Máy chủ xác thực trực tuyến qua oauth2.googleapis.com/tokeninfo và kiểm tra phạm vi drive.file.'
                         : isGooglePlatform
                           ? 'Máy chủ kiểm tra tokeninfo + truy vấn YouTube Data API v3 (channels?mine=true) để đồng bộ kênh thật.'
-                          : 'Token được kiểm tra định dạng trên máy chủ trước khi liên kết với hàng đợi xuất bản video.'}
+                          : isFacebook
+                            ? 'Máy chủ xác thực trực tuyến với Meta Graph API v21.0 (/me), tự nâng cấp Long-Lived Token và mã hóa AES-256-GCM.'
+                            : 'Máy chủ xác thực trực tuyến với TikTok Open API v2 (/v2/user/info/) và mã hóa AES-256-GCM.'}
                     </span>
                   </div>
 
@@ -1446,7 +1646,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                       className="btn-primary disabled:opacity-60"
                     >
                       {isSubmittingLogin
-                        ? `Đang xác thực với ${loginModalPlatform === 'tiktok' ? 'TikTok' : loginModalPlatform === 'facebook' ? 'Meta Graph' : 'Google'}...`
+                        ? `Đang xác thực với ${isTikTok ? 'TikTok' : isFacebook ? 'Meta Graph' : 'Google'}...`
                         : loginModalPlatform === 'drive'
                           ? 'Xác Nhận & Cấp Quyền Google Drive'
                           : 'Xác Thực & Liên Kết Kênh'}

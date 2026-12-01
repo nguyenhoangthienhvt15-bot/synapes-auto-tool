@@ -216,4 +216,60 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     expect(uiSrc).toContain("if (rec.status === 'disconnected')");
     expect(uiSrc).toContain("setActiveFilter('drive')");
   });
+
+  it('7. Multi-provider OAuth config-status, Facebook & TikTok 1-click OAuth start/callback & DriveBackupView sync check', async () => {
+    const cfgRes = await fetch(`http://127.0.0.1:${port}/api/oauth/providers/config-status`);
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = await cfgRes.json();
+    expect(cfgJson.success).toBe(true);
+    expect(cfgJson.google.redirectUri).toContain('/api/oauth/google/callback');
+    expect(cfgJson.facebook.redirectUri).toContain('/api/oauth/facebook/callback');
+    expect(cfgJson.tiktok.redirectUri).toContain('/api/oauth/tiktok/callback');
+
+    const fbStartRes = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode: testUserCode,
+        appId: '123456789012345',
+        appSecret: 'meta_secret_test_value_1234',
+      }),
+    });
+    expect(fbStartRes.status).toBe(200);
+    const fbStartJson = await fbStartRes.json();
+    expect(fbStartJson.success).toBe(true);
+    expect(fbStartJson.authUrl).toContain('https://www.facebook.com/v21.0/dialog/oauth?');
+    expect(fbStartJson.authUrl).toContain('pages_manage_posts');
+
+    const fbCbInvalid = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/callback?state=invalid_fb_state`);
+    expect(fbCbInvalid.status).toBe(400);
+    expect(fbCbInvalid.headers.get('content-security-policy') || '').toContain("script-src 'nonce-");
+
+    const ttStartRes = await fetch(`http://127.0.0.1:${port}/api/oauth/tiktok/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode: testUserCode,
+        clientKey: 'aw_test_tiktok_key_1234',
+        clientSecret: 'tt_secret_test_value_1234',
+      }),
+    });
+    expect(ttStartRes.status).toBe(200);
+    const ttStartJson = await ttStartRes.json();
+    expect(ttStartJson.success).toBe(true);
+    expect(ttStartJson.authUrl).toContain('https://www.tiktok.com/v2/auth/authorize/?');
+    expect(ttStartJson.authUrl).toContain('video.publish');
+
+    const ttCbInvalid = await fetch(`http://127.0.0.1:${port}/api/oauth/tiktok/callback?state=invalid_tt_state`);
+    expect(ttCbInvalid.status).toBe(400);
+    expect(ttCbInvalid.headers.get('content-security-policy') || '').toContain("script-src 'nonce-");
+
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const driveUiSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'DriveBackupView.tsx'),
+      'utf8'
+    );
+    expect(driveUiSrc).toContain("data.storageMode === 'google_drive_api_v3'");
+  });
 });
