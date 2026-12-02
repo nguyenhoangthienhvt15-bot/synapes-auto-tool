@@ -5,7 +5,7 @@ import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { handleStudioApiRequest, IP_BLACKLIST, getTrustedClientIp } from './server/studioBackendEngine.mjs';
+import { handleStudioApiRequest, IP_BLACKLIST, getTrustedClientIp, initPersistentVaultOnBoot } from './server/studioBackendEngine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -693,6 +693,10 @@ function warmStaticCache() {
 }
 
 warmStaticCache();
+
+await initPersistentVaultOnBoot().catch((err) => {
+  console.warn('[SYNAPES Boot Vault] Continuing with local filesystem:', err?.message || err);
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`[SYNAPES Studio Web Service] running at http://${HOST}:${PORT}`);

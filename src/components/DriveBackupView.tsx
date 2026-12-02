@@ -1,7 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Project, UserAccount } from '../types';
-import { getAuthHeaders } from '../services/userProfileService';
-import { HardDrive, ExternalLink, CheckCircle2, Folder, ArrowLeft, LogIn, X, Check, ShieldCheck, AlertCircle, Download, FileText, Film, CloudUpload } from 'lucide-react';
+import {
+  getAuthHeaders,
+  exportUserProfileBackupFile,
+  importUserProfileBackupFile,
+  UserProfileData,
+} from '../services/userProfileService';
+import {
+  getAccountLocalVaultStats,
+  clearUserVideoBlobsFromIdb,
+  LocalAccountVaultStats,
+} from '../services/localAccountVaultIdb';
+import { HardDrive, ExternalLink, CheckCircle2, Folder, ArrowLeft, LogIn, X, Check, ShieldCheck, AlertCircle, Download, FileText, Film, CloudUpload, Database, Upload, Trash2 } from 'lucide-react';
 
 interface DriveBackupViewProps {
   currentUser?: UserAccount | null;
@@ -9,6 +19,7 @@ interface DriveBackupViewProps {
   driveEmail?: string;
   isConnected?: boolean;
   onUpdateDrive?: (email: string, isConnected: boolean) => void;
+  onRestoreProfileBackup?: (profile: UserProfileData) => void;
   onOpenLogin?: () => void;
   onBack?: () => void;
 }
@@ -83,6 +94,7 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
   driveEmail: propsDriveEmail,
   isConnected: propsIsConnected,
   onUpdateDrive,
+  onRestoreProfileBackup,
   onOpenLogin,
   onBack,
 }) => {
@@ -158,6 +170,90 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
     googleDriveFileId?: string;
   } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [vaultStats, setVaultStats] = useState<LocalAccountVaultStats | null>(null);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const formatStorageBytes = (bytes: number | null | undefined): string => {
+    if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  };
+
+  useEffect(() => {
+    if (!currentUser?.isLoggedIn || !currentUser?.code) {
+      return;
+    }
+    let cancelled = false;
+    getAccountLocalVaultStats(currentUser.code)
+      .then((stats) => {
+        if (!cancelled) setVaultStats(stats);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.isLoggedIn, currentUser?.code, projects.length]);
+
+  const normalizedActiveCode = (currentUser?.code || '').trim().toUpperCase();
+  const effectiveVaultStats =
+    currentUser?.isLoggedIn && normalizedActiveCode && vaultStats?.userCode === normalizedActiveCode
+      ? vaultStats
+      : null;
+
+  const handleExportLocalBackup = () => {
+    if (!currentUser?.code) return;
+    const ok = exportUserProfileBackupFile(currentUser.code);
+    setToastMessage(
+      ok
+        ? 'Đã xuất file sao lưu JSON đầy đủ cho tài khoản hiện tại.'
+        : 'Không tìm thấy dữ liệu hồ sơ cục bộ để xuất.'
+    );
+    setTimeout(() => setToastMessage(null), 3500);
+  };
+
+  const handleImportLocalBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !currentUser?.code) return;
+    setIsRestoringBackup(true);
+    try {
+      const rawText = await file.text();
+      const res = await importUserProfileBackupFile(currentUser.code, rawText);
+      if (res.success && res.profile) {
+        onRestoreProfileBackup?.(res.profile);
+        const freshStats = await getAccountLocalVaultStats(currentUser.code);
+        setVaultStats(freshStats);
+        setToastMessage(`Đã khôi phục ${(res.profile.projects || []).length} dự án từ file backup JSON vào IndexedDB!`);
+      } else {
+        setToastMessage(res.error || 'Khôi phục từ file backup thất bại.');
+      }
+    } catch (err) {
+      setToastMessage(err instanceof Error ? err.message : 'Lỗi đọc file backup JSON.');
+    } finally {
+      setIsRestoringBackup(false);
+      setTimeout(() => setToastMessage(null), 4000);
+    }
+  };
+
+  const handleClearLocalVideoCache = async () => {
+    if (!currentUser?.code) return;
+    try {
+      const removed = await clearUserVideoBlobsFromIdb(currentUser.code);
+      const freshStats = await getAccountLocalVaultStats(currentUser.code);
+      setVaultStats(freshStats);
+      setToastMessage(
+        removed > 0
+          ? `Đã dọn ${removed} video MP4/WebM lưu tạm trong IndexedDB để giải phóng dung lượng.`
+          : 'Không có video MP4/WebM lưu tạm nào cần dọn.'
+      );
+    } catch {
+      setToastMessage('Không thể dọn cache video IndexedDB.');
+    }
+    setTimeout(() => setToastMessage(null), 3500);
+  };
 
   useEffect(() => {
     if (!currentUser?.isLoggedIn || !currentUser?.code) return;
@@ -495,6 +591,102 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
           </button>
         )}
       </div>
+
+      {/* Kho Lưu Trữ Cục Bộ Tài Khoản (IndexedDB Free) */}
+      {currentUser?.isLoggedIn && currentUser?.code && (
+        <div className="studio-card p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-zinc-900 text-white flex items-center justify-center flex-shrink-0">
+                <Database className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xs font-semibold text-zinc-900">
+                  Kho Lưu Trữ Cục Bộ Tài Khoản (IndexedDB Miễn Phí)
+                </h2>
+                <p className="text-[11px] text-zinc-500">
+                  Lưu đầy đủ hồ sơ dự án, ảnh storyboard &amp; video MP4/WebM ngay trên trình duyệt — vượt giới hạn 5MB của localStorage và giữ lại video khi tải lại trang.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleExportLocalBackup}
+                className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-[11px] font-medium text-zinc-700 inline-flex items-center gap-1.5 transition"
+                title="Tải xuống bản sao lưu JSON đầy đủ cho tài khoản"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Xuất JSON
+              </button>
+
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={handleImportLocalBackupFile}
+              />
+              <button
+                type="button"
+                disabled={isRestoringBackup}
+                onClick={() => backupFileInputRef.current?.click()}
+                className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 disabled:opacity-50 text-[11px] font-medium text-zinc-700 inline-flex items-center gap-1.5 transition"
+                title="Khôi phục hồ sơ và dự án từ file backup JSON"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {isRestoringBackup ? 'Đang khôi phục...' : 'Nhập / Khôi phục JSON'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleClearLocalVideoCache}
+                disabled={!effectiveVaultStats || effectiveVaultStats.cachedVideoCount === 0}
+                className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-red-50 hover:text-red-600 hover:border-red-200 disabled:opacity-40 text-[11px] font-medium text-zinc-600 inline-flex items-center gap-1.5 transition"
+                title="Dọn bộ nhớ đệm video MP4/WebM cục bộ của tài khoản"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Dọn video tạm
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 px-3 py-2">
+              <div className="text-[11px] text-zinc-500">Hồ sơ tài khoản ({currentUser.code})</div>
+              <div className="font-mono font-semibold text-zinc-900 mt-0.5">
+                {effectiveVaultStats ? formatStorageBytes(effectiveVaultStats.profileBytes) : 'Đang đo...'}
+              </div>
+              <div className="text-[10px] text-zinc-400 mt-0.5">
+                localStorage fallback: {effectiveVaultStats ? formatStorageBytes(effectiveVaultStats.localStorageBytes) : '—'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 px-3 py-2">
+              <div className="text-[11px] text-zinc-500">Video MP4/WebM lưu cục bộ</div>
+              <div className="font-mono font-semibold text-zinc-900 mt-0.5">
+                {effectiveVaultStats ? `${effectiveVaultStats.cachedVideoCount} video (${formatStorageBytes(effectiveVaultStats.cachedVideoBytes)})` : 'Đang đo...'}
+              </div>
+              <div className="text-[10px] text-zinc-400 mt-0.5">
+                {effectiveVaultStats?.supported ? 'IndexedDB sẵn sàng (hỗ trợ F5 + đăng MXH)' : 'Trình duyệt không hỗ trợ IndexedDB'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 px-3 py-2">
+              <div className="text-[11px] text-zinc-500">Hạn mức lưu trữ trình duyệt</div>
+              <div className="font-mono font-semibold text-zinc-900 mt-0.5">
+                {effectiveVaultStats && effectiveVaultStats.browserQuotaBytes
+                  ? `${formatStorageBytes(effectiveVaultStats.browserUsageBytes)} / ${formatStorageBytes(effectiveVaultStats.browserQuotaBytes)}`
+                  : 'Không giới hạn cố định (tự động)'}
+              </div>
+              <div className="text-[10px] text-zinc-400 mt-0.5">
+                Miễn phí 100% trên thiết bị hiện tại
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Table */}
       <div className="studio-card overflow-hidden">

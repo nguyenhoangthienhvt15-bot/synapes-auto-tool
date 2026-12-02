@@ -8,6 +8,11 @@ import {
   DEFAULT_AI_CONFIG,
   INITIAL_PROJECTS,
 } from '../data/mockData';
+import {
+  saveAccountProfileToIdb,
+  loadAccountProfileFromIdb,
+  loadProjectVideoBlobFromIdb,
+} from './localAccountVaultIdb';
 
 export interface UserPersonalizationPrefs {
   defaultAspectRatio?: '16:9' | '9:16';
@@ -618,7 +623,12 @@ export async function restoreUserProfileFromServer(
         ...merged,
         aiConfig: transformAiConfigSecrets(merged.aiConfig, codeClean, sealClientSecret),
       };
-      localStorage.setItem(storageKey, JSON.stringify(sealedForStorage));
+      void saveAccountProfileToIdb(codeClean, sealedForStorage);
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(sealedForStorage));
+      } catch {
+        // IndexedDB holds the full unpruned copy; ignore localStorage 5MB limit on restore
+      }
       try {
         if (Array.isArray(merged.customVoices) && merged.customVoices.length > 0) {
           localStorage.setItem('synapes_voicestudio_custom_voices', JSON.stringify(merged.customVoices));
@@ -713,10 +723,13 @@ export function saveUserProfile(
     aiConfig: transformAiConfigSecrets(updated.aiConfig, codeClean, sealClientSecret),
   };
 
+  // Luôn lưu bản đầy đủ (không cắt media) vào IndexedDB dung lượng lớn miễn phí theo từng tài khoản
+  void saveAccountProfileToIdb(codeClean, sealedUpdated);
+
   try {
     localStorage.setItem(storageKey, JSON.stringify(sealedUpdated));
   } catch (err) {
-    console.warn(`LocalStorage quota exceeded for ${codeClean}, pruning transient media cache & syncing immediately`, err);
+    console.warn(`LocalStorage quota exceeded for ${codeClean}, keeping full media in IndexedDB & pruning localStorage mirror`, err);
     const pruneTransientMedia = (p: Project): Project => ({
       ...p,
       customAudioUrl: p.customAudioUrl?.startsWith('data:') ? '' : p.customAudioUrl,
@@ -728,16 +741,16 @@ export function saveUserProfile(
       })),
     });
     try {
-      const prunedOlderProjects = (updated.projects || []).map((p, idx) =>
+      const prunedOlderProjects = (sealedUpdated.projects || []).map((p, idx) =>
         idx > 5 ? pruneTransientMedia(p) : p
       );
-      localStorage.setItem(storageKey, JSON.stringify({ ...updated, projects: prunedOlderProjects }));
+      localStorage.setItem(storageKey, JSON.stringify({ ...sealedUpdated, projects: prunedOlderProjects }));
     } catch {
       try {
-        const prunedAllProjects = (updated.projects || []).map(pruneTransientMedia);
-        localStorage.setItem(storageKey, JSON.stringify({ ...updated, projects: prunedAllProjects }));
+        const prunedAllProjects = (sealedUpdated.projects || []).map(pruneTransientMedia);
+        localStorage.setItem(storageKey, JSON.stringify({ ...sealedUpdated, projects: prunedAllProjects }));
       } catch {
-        // ignore if still full; immediate server sync preserves data
+        // IndexedDB & server sync already hold the complete profile
       }
     }
     void syncUserProfileToServer(codeClean, updated);
@@ -752,6 +765,147 @@ export function saveUserProfile(
       void syncUserProfileToServer(codeClean, updated);
     }, 650)
   );
+}
+
+/**
+ * Nạp hồ sơ đầy đủ từ IndexedDB (bao gồm media lớn & video MP4 xuất qua WebCodecs)
+ * giúp khôi phục nguyên vẹn sau F5/khởi động lại trình duyệt mà không bị giới hạn 5MB của localStorage.
+ */
+export async function hydrateFullAccountProfileFromLocalVault(
+  code: string,
+  fallbackName: string = '',
+  fallbackEmail: string = ''
+): Promise<UserProfileData | null> {
+  const codeClean = String(code || '').trim().toUpperCase();
+  if (!codeClean) return null;
+
+  const baseProfile = getUserProfile(codeClean, fallbackName, fallbackEmail);
+  const idbProfile = await loadAccountProfileFromIdb<UserProfileData>(codeClean);
+
+  let mergedProjects = baseProfile.projects || [];
+  let mergedAiConfig = baseProfile.aiConfig;
+
+  if (idbProfile && typeof idbProfile === 'object') {
+    const idbProjects = Array.isArray(idbProfile.projects) ? idbProfile.projects : [];
+    const byId = new Map<string, Project>();
+    for (const p of baseProfile.projects || []) {
+      if (p?.id) byId.set(p.id, p);
+    }
+    for (const ip of idbProjects) {
+      if (!ip?.id) continue;
+      const existing = byId.get(ip.id);
+      if (!existing) {
+        byId.set(ip.id, ip);
+      } else {
+        // Giữ dữ liệu media đầy đủ từ IndexedDB nếu bản localStorage từng bị cắt gọn
+        const hydratedStoryboard = (existing.storyboard || []).map((sc, idx) => {
+          const idbSc = (ip.storyboard || [])[idx];
+          if (!idbSc) return sc;
+          return {
+            ...sc,
+            imageUrl: sc.imageUrl || idbSc.imageUrl,
+            customAudioUrl: sc.customAudioUrl || idbSc.customAudioUrl,
+            customMediaUrl: sc.customMediaUrl || idbSc.customMediaUrl,
+            clipUrl: sc.clipUrl || idbSc.clipUrl,
+          };
+        });
+        byId.set(ip.id, {
+          ...ip,
+          ...existing,
+          customAudioUrl: existing.customAudioUrl || ip.customAudioUrl,
+          storyboard: hydratedStoryboard,
+        });
+      }
+    }
+    mergedProjects = Array.from(byId.values());
+    if (idbProfile.aiConfig) {
+      mergedAiConfig = transformAiConfigSecrets(idbProfile.aiConfig, codeClean, unsealClientSecret);
+    }
+  }
+
+  // Khôi phục URL video MP4 từ IndexedDB Blob cho các dự án có video xuất qua WebCodecs trước khi F5
+  const projectsWithHydratedBlobs = await Promise.all(
+    mergedProjects.map(async (proj) => {
+      if (!proj?.id) return proj;
+      const needsBlobRehydrate = !proj.videoUrl || proj.videoUrl.startsWith('blob:');
+      if (!needsBlobRehydrate) return proj;
+      const cachedBlob = await loadProjectVideoBlobFromIdb(codeClean, proj.id);
+      if (cachedBlob && cachedBlob.size > 0 && typeof URL !== 'undefined' && URL.createObjectURL) {
+        return {
+          ...proj,
+          videoUrl: URL.createObjectURL(cachedBlob),
+        };
+      }
+      return proj;
+    })
+  );
+
+  return {
+    ...baseProfile,
+    aiConfig: mergedAiConfig,
+    projects: projectsWithHydratedBlobs,
+  };
+}
+
+/**
+ * Nhập lại tệp sao lưu .JSON của tài khoản (SYNAPES_STUDIO_BACKUP_V2),
+ * nạp vào IndexedDB + localStorage và đồng bộ lên máy chủ.
+ */
+export async function importUserProfileBackupFile(
+  code: string,
+  rawJsonText: string
+): Promise<{ success: boolean; profile?: UserProfileData; error?: string }> {
+  const codeClean = String(code || '').trim().toUpperCase();
+  if (!codeClean) return { success: false, error: 'Vui lòng đăng nhập tài khoản trước khi khôi phục.' };
+
+  try {
+    const parsed = JSON.parse(String(rawJsonText || ''));
+    const candidate = (parsed?.schema === 'SYNAPES_STUDIO_BACKUP_V2' ? parsed.profile : parsed) as
+      | Partial<UserProfileData>
+      | null;
+    if (!candidate || typeof candidate !== 'object') {
+      return { success: false, error: 'Tệp sao lưu .JSON không đúng cấu trúc hồ sơ SYNAPES Studio.' };
+    }
+    if (parsed?.userCode && String(parsed.userCode).trim().toUpperCase() !== codeClean) {
+      return {
+        success: false,
+        error: `Tệp sao lưu thuộc tài khoản ${String(parsed.userCode).toUpperCase()}, không khớp với tài khoản hiện tại (${codeClean}).`,
+      };
+    }
+
+    const sourceCode = String(candidate.code || codeClean).trim().toUpperCase();
+    const unsealedIncomingAi = candidate.aiConfig
+      ? transformAiConfigSecrets(candidate.aiConfig, sourceCode, unsealClientSecret)
+      : undefined;
+
+    const current = getUserProfile(codeClean);
+    const mergedProjects = mergeProjectsServerFirst(
+      Array.isArray(candidate.projects) ? candidate.projects : [],
+      current.projects || []
+    );
+
+    const nextProfile: UserProfileData = {
+      ...current,
+      ...(unsealedIncomingAi ? { aiConfig: unsealedIncomingAi } : {}),
+      projects: mergedProjects,
+      customVoices: Array.isArray(candidate.customVoices) ? candidate.customVoices : current.customVoices,
+      coreVideoRepos: Array.isArray(candidate.coreVideoRepos) ? candidate.coreVideoRepos : current.coreVideoRepos,
+      preferences: {
+        ...(current.preferences || {}),
+        ...(candidate.preferences || {}),
+      },
+      code: codeClean,
+    };
+
+    saveUserProfile(codeClean, nextProfile);
+    await syncUserProfileToServer(codeClean, nextProfile);
+    return { success: true, profile: nextProfile };
+  } catch (err) {
+    return {
+      success: false,
+      error: 'Không thể đọc tệp sao lưu .JSON: ' + String((err as Error)?.message || err),
+    };
+  }
 }
 
 export interface ServerChannelRecord {

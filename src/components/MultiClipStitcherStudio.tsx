@@ -15,7 +15,8 @@ import {
   X
 } from 'lucide-react';
 import { downloadCapCutDraftFile } from '../services/capcutDraftExporter';
-import { getAuthHeaders } from '../services/userProfileService';
+import { getAuthHeaders, getActiveSession } from '../services/userProfileService';
+import { saveProjectVideoBlobToIdb } from '../services/localAccountVaultIdb';
 import { isWebCodecsExportSupported, exportCanvasWithMediabunnyMp4 } from '../utils/webCodecsMp4Exporter';
 
 interface LocalStitcherClip {
@@ -347,6 +348,10 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
         });
         const sizeMbText = (resMp4.byteLength / (1024 * 1024)).toFixed(2);
         if (resMp4.blob) {
+          const activeUser = getActiveSession();
+          if (activeUser?.code && project?.id) {
+            void saveProjectVideoBlobToIdb(activeUser.code, project.id, resMp4.blob);
+          }
           masterVideoUrl = URL.createObjectURL(resMp4.blob);
           ownedTempBlobUrlsRef.current.add(masterVideoUrl);
           setStitchedVideoUrl(masterVideoUrl);

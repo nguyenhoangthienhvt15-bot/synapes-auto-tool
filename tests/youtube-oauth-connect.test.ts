@@ -637,4 +637,110 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
       }
     }
   });
+
+  it('11. Free per-account local vault (IndexedDB/JSON backup) & PostgreSQL mirror stay safe and accurate', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const {
+      resolveVaultKeyForFile,
+      initPgVaultAndHydrateDataDir,
+    } = await import('../server/dbVaultStore.mjs');
+    const { importUserProfileBackupFile, getUserProfile } = await import(
+      '../src/services/userProfileService'
+    );
+
+    const sampleDataDir = path.resolve(process.cwd(), 'data');
+    expect(resolveVaultKeyForFile(path.join(sampleDataDir, 'auth_directory.json'), sampleDataDir)).toBe(
+      'auth_directory.json'
+    );
+    expect(
+      resolveVaultKeyForFile(path.join(sampleDataDir, 'social_channels_registry.json'), sampleDataDir)
+    ).toBe('social_channels_registry.json');
+    expect(
+      resolveVaultKeyForFile(path.join(sampleDataDir, 'user_profiles', 'VIP-001.json'), sampleDataDir)
+    ).toBe('user_profiles/VIP-001.json');
+    expect(resolveVaultKeyForFile(path.resolve(sampleDataDir, '..', '.env'), sampleDataDir)).toBeNull();
+    expect(resolveVaultKeyForFile(path.join(sampleDataDir, 'arbitrary.json'), sampleDataDir)).toBeNull();
+
+    const pgInit = await initPgVaultAndHydrateDataDir(sampleDataDir);
+    expect(pgInit.enabled).toBe(false);
+
+    const syncRes = await fetch(`http://127.0.0.1:${port}/api/auth/sync-status`);
+    expect(syncRes.status).toBe(200);
+    const syncData = (await syncRes.json()) as {
+      pgVault?: { configured?: boolean; initialized?: boolean };
+    };
+    expect(syncData.pgVault).toBeDefined();
+    expect(syncData.pgVault?.configured).toBe(false);
+
+    const lsStore = new Map<string, string>();
+    const prevLs = (globalThis as { localStorage?: Storage }).localStorage;
+    (globalThis as { localStorage?: Storage }).localStorage = {
+      get length() {
+        return lsStore.size;
+      },
+      clear() {
+        lsStore.clear();
+      },
+      getItem(k: string) {
+        return lsStore.has(k) ? lsStore.get(k)! : null;
+      },
+      key(i: number) {
+        return Array.from(lsStore.keys())[i] ?? null;
+      },
+      removeItem(k: string) {
+        lsStore.delete(k);
+      },
+      setItem(k: string, v: string) {
+        lsStore.set(k, String(v));
+      },
+    };
+
+    try {
+      const mismatched = await importUserProfileBackupFile(
+        'USER_A',
+        JSON.stringify({
+          schema: 'SYNAPES_STUDIO_BACKUP_V2',
+          userCode: 'USER_B',
+          profile: { code: 'USER_B', projects: [] },
+        })
+      );
+      expect(mismatched.success).toBe(false);
+
+      const restored = await importUserProfileBackupFile(
+        'USER_A',
+        JSON.stringify({
+          schema: 'SYNAPES_STUDIO_BACKUP_V2',
+          userCode: 'USER_A',
+          profile: {
+            code: 'USER_A',
+            projects: [
+              {
+                id: 'proj_restore_1',
+                title: 'Restored Project',
+                status: 'pending_approval',
+              },
+            ],
+          },
+        })
+      );
+      expect(restored.success).toBe(true);
+      expect(restored.profile?.projects?.[0]?.id).toBe('proj_restore_1');
+      const persisted = getUserProfile('USER_A');
+      expect(persisted.projects.some((p) => p.id === 'proj_restore_1')).toBe(true);
+    } finally {
+      if (prevLs === undefined) {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      } else {
+        (globalThis as { localStorage?: Storage }).localStorage = prevLs;
+      }
+    }
+
+    const driveBackupSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/DriveBackupView.tsx'),
+      'utf8'
+    );
+    expect(driveBackupSrc).toContain('getAccountLocalVaultStats');
+    expect(driveBackupSrc).toContain('importUserProfileBackupFile');
+  });
 });

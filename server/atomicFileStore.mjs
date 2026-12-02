@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { scheduleMirrorJsonToPgVault } from './dbVaultStore.mjs';
 
 const FILE_MUTEX_QUEUES = new Map();
 
@@ -53,4 +54,5 @@ export function writeTextAtomic(filePath, content) {
 export function writeJsonAtomic(filePath, data, spaces = 2) {
   const jsonText = JSON.stringify(data, null, spaces);
   writeTextAtomic(filePath, jsonText);
+  scheduleMirrorJsonToPgVault(filePath, jsonText);
 }

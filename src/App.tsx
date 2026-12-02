@@ -14,8 +14,10 @@ import {
   getActiveSession, setActiveSession, clearActiveSession,
   getUserProfile, saveUserProfile, EMPTY_AI_CONFIG, getDisconnectedChannels,
   syncUserProfileToServer, restoreUserProfileFromServer, exportUserProfileBackupFile,
-  fetchLiveChannelsAndDriveForUser, persistLiveSocialSnapshotLocally
+  fetchLiveChannelsAndDriveForUser, persistLiveSocialSnapshotLocally,
+  hydrateFullAccountProfileFromLocalVault, UserProfileData
 } from './services/userProfileService';
+import { deleteProjectVideoBlobFromIdb } from './services/localAccountVaultIdb';
 
 // Core Critical Components (Static for Instant First Paint)
 import { Header } from './components/Header';
@@ -271,21 +273,46 @@ export function App() {
     void Promise.all([
       restoreUserProfileFromServer(activeCode),
       fetchLiveChannelsAndDriveForUser(activeCode, getDisconnectedChannels()),
-    ]).then(([res, liveSocial]) => {
+      hydrateFullAccountProfileFromLocalVault(activeCode, currentUser.name, currentUser.email),
+    ]).then(([res, liveSocial, localIdb]) => {
       if (isCancelled) return;
       const synced = res.success && res.profile ? res.profile : null;
-      if (synced) {
-        setAiConfig(synced.aiConfig);
-        setSelectedAiProvider(synced.aiConfig.activeProvider || synced.aiConfig.mode || 'gemini');
-        setProjects(synced.projects);
+      const baseProjects = synced?.projects || localIdb?.projects || [];
+      const localById = new Map((localIdb?.projects || []).map((p) => [p.id, p]));
+      const mergedProjects = baseProjects.map((p) => {
+        const lp = localById.get(p.id);
+        if (!lp) return p;
+        return {
+          ...p,
+          videoUrl: p.videoUrl && !p.videoUrl.startsWith('blob:') ? p.videoUrl : (lp.videoUrl || p.videoUrl),
+          customAudioUrl: p.customAudioUrl || lp.customAudioUrl,
+          storyboard: (p.storyboard || []).map((sc, idx) => {
+            const lsc = (lp.storyboard || [])[idx];
+            if (!lsc) return sc;
+            return {
+              ...sc,
+              imageUrl: sc.imageUrl || lsc.imageUrl,
+              customAudioUrl: sc.customAudioUrl || lsc.customAudioUrl,
+              customMediaUrl: sc.customMediaUrl || lsc.customMediaUrl,
+              clipUrl: sc.clipUrl || lsc.clipUrl,
+            };
+          }),
+        };
+      });
+
+      if (synced || localIdb) {
+        const effectiveAiConfig = synced?.aiConfig || localIdb?.aiConfig || EMPTY_AI_CONFIG;
+        setAiConfig(effectiveAiConfig);
+        setSelectedAiProvider(effectiveAiConfig.activeProvider || effectiveAiConfig.mode || 'gemini');
+        setProjects(mergedProjects);
         setSelectedProject((prev) => {
           if (prev) {
-            const matched = synced.projects.find((p) => p.id === prev.id);
+            const matched = mergedProjects.find((p) => p.id === prev.id);
             if (matched && (matched.status === 'pending_approval' || (matched.status as string) === 'pending')) {
               return matched;
             }
           }
-          return pickPendingProject(synced.projects);
+          return pickPendingProject(mergedProjects);
         });
       }
 
@@ -721,6 +748,7 @@ export function App() {
       setSelectedProject(pickPendingProject(remaining));
     }
     if (currentUser?.code) {
+      void deleteProjectVideoBlobFromIdb(currentUser.code, projectId);
       saveUserProfile(currentUser.code, {
         aiConfig,
         projects: remaining,
@@ -1178,6 +1206,12 @@ export function App() {
                 driveEmail={driveEmail}
                 isConnected={isDriveConnected}
                 onUpdateDrive={handleUpdateDrive}
+                onRestoreProfileBackup={(restored: UserProfileData) => {
+                  setProjects(restored.projects || []);
+                  setAiConfig(restored.aiConfig || EMPTY_AI_CONFIG);
+                  setSelectedAiProvider(restored.aiConfig?.activeProvider || restored.aiConfig?.mode || 'gemini');
+                  setSelectedProject(pickPendingProject(restored.projects || []));
+                }}
                 onOpenLogin={() => setIsAuthModalOpen(true)}
                 onBack={() => setActiveView('pending-approval')}
               />

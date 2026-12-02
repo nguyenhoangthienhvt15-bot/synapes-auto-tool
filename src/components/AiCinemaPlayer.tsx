@@ -61,6 +61,8 @@ import {
   exportCanvasWithMediabunnyMp4,
   isWebCodecsExportSupported,
 } from '../utils/webCodecsMp4Exporter';
+import { getActiveSession } from '../services/userProfileService';
+import { saveProjectVideoBlobToIdb } from '../services/localAccountVaultIdb';
 import { renderPaperArtStageToCanvas } from '../utils/paperArtStageRenderer';
 import {
   applyGlSceneTransition,
@@ -5499,6 +5501,10 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
 
       const sizeMbText = (result.byteLength / (1024 * 1024)).toFixed(2);
       if (result.blob) {
+        const activeUser = getActiveSession();
+        if (activeUser?.code && project?.id) {
+          void saveProjectVideoBlobToIdb(activeUser.code, project.id, result.blob);
+        }
         const url = URL.createObjectURL(result.blob);
         (window as unknown as { __SYNAPES_LAST_EXPORT?: Record<string, unknown> }).__SYNAPES_LAST_EXPORT = {
           filename: safeFilename,

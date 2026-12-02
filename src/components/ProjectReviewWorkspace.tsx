@@ -20,7 +20,8 @@ import {
   extractCleanSubject,
 } from '../services/aiScriptGeneratorService';
 import { ProviderBrandLogo } from './AiProviderDropdown';
-import { getAuthHeaders } from '../services/userProfileService';
+import { getAuthHeaders, getActiveSession } from '../services/userProfileService';
+import { loadProjectVideoBlobFromIdb } from '../services/localAccountVaultIdb';
 import {
   Volume2, CheckCircle2, Clock,
   Edit3, Film, ExternalLink, Smartphone, Monitor,
@@ -337,6 +338,21 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
         ) {
           remoteVideoUrl = candidate;
           break;
+        }
+      }
+    }
+
+    if (!localVideoBlob && !remoteVideoUrl) {
+      const activeUser = getActiveSession();
+      if (activeUser?.code && project?.id) {
+        const idbBlob = await loadProjectVideoBlobFromIdb(activeUser.code, project.id);
+        if (idbBlob && idbBlob.size > 0) {
+          if (idbBlob.size <= 40 * 1024 * 1024) {
+            localVideoBlob = idbBlob;
+            if (idbBlob.type) localVideoMime = idbBlob.type;
+          } else {
+            videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
+          }
         }
       }
     }

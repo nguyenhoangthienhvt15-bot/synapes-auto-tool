@@ -8,6 +8,7 @@ import net from 'net';
 import dns from 'dns';
 import { spawnSync } from 'child_process';
 import { writeJsonAtomic, withFileLock } from './atomicFileStore.mjs';
+import { initPgVaultAndHydrateDataDir, getPgVaultStatus } from './dbVaultStore.mjs';
 import {
   isPrivateOrReservedIp as safeClientIsPrivateOrReservedIp,
   isSafeExternalUrlSyntax,
@@ -1423,6 +1424,15 @@ function saveAuthDirectoryToDisk() {
 }
 
 loadAuthDirectory();
+
+export async function initPersistentVaultOnBoot() {
+  const outcome = await initPgVaultAndHydrateDataDir(resolveDataDir());
+  if (outcome?.enabled && outcome.hydratedCount > 0) {
+    loadAuthDirectory();
+    loadRuntimeSyncState();
+  }
+  return outcome;
+}
 
 async function verifyCredentialsViaAppsScript(codeClean, passClean) {
   const gasWebhookUrl = resolveGasWebhookUrl();
@@ -2876,6 +2886,7 @@ export async function handleStudioApiRequest(req, res) {
         hasGasWebhookUrl: Boolean(resolveGasWebhookUrl()),
         hasSynapesSyncSecretEnv: Boolean(String(process.env.SYNAPES_SYNC_SECRET || '').trim()),
         hasWebhookSecretEnv: Boolean(String(process.env.WEBHOOK_SECRET || '').trim()),
+        pgVault: getPgVaultStatus(),
         timestamp: new Date().toISOString(),
       })
     );
