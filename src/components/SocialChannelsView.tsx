@@ -1223,6 +1223,27 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   </div>
                 )}
 
+                {/* Cầu nối 1-Click TikTok Studio (Hoạt động cho 100% tài khoản trong lúc chờ TikTok duyệt Production) */}
+                {chan.platform === 'tiktok' && (
+                  <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/10 text-[10px] space-y-1.5">
+                    <div className="font-semibold text-zinc-800 flex items-center justify-between">
+                      <span>Đăng nhanh TikTok Studio (Không phụ thuộc Sandbox)</span>
+                      <span className="text-[9px] font-mono text-emerald-700">100% Tài khoản</span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      <a
+                        href="https://www.tiktok.com/tiktokstudio/upload"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2 py-1 rounded bg-white border border-black/10 text-zinc-800 hover:bg-zinc-100 font-medium inline-flex items-center justify-center gap-1 transition"
+                      >
+                        <span>Mở TikTok Studio Upload</span>
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    </div>
+                  </div>
+                )}
+
                 {/* Cầu nối 1-Click Facebook Reels / Business Suite (Hoạt động cho 100% tài khoản Cá nhân & Fanpage, không cần Meta App Review) */}
                 {chan.platform === 'facebook' && (
                   <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/10 text-[10px] space-y-1.5">
