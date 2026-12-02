@@ -3,7 +3,8 @@ import path from 'path';
 import crypto from 'crypto';
 
 const googleOAuthPendingStates = new Map();
-const GOOGLE_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const usedOAuthStateNonces = new Map();
+const GOOGLE_OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
 const GOOGLE_OAUTH_SCOPES = {
   youtube: [
     'https://www.googleapis.com/auth/youtube.readonly',
@@ -22,7 +23,7 @@ const FACEBOOK_OAUTH_SCOPES = process.env.META_OAUTH_SCOPES
       .split(/[,\s]+/)
       .map((s) => s.trim())
       .filter(Boolean)
-  : ['public_profile', 'email'];
+  : ['public_profile'];
 const TIKTOK_OAUTH_SCOPES = [
   'user.info.basic',
   'video.upload',
@@ -39,6 +40,14 @@ function pruneGoogleOAuthStates() {
   while (googleOAuthPendingStates.size > 500) {
     const oldest = googleOAuthPendingStates.keys().next().value;
     if (oldest !== undefined) googleOAuthPendingStates.delete(oldest);
+    else break;
+  }
+  for (const [k, exp] of usedOAuthStateNonces.entries()) {
+    if (now > Number(exp || 0)) usedOAuthStateNonces.delete(k);
+  }
+  while (usedOAuthStateNonces.size > 2000) {
+    const oldest = usedOAuthStateNonces.keys().next().value;
+    if (oldest !== undefined) usedOAuthStateNonces.delete(oldest);
     else break;
   }
 }
@@ -155,7 +164,7 @@ async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube')
   try {
     const infoRes = await fetch(
       `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
-      { signal: AbortSignal.timeout(6000) }
+      { signal: AbortSignal.timeout(12000) }
     );
     if (!infoRes.ok) {
       return {
@@ -459,6 +468,48 @@ export async function handleSocialDriveRoutes(ctx) {
     decryptSecretAes256Gcm,
     safeOutboundFetch,
   } = ctx;
+
+  const sealOAuthState = (payloadObj) => {
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const exp = Date.now() + GOOGLE_OAUTH_STATE_TTL_MS;
+    const compact = { ...payloadObj, nonce, exp };
+    // Lưu kèm trong Map để lookup nhanh; đồng thời mã hóa thành state tự chứa để sống sót qua restart/multi-instance!
+    const encrypted = encryptSecretAes256Gcm(JSON.stringify(compact));
+    const stateToken = `st1.${Buffer.from(encrypted, 'utf8').toString('base64url')}`;
+    googleOAuthPendingStates.set(nonce, { ...compact, createdAt: Date.now() });
+    return stateToken;
+  };
+
+  const unsealOAuthState = (rawState, expectedPlatform = '') => {
+    pruneGoogleOAuthStates();
+    const s = String(rawState || '').trim();
+    if (!s) return null;
+    // Tương thích ngược với state hex cũ trong Map
+    if (googleOAuthPendingStates.has(s)) {
+      const legacy = googleOAuthPendingStates.get(s);
+      googleOAuthPendingStates.delete(s);
+      if (expectedPlatform && legacy?.platform !== expectedPlatform) return null;
+      return legacy;
+    }
+    if (!s.startsWith('st1.')) return null;
+    try {
+      const encStr = Buffer.from(s.slice(4), 'base64url').toString('utf8');
+      const decStr = decryptSecretAes256Gcm(encStr);
+      if (!decStr) return null;
+      const parsed = JSON.parse(decStr);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const exp = Number(parsed.exp || 0);
+      if (!Number.isFinite(exp) || Date.now() > exp) return null;
+      const nonce = String(parsed.nonce || '');
+      if (!nonce || usedOAuthStateNonces.has(nonce)) return null;
+      if (expectedPlatform && parsed.platform !== expectedPlatform) return null;
+      usedOAuthStateNonces.set(nonce, exp);
+      googleOAuthPendingStates.delete(nonce);
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
 
   const resolveValidGoogleOAuthTokenForUser = async (userCode, platform = 'youtube') => {
     const channelsReg = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
@@ -771,20 +822,19 @@ export async function handleSocialDriveRoutes(ctx) {
       }
 
       pruneGoogleOAuthStates();
-      const state = crypto.randomBytes(24).toString('hex');
       const { codeVerifier, codeChallenge } = createPkcePair();
       const scopes = GOOGLE_OAUTH_SCOPES[platform];
       const loginHint = String(body.loginHint || '').trim();
+      const isUsingServerCreds = Boolean(envClientId && envClientSecret);
 
-      googleOAuthPendingStates.set(state, {
+      const state = sealOAuthState({
         userCode: auth.userCode,
         platform,
-        clientId: effectiveClientId,
-        clientSecret: effectiveClientSecret,
+        clientId: isUsingServerCreds ? '__ENV__' : effectiveClientId,
+        clientSecret: isUsingServerCreds ? '__ENV__' : effectiveClientSecret,
         redirectUri,
         origin: reqOrigin,
         codeVerifier,
-        createdAt: Date.now(),
       });
 
       const params = new URLSearchParams({
@@ -793,8 +843,8 @@ export async function handleSocialDriveRoutes(ctx) {
         response_type: 'code',
         scope: scopes.join(' '),
         access_type: 'offline',
-        prompt: 'consent',
-        include_granted_scopes: 'true',
+        prompt: 'consent select_account',
+        include_granted_scopes: 'false',
         state,
         code_challenge: codeChallenge,
         code_challenge_method: 'S256',
@@ -830,9 +880,8 @@ export async function handleSocialDriveRoutes(ctx) {
     const oauthError = String(parsed.searchParams.get('error') || '').trim();
     const errorDescription = String(parsed.searchParams.get('error_description') || '').trim();
 
-    pruneGoogleOAuthStates();
-    const pending = state ? googleOAuthPendingStates.get(state) : null;
-    if (!pending) {
+    const pending = unsealOAuthState(state);
+    if (!pending || (pending.platform !== 'youtube' && pending.platform !== 'drive')) {
       const { statusCode, html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 400,
         success: false,
@@ -843,7 +892,11 @@ export async function handleSocialDriveRoutes(ctx) {
       res.end(html);
       return true;
     }
-    googleOAuthPendingStates.delete(state);
+
+    const resolvedGoogleClientId =
+      pending.clientId === '__ENV__' ? String(process.env.GOOGLE_CLIENT_ID || '').trim() : String(pending.clientId || '').trim();
+    const resolvedGoogleClientSecret =
+      pending.clientSecret === '__ENV__' ? String(process.env.GOOGLE_CLIENT_SECRET || '').trim() : String(pending.clientSecret || '').trim();
 
     if (oauthError) {
       const { html, cspHeader } = renderOAuthCallbackHtml({
@@ -874,20 +927,20 @@ export async function handleSocialDriveRoutes(ctx) {
     try {
       const tokenParams = new URLSearchParams({
         code,
-        client_id: pending.clientId,
+        client_id: resolvedGoogleClientId,
         redirect_uri: pending.redirectUri,
         grant_type: 'authorization_code',
         code_verifier: pending.codeVerifier,
       });
-      if (pending.clientSecret) {
-        tokenParams.set('client_secret', pending.clientSecret);
+      if (resolvedGoogleClientSecret) {
+        tokenParams.set('client_secret', resolvedGoogleClientSecret);
       }
 
       const tokenRes = await safeOutboundFetch('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: tokenParams.toString(),
-        timeoutMs: 8000,
+        timeoutMs: 15000,
       });
       const tokenJson = await tokenRes.json().catch(() => ({}));
       if (!tokenRes.ok || !tokenJson?.access_token) {
@@ -946,8 +999,10 @@ export async function handleSocialDriveRoutes(ctx) {
         grantedScopes: verified.grantedScopes || [],
         expiresAt,
         hasRefreshToken: Boolean(refreshToken),
-        oauthClientId: pending.clientId,
-        ...(pending.clientSecret ? { encryptedClientSecret: encryptSecretAes256Gcm(pending.clientSecret) } : {}),
+        oauthClientId: resolvedGoogleClientId,
+        ...(resolvedGoogleClientSecret && pending.clientSecret !== '__ENV__'
+          ? { encryptedClientSecret: encryptSecretAes256Gcm(resolvedGoogleClientSecret) }
+          : {}),
         maskedToken: masked,
         encryptedOAuthToken: encryptSecretAes256Gcm(accessToken),
         ...(refreshToken ? { encryptedRefreshToken: encryptSecretAes256Gcm(refreshToken) } : {}),
@@ -1089,15 +1144,14 @@ export async function handleSocialDriveRoutes(ctx) {
       }
 
       pruneGoogleOAuthStates();
-      const state = crypto.randomBytes(24).toString('hex');
-      googleOAuthPendingStates.set(state, {
+      const isUsingServerCreds = Boolean(envAppId && envAppSecret);
+      const state = sealOAuthState({
         userCode: auth.userCode,
         platform: 'facebook',
-        appId: effectiveAppId,
-        appSecret: effectiveAppSecret,
+        appId: isUsingServerCreds ? '__ENV__' : effectiveAppId,
+        appSecret: isUsingServerCreds ? '__ENV__' : effectiveAppSecret,
         redirectUri,
         origin: reqOrigin,
-        createdAt: Date.now(),
       });
 
       const params = new URLSearchParams({
@@ -1134,9 +1188,8 @@ export async function handleSocialDriveRoutes(ctx) {
     const oauthError = String(parsed.searchParams.get('error') || '').trim();
     const errorDescription = String(parsed.searchParams.get('error_description') || parsed.searchParams.get('error_message') || '').trim();
 
-    pruneGoogleOAuthStates();
-    const pending = state ? googleOAuthPendingStates.get(state) : null;
-    if (!pending || pending.platform !== 'facebook') {
+    const pending = unsealOAuthState(state, 'facebook');
+    if (!pending) {
       const { statusCode, html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 400,
         success: false,
@@ -1147,7 +1200,11 @@ export async function handleSocialDriveRoutes(ctx) {
       res.end(html);
       return true;
     }
-    googleOAuthPendingStates.delete(state);
+
+    const resolvedFbAppId =
+      pending.appId === '__ENV__' ? String(process.env.META_APP_ID || '').trim() : String(pending.appId || '').trim();
+    const resolvedFbAppSecret =
+      pending.appSecret === '__ENV__' ? String(process.env.META_APP_SECRET || '').trim() : String(pending.appSecret || '').trim();
 
     if (oauthError || !code) {
       const { html, cspHeader } = renderOAuthCallbackHtml({
@@ -1166,14 +1223,14 @@ export async function handleSocialDriveRoutes(ctx) {
 
     try {
       const qs = new URLSearchParams({
-        client_id: pending.appId,
+        client_id: resolvedFbAppId,
         redirect_uri: pending.redirectUri,
-        client_secret: pending.appSecret,
+        client_secret: resolvedFbAppSecret,
         code,
       });
       const tokenRes = await safeOutboundFetch(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`, {
         method: 'GET',
-        timeoutMs: 8000,
+        timeoutMs: 15000,
       });
       const tokenJson = await tokenRes.json().catch(() => ({}));
       if (!tokenRes.ok || !tokenJson?.access_token) {
@@ -1194,8 +1251,8 @@ export async function handleSocialDriveRoutes(ctx) {
       let expiresIn = Number(tokenJson.expires_in || 3600);
       const longLived = await exchangeFacebookLongLivedToken({
         accessToken: userAccessToken,
-        appId: pending.appId,
-        appSecret: pending.appSecret,
+        appId: resolvedFbAppId,
+        appSecret: resolvedFbAppSecret,
       });
       if (longLived.ok && longLived.access_token) {
         userAccessToken = longLived.access_token;
@@ -1210,9 +1267,13 @@ export async function handleSocialDriveRoutes(ctx) {
       let warning = '';
 
       try {
+        const pagesQs = new URLSearchParams({
+          fields: 'id,name,access_token,fan_count,picture.type(large)',
+          access_token: userAccessToken,
+        });
         const pagesRes = await safeOutboundFetch(
-          `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,fan_count,picture{url}&access_token=${encodeURIComponent(userAccessToken)}`,
-          { method: 'GET', timeoutMs: 8000 }
+          `https://graph.facebook.com/v21.0/me/accounts?${pagesQs.toString()}`,
+          { method: 'GET', timeoutMs: 12000 }
         );
         const pagesJson = await pagesRes.json().catch(() => ({}));
         const firstPage = Array.isArray(pagesJson?.data) ? pagesJson.data[0] : null;
@@ -1228,15 +1289,19 @@ export async function handleSocialDriveRoutes(ctx) {
       }
 
       if (!pageId) {
+        const meQs = new URLSearchParams({
+          fields: 'id,name,picture.type(large)',
+          access_token: userAccessToken,
+        });
         const meRes = await safeOutboundFetch(
-          `https://graph.facebook.com/v21.0/me?fields=id,name,picture{url}&access_token=${encodeURIComponent(userAccessToken)}`,
-          { method: 'GET', timeoutMs: 8000 }
+          `https://graph.facebook.com/v21.0/me?${meQs.toString()}`,
+          { method: 'GET', timeoutMs: 12000 }
         );
         const meJson = await meRes.json().catch(() => ({}));
         pageId = String(meJson?.id || '');
         pageName = String(meJson?.name || 'Facebook Account');
         avatarUrl = String(meJson?.picture?.data?.url || '');
-        warning = 'Tài khoản Facebook đã xác thực nhưng chưa tìm thấy Fanpage quản trị. Vui lòng cấp quyền Fanpage (pages_show_list / pages_manage_posts) để đăng video lên Page.';
+        warning = 'Đã xác thực tài khoản Facebook (chế độ Đăng nhập tiêu chuẩn). Để đăng video trực tiếp lên Fanpage, có thể bật Business App Review hoặc dán Page Access Token tại Tab 2.';
       }
 
       const nowIso = new Date().toISOString();
@@ -1329,15 +1394,14 @@ export async function handleSocialDriveRoutes(ctx) {
       }
 
       pruneGoogleOAuthStates();
-      const state = crypto.randomBytes(24).toString('hex');
-      googleOAuthPendingStates.set(state, {
+      const isUsingServerCreds = Boolean(envClientKey && envClientSecret);
+      const state = sealOAuthState({
         userCode: auth.userCode,
         platform: 'tiktok',
-        clientKey: effectiveClientKey,
-        clientSecret: effectiveClientSecret,
+        clientKey: isUsingServerCreds ? '__ENV__' : effectiveClientKey,
+        clientSecret: isUsingServerCreds ? '__ENV__' : effectiveClientSecret,
         redirectUri,
         origin: reqOrigin,
-        createdAt: Date.now(),
       });
 
       const params = new URLSearchParams({
@@ -1374,9 +1438,8 @@ export async function handleSocialDriveRoutes(ctx) {
     const oauthError = String(parsed.searchParams.get('error') || '').trim();
     const errorDescription = String(parsed.searchParams.get('error_description') || '').trim();
 
-    pruneGoogleOAuthStates();
-    const pending = state ? googleOAuthPendingStates.get(state) : null;
-    if (!pending || pending.platform !== 'tiktok') {
+    const pending = unsealOAuthState(state, 'tiktok');
+    if (!pending) {
       const { statusCode, html, cspHeader } = renderOAuthCallbackHtml({
         statusCode: 400,
         success: false,
@@ -1387,7 +1450,11 @@ export async function handleSocialDriveRoutes(ctx) {
       res.end(html);
       return true;
     }
-    googleOAuthPendingStates.delete(state);
+
+    const resolvedTtClientKey =
+      pending.clientKey === '__ENV__' ? String(process.env.TIKTOK_CLIENT_KEY || '').trim() : String(pending.clientKey || '').trim();
+    const resolvedTtClientSecret =
+      pending.clientSecret === '__ENV__' ? String(process.env.TIKTOK_CLIENT_SECRET || '').trim() : String(pending.clientSecret || '').trim();
 
     if (oauthError || !code) {
       const { html, cspHeader } = renderOAuthCallbackHtml({
@@ -1406,8 +1473,8 @@ export async function handleSocialDriveRoutes(ctx) {
 
     try {
       const tokenParams = new URLSearchParams({
-        client_key: pending.clientKey,
-        client_secret: pending.clientSecret,
+        client_key: resolvedTtClientKey,
+        client_secret: resolvedTtClientSecret,
         code,
         grant_type: 'authorization_code',
         redirect_uri: pending.redirectUri,
@@ -1416,7 +1483,7 @@ export async function handleSocialDriveRoutes(ctx) {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: tokenParams.toString(),
-        timeoutMs: 8000,
+        timeoutMs: 15000,
       });
       const tokenJson = await tokenRes.json().catch(() => ({}));
       if (!tokenRes.ok || !tokenJson?.access_token) {
@@ -1479,8 +1546,10 @@ export async function handleSocialDriveRoutes(ctx) {
         grantedScopes: grantedScopes.length > 0 ? grantedScopes : TIKTOK_OAUTH_SCOPES,
         expiresAt: new Date(Date.now() + expiresSec * 1000).toISOString(),
         hasRefreshToken: Boolean(refreshToken),
-        oauthClientKey: pending.clientKey,
-        ...(pending.clientSecret ? { encryptedClientSecret: encryptSecretAes256Gcm(pending.clientSecret) } : {}),
+        oauthClientKey: resolvedTtClientKey,
+        ...(resolvedTtClientSecret && pending.clientSecret !== '__ENV__'
+          ? { encryptedClientSecret: encryptSecretAes256Gcm(resolvedTtClientSecret) }
+          : {}),
         maskedToken: masked,
         encryptedOAuthToken: encryptSecretAes256Gcm(accessToken),
         ...(refreshToken ? { encryptedRefreshToken: encryptSecretAes256Gcm(refreshToken) } : {}),

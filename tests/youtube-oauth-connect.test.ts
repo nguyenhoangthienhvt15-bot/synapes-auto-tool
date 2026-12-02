@@ -85,7 +85,7 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     expect(startRes.status).toBe(200);
     const startJson = await startRes.json();
     expect(startJson.success).toBe(true);
-    expect(startJson.state).toMatch(/^[a-f0-9]{48}$/);
+    expect(startJson.state).toMatch(/^st1\.[A-Za-z0-9_-]{40,}$/);
 
     const authUrl = new URL(startJson.authUrl);
     expect(authUrl.origin).toBe('https://accounts.google.com');
@@ -240,6 +240,21 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     expect(fbStartJson.success).toBe(true);
     expect(fbStartJson.authUrl).toContain('https://www.facebook.com/v21.0/dialog/oauth?');
     expect(fbStartJson.authUrl).toContain('public_profile');
+    expect(fbStartJson.state).toMatch(/^st1\./);
+
+    const ytStartCheck = await fetch(`http://127.0.0.1:${port}/api/oauth/google/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode: testUserCode,
+        platform: 'youtube',
+        clientId: '1234567890-testclient.apps.googleusercontent.com',
+      }),
+    });
+    expect(ytStartCheck.status).toBe(200);
+    const ytStartJson = await ytStartCheck.json();
+    expect(ytStartJson.authUrl).toContain('include_granted_scopes=false');
+    expect(ytStartJson.state).toMatch(/^st1\./);
 
     const fbCbInvalid = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/callback?state=invalid_fb_state`);
     expect(fbCbInvalid.status).toBe(400);
