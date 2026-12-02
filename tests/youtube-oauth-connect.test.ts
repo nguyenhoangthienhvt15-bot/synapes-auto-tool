@@ -272,4 +272,98 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     );
     expect(driveUiSrc).toContain("data.storageMode === 'google_drive_api_v3'");
   });
+
+  it('8. Strict per-user multi-tenant isolation: User A and User B connect independent social accounts with zero cross-leakage', async () => {
+    const userA = 'TEST_SOCIAL_USER_A';
+    const userB = 'TEST_SOCIAL_USER_B';
+    const hdrA = { 'Content-Type': 'application/json', Authorization: `Bearer ${issueServerAuthToken(userA)}` };
+    const hdrB = { 'Content-Type': 'application/json', Authorization: `Bearer ${issueServerAuthToken(userB)}` };
+
+    // Dùng vi.spyOn(globalThis, 'fetch') chỉ cho API mạng xã hội ngoài, giữ nguyên localhost test server
+    const { vi } = await import('vitest');
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) {
+        return realFetch(input, init);
+      }
+      if (url.includes('graph.facebook.com/v21.0/me') && url.includes('EAAUserAToken')) {
+        return new Response(JSON.stringify({ id: 'fb_page_user_a', name: 'Fanpage Của User A' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('graph.facebook.com/v21.0/me') && url.includes('EAAUserBToken')) {
+        return new Response(JSON.stringify({ id: 'fb_page_user_b', name: 'Fanpage Của User B' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      // User A kết nối Fanpage riêng của A
+      const connA = await realFetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: hdrA,
+        body: JSON.stringify({
+          userCode: userA,
+          platform: 'facebook',
+          oauthToken: 'EAAUserAToken1234567890abcdefghijklmnop',
+        }),
+      });
+      expect(connA.status).toBe(200);
+      const connAJson = await connA.json();
+      expect(connAJson.channelName).toBe('Fanpage Của User A');
+
+      // User B kiểm tra trạng thái -> PHẢI rỗng (không thấy Fanpage của User A)
+      const statusBEmpty = await realFetch(`http://127.0.0.1:${port}/api/channels/status`, { headers: hdrB });
+      expect(statusBEmpty.status).toBe(200);
+      const statusBEmptyJson = await statusBEmpty.json();
+      expect(statusBEmptyJson.channels?.facebook).toBeUndefined();
+
+      // User B cố tình gửi userCode của User A để ngắt kết nối -> BỊ CHẶN 403
+      const crossDisconnect = await realFetch(`http://127.0.0.1:${port}/api/channels/disconnect`, {
+        method: 'POST',
+        headers: hdrB,
+        body: JSON.stringify({ userCode: userA, platform: 'facebook' }),
+      });
+      expect(crossDisconnect.status).toBe(403);
+
+      // User B kết nối Fanpage riêng của B
+      const connB = await realFetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: hdrB,
+        body: JSON.stringify({
+          userCode: userB,
+          platform: 'facebook',
+          oauthToken: 'EAAUserBToken1234567890abcdefghijklmnop',
+        }),
+      });
+      expect(connB.status).toBe(200);
+
+      // Kiểm tra song song: User A chỉ thấy Fanpage A, User B chỉ thấy Fanpage B
+      const [stA, stB] = await Promise.all([
+        realFetch(`http://127.0.0.1:${port}/api/channels/status`, { headers: hdrA }).then((r) => r.json()),
+        realFetch(`http://127.0.0.1:${port}/api/channels/status`, { headers: hdrB }).then((r) => r.json()),
+      ]);
+      expect(stA.channels?.facebook?.channelId).toBe('fb_page_user_a');
+      expect(stA.channels?.facebook?.channelName).toBe('Fanpage Của User A');
+      expect(stB.channels?.facebook?.channelId).toBe('fb_page_user_b');
+      expect(stB.channels?.facebook?.channelName).toBe('Fanpage Của User B');
+    } finally {
+      spy.mockRestore();
+      await realFetch(`http://127.0.0.1:${port}/api/channels/disconnect`, {
+        method: 'POST',
+        headers: hdrA,
+        body: JSON.stringify({ userCode: userA, platform: 'facebook' }),
+      }).catch(() => {});
+      await realFetch(`http://127.0.0.1:${port}/api/channels/disconnect`, {
+        method: 'POST',
+        headers: hdrB,
+        body: JSON.stringify({ userCode: userB, platform: 'facebook' }),
+      }).catch(() => {});
+    }
+  });
 });

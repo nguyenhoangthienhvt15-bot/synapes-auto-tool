@@ -255,21 +255,27 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     return DEFAULT_CHANNELS;
   });
 
+  const activeUserCode = String(currentUser?.code || '').trim().toUpperCase();
   const [channelOverride, setChannelOverride] = useState<{
+    userCode: string;
     baseRef: ConnectedChannelAccount[] | undefined;
     list: ConnectedChannelAccount[];
   } | null>(null);
   const channels =
-    channelOverride && channelOverride.baseRef === propsChannels
+    channelOverride &&
+    channelOverride.userCode === activeUserCode &&
+    channelOverride.baseRef === propsChannels
       ? channelOverride.list
       : propsChannels && propsChannels.length > 0
         ? sanitizeDisconnectedChannels(propsChannels)
-        : storedChannelsFallback;
+        : activeUserCode
+          ? DEFAULT_CHANNELS
+          : storedChannelsFallback;
   const setChannels = useCallback(
     (next: ConnectedChannelAccount[]) => {
-      setChannelOverride({ baseRef: propsChannels, list: next });
+      setChannelOverride({ userCode: activeUserCode, baseRef: propsChannels, list: next });
     },
-    [propsChannels]
+    [activeUserCode, propsChannels]
   );
 
   const [filterOverride, setFilterOverride] = useState<{

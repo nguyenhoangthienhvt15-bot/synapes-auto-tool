@@ -539,6 +539,9 @@ export function App() {
         sessionStorage.removeItem(`synapes_auth_token_${currentUser.code.toUpperCase()}`);
       }
       sessionStorage.removeItem('synapes_auth_token');
+      localStorage.removeItem('synapes_drive_email');
+      localStorage.removeItem('synapes_drive_connected');
+      localStorage.removeItem('synapes_connected_social_channels');
     } catch {
       /* ignore */
     }

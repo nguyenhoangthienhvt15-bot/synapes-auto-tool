@@ -115,13 +115,17 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
       ? userOverride.email
       : propsDriveEmail !== undefined
         ? propsDriveEmail
-        : storedFallback.email;
+        : activeUserCode
+          ? ''
+          : storedFallback.email;
   const isConnected =
     userOverride?.connected !== undefined
       ? userOverride.connected
       : propsIsConnected !== undefined
         ? propsIsConnected
-        : storedFallback.connected;
+        : activeUserCode
+          ? false
+          : storedFallback.connected;
 
   const setDriveEmail = (emailVal: string) =>
     setLocalDriveState((prev) => ({
