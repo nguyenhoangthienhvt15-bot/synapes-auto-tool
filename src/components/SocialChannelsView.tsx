@@ -457,7 +457,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setLoginTab('oauth_popup');
     setFacebookScopeOverride(null);
     setTiktokScopeOverride(null);
-    setShowDevOverridePanel(platform === 'tiktok' && Boolean(providersConfig?.tiktok?.clientKeyWarning));
+    setShowDevOverridePanel(false);
     setInputMetaConfigId('');
     setBlockedAuthUrl(null);
     setOauthStatusHint(null);
@@ -487,8 +487,14 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       ? Boolean(providersConfig?.google?.serverConfigured ?? oauthConfig?.serverConfigured)
       : Boolean(providersConfig?.[providerKey]?.serverConfigured);
 
-    const clientIdClean = inputOAuthClientId.trim();
-    const clientSecretClean = inputOAuthClientSecret.trim();
+    const rawClientIdClean = inputOAuthClientId.trim();
+    const rawClientSecretClean = inputOAuthClientSecret.trim();
+    const isAutofilledUserCode =
+      Boolean(currentUser?.code) &&
+      rawClientIdClean.toUpperCase() === String(currentUser?.code || '').trim().toUpperCase();
+    const allowOverrideValues = !serverReady || showDevOverridePanel;
+    const clientIdClean = allowOverrideValues && !isAutofilledUserCode ? rawClientIdClean : '';
+    const clientSecretClean = allowOverrideValues && !isAutofilledUserCode ? rawClientSecretClean : '';
 
     if (!serverReady) {
       if (isGoogle && !clientIdClean) {
@@ -1511,6 +1517,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                                   </label>
                                   <input
                                     type="text"
+                                    name="meta_business_config_id"
+                                    autoComplete="off"
+                                    data-lpignore="true"
                                     placeholder="Ví dụ: 1234567890123456 (từ Facebook Login for Business → Configurations)"
                                     value={inputMetaConfigId}
                                     onChange={(e) => setInputMetaConfigId(e.target.value)}
@@ -1525,6 +1534,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                                   </label>
                                   <input
                                     type="text"
+                                    name="oauth_dev_override_client_key"
+                                    autoComplete="off"
+                                    data-lpignore="true"
                                     placeholder={isFacebook ? 'Để trống = dùng mặc định máy chủ' : 'sbawxxxxxxxxxxxxxx (16-18 ký tự)'}
                                     value={inputOAuthClientId}
                                     onChange={(e) => setInputOAuthClientId(e.target.value)}
@@ -1537,6 +1549,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                                   </label>
                                   <input
                                     type="password"
+                                    name="oauth_dev_override_client_secret"
+                                    autoComplete="new-password"
+                                    data-lpignore="true"
                                     placeholder="Nhập cùng Key khi ghi đè"
                                     value={inputOAuthClientSecret}
                                     onChange={(e) => setInputOAuthClientSecret(e.target.value)}
