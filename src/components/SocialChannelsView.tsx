@@ -195,8 +195,12 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [providersConfig, setProvidersConfig] = useState<{
     google: { serverConfigured: boolean; redirectUri: string };
     facebook: { serverConfigured: boolean; redirectUri: string; hasPagePublishScopes?: boolean; scopes?: string[] };
-    tiktok: { serverConfigured: boolean; redirectUri: string };
+    tiktok: { serverConfigured: boolean; redirectUri: string; hasVideoPublishScopes?: boolean; scopes?: string[] };
   } | null>(null);
+  const [facebookScopeOverride, setFacebookScopeOverride] = useState<'standard' | 'pages' | null>(null);
+  const [tiktokScopeOverride, setTiktokScopeOverride] = useState<'basic' | 'full' | null>(null);
+  const [blockedAuthUrl, setBlockedAuthUrl] = useState<string | null>(null);
+  const [oauthStatusHint, setOauthStatusHint] = useState<string | null>(null);
   const [inputLoginHint, setInputLoginHint] = useState('');
   const [inputOAuthClientId, setInputOAuthClientId] = useState('');
   const [inputOAuthClientSecret, setInputOAuthClientSecret] = useState('');
@@ -218,6 +222,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const onUpdateChannelsRef = useRef(onUpdateChannels);
   const onUpdateDriveRef = useRef(onUpdateDrive);
   const oauthPollTimerRef = useRef<number | null>(null);
+  const handledFlowIdsRef = useRef<Set<string>>(new Set());
+  const activeOAuthFlowRef = useRef<{ flowId: string; platform: string } | null>(null);
 
   useEffect(() => {
     channelsRef.current = channels;
@@ -232,14 +238,15 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setTimeout(() => setToastMessage(null), 4500);
   }, []);
 
-  const stopOAuthPoll = () => {
+  const stopOAuthPoll = useCallback(() => {
     if (oauthPollTimerRef.current !== null) {
       window.clearInterval(oauthPollTimerRef.current);
       oauthPollTimerRef.current = null;
     }
-  };
+    activeOAuthFlowRef.current = null;
+  }, []);
 
-  useEffect(() => () => stopOAuthPoll(), []);
+  useEffect(() => () => stopOAuthPoll(), [stopOAuthPoll]);
 
   // Tải cấu hình OAuth 2.0 đa nền tảng & đồng bộ trạng thái kênh xác thực thực trên máy chủ (atomic)
   useEffect(() => {
@@ -266,6 +273,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
             tiktok: {
               serverConfigured: Boolean(d.tiktok?.serverConfigured),
               redirectUri: String(d.tiktok?.redirectUri || `${originFallback}/api/oauth/tiktok/callback`),
+              hasVideoPublishScopes: Boolean(d.tiktok?.hasVideoPublishScopes ?? true),
+              scopes: Array.isArray(d.tiktok?.scopes) ? d.tiktok.scopes : [],
             },
           });
           return;
@@ -309,15 +318,32 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     };
   }, [currentUser?.isLoggedIn, currentUser?.code, setChannels]);
 
-  // Lắng nghe kết quả OAuth 2.0 callback từ popup Google / Facebook / TikTok
-  useEffect(() => {
-    const handleOAuthMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      const msg = event.data;
-      if (!msg || (msg.type !== 'SYNAPES_GOOGLE_OAUTH_RESULT' && msg.type !== 'SYNAPES_OAUTH_RESULT')) return;
+  const applyOAuthOutcome = useCallback(
+    (msg: {
+      type?: string;
+      success?: boolean;
+      platform?: string;
+      flowId?: string;
+      message?: string;
+      channel?: ServerChannelRecord | null;
+    }) => {
+      if (!msg || (msg.type !== 'SYNAPES_GOOGLE_OAUTH_RESULT' && msg.type !== 'SYNAPES_OAUTH_RESULT')) {
+        return;
+      }
+      const fId = String(msg.flowId || '').trim();
+      if (fId) {
+        if (handledFlowIdsRef.current.has(fId)) return;
+        handledFlowIdsRef.current.add(fId);
+        if (handledFlowIdsRef.current.size > 100) {
+          const oldest = handledFlowIdsRef.current.values().next().value;
+          if (oldest) handledFlowIdsRef.current.delete(oldest);
+        }
+      }
 
       stopOAuthPoll();
       setIsSubmittingLogin(false);
+      setOauthStatusHint(null);
+      setBlockedAuthUrl(null);
 
       if (msg.success && msg.channel) {
         const rec = msg.channel as ServerChannelRecord;
@@ -339,10 +365,53 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       } else {
         setAuthError(msg.message || 'Xác thực OAuth 2.0 thất bại.');
       }
+    },
+    [showToast, setChannels, stopOAuthPoll]
+  );
+
+  // Lắng nghe kết quả OAuth 2.0 callback đa kênh (postMessage + BroadcastChannel + localStorage storage event — miễn nhiễm COOP)
+  useEffect(() => {
+    const handleOAuthMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      applyOAuthOutcome(event.data);
     };
     window.addEventListener('message', handleOAuthMessage);
-    return () => window.removeEventListener('message', handleOAuthMessage);
-  }, [showToast, setChannels]);
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel === 'function') {
+        bc = new BroadcastChannel('synapes_oauth_channel');
+        bc.onmessage = (ev) => applyOAuthOutcome(ev.data);
+      }
+    } catch {
+      bc = null;
+    }
+
+    const handleStorageBridge = (event: StorageEvent) => {
+      if (event.key !== 'synapes_oauth_bridge' || !event.newValue) return;
+      try {
+        const parsed = JSON.parse(event.newValue);
+        if (parsed?.payload) {
+          applyOAuthOutcome(parsed.payload);
+        }
+      } catch {
+        // ignore malformed storage bridge
+      }
+    };
+    window.addEventListener('storage', handleStorageBridge);
+
+    return () => {
+      window.removeEventListener('message', handleOAuthMessage);
+      window.removeEventListener('storage', handleStorageBridge);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [applyOAuthOutcome]);
 
   const handleCopyText = async (key: 'redirect' | 'scopes', text: string) => {
     try {
@@ -366,6 +435,10 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
     setLoginModalPlatform(platform);
     setLoginTab('oauth_popup');
+    setFacebookScopeOverride(null);
+    setTiktokScopeOverride(null);
+    setBlockedAuthUrl(null);
+    setOauthStatusHint(null);
     setInputLoginHint(gmailHint);
     setInputOAuthClientId('');
     setInputOAuthClientSecret('');
@@ -378,7 +451,12 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setIsSubmittingLogin(false);
   };
 
-  const handleStartOAuthPopup = async () => {
+  const effectiveFacebookScopeMode: 'standard' | 'pages' =
+    facebookScopeOverride ?? (providersConfig?.facebook?.hasPagePublishScopes ? 'pages' : 'standard');
+  const effectiveTiktokScopeMode: 'basic' | 'full' =
+    tiktokScopeOverride ?? (providersConfig?.tiktok?.hasVideoPublishScopes === false ? 'basic' : 'full');
+
+  const handleStartOAuthPopup = async (overrideScopeMode?: string) => {
     if (!loginModalPlatform || isSubmittingLogin) return;
     const plat = loginModalPlatform;
     const isGoogle = plat === 'youtube' || plat === 'drive';
@@ -412,18 +490,39 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     }
 
     setAuthError(null);
+    setBlockedAuthUrl(null);
+    setOauthStatusHint('Đang khởi tạo phiên OAuth 2.0...');
     setIsSubmittingLogin(true);
     const popup = window.open(
       'about:blank',
       `synapes_${providerKey}_oauth`,
       'width=560,height=720,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
     );
+    if (popup && !popup.closed) {
+      try {
+        popup.document.write(
+          '<!doctype html><html><body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#3f3f46;background:#fafafa"><div style="text-align:center"><div style="font-weight:600;font-size:14px">Đang kết nối cổng đăng nhập OAuth 2.0...</div><div style="font-size:12px;color:#71717a;margin-top:6px">Vui lòng chờ trong giây lát</div></div></body></html>'
+        );
+        popup.document.close();
+      } catch {
+        // ignore cross-origin write restrictions
+      }
+    }
 
     const startEndpoint = isGoogle
       ? '/api/oauth/google/start'
       : plat === 'facebook'
         ? '/api/oauth/facebook/start'
         : '/api/oauth/tiktok/start';
+
+    const fbScopeToSend =
+      plat === 'facebook' && (overrideScopeMode === 'standard' || overrideScopeMode === 'pages')
+        ? overrideScopeMode
+        : effectiveFacebookScopeMode;
+    const ttScopeToSend =
+      plat === 'tiktok' && (overrideScopeMode === 'basic' || overrideScopeMode === 'full')
+        ? overrideScopeMode
+        : effectiveTiktokScopeMode;
 
     const payloadBody = isGoogle
       ? {
@@ -438,11 +537,13 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
             userCode: currentUser?.code || '',
             appId: clientIdClean,
             appSecret: clientSecretClean,
+            scopeMode: fbScopeToSend,
           }
         : {
             userCode: currentUser?.code || '',
             clientKey: clientIdClean,
             clientSecret: clientSecretClean,
+            scopeMode: ttScopeToSend,
           };
 
     try {
@@ -459,6 +560,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       if (!resp.ok || !data?.success || !data?.authUrl) {
         if (popup && !popup.closed) popup.close();
         setIsSubmittingLogin(false);
+        setOauthStatusHint(null);
         if (resp.status === 401 || resp.status === 403) {
           setAuthError(
             'Phiên đăng nhập tài khoản Studio đã hết hạn hoặc máy chủ vừa cập nhật. Vui lòng đăng xuất và đăng nhập lại tài khoản Studio của bạn rồi thử lại.'
@@ -477,79 +579,117 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         activePopup = window.open(data.authUrl, `synapes_${providerKey}_oauth`, 'width=560,height=720');
         if (!activePopup) {
           setIsSubmittingLogin(false);
-          setAuthError('Trình duyệt đã chặn cửa sổ popup OAuth. Vui lòng cho phép popup cho trang web này rồi bấm thử lại.');
+          setOauthStatusHint(null);
+          setBlockedAuthUrl(String(data.authUrl));
+          setAuthError(
+            'Trình duyệt đã chặn cửa sổ popup OAuth. Vui lòng bấm liên kết "Mở trang đăng nhập ngay" bên dưới hoặc cho phép popup.'
+          );
           return;
         }
       }
 
       stopOAuthPoll();
       const startedAt = Date.now();
+      const flowId = String(data.flowId || '').trim();
+      activeOAuthFlowRef.current = { flowId, platform: plat };
+      setOauthStatusHint(
+        `Đang chờ bạn xác nhận đăng nhập trên ${providerKey === 'facebook' ? 'Facebook' : providerKey === 'tiktok' ? 'TikTok' : 'Google'}...`
+      );
       const activeCodeForSync = currentUser?.code || '';
       const prevChan = channelsRef.current.find((c) => c.platform === plat);
       const prevStatus = prevChan?.status || 'disconnected';
       const prevTokenHint = prevChan?.tokenExpiry || '';
-      const prevConnectedAt = prevChan?.connectedAt || '';
+      let pollInFlight = false;
 
+      // KHÔNG hủy polling khi activePopup.closed === true vì COOP (same-origin) của Facebook/TikTok
+      // làm browser tách browsing context và báo popup.closed === true ngay khi vừa mở trang đăng nhập!
       oauthPollTimerRef.current = window.setInterval(() => {
-        if ((activePopup && activePopup.closed) || Date.now() - startedAt > 180000) {
+        if (Date.now() - startedAt > 180000) {
           stopOAuthPoll();
           setIsSubmittingLogin(false);
-          if (activeCodeForSync) {
-            void fetchLiveChannelsAndDriveForUser(activeCodeForSync, channelsRef.current, DEFAULT_CHANNELS)
-              .then((liveRes) => {
-                const rec = liveRes.serverChannelsMap[plat];
-                if (!rec) {
-                  setAuthError(
-                    'Cửa sổ xác thực OAuth đã đóng trước khi hoàn tất liên kết. Vui lòng thử lại hoặc kiểm tra quyền đã cấp.'
-                  );
-                  return;
-                }
-                if (rec.status === 'disconnected') {
-                  setAuthError(
-                    'Cửa sổ xác thực OAuth đã đóng trước khi hoàn tất liên kết. Vui lòng thử lại hoặc kiểm tra quyền đã cấp.'
-                  );
-                  return;
-                }
-                if (rec.status === 'reauth_needed') {
-                  setChannels(liveRes.channels);
-                  onUpdateChannelsRef.current?.(liveRes.channels, true);
-                  setAuthError('OAuth Token của kênh này đã hết hạn hoặc bị từ chối. Vui lòng cấp quyền lại.');
-                  return;
-                }
-                const nextChan = liveRes.channels.find((c) => c.platform === plat);
-                const changedSinceStart =
-                  prevStatus !== 'connected' ||
-                  (nextChan?.tokenExpiry && nextChan.tokenExpiry !== prevTokenHint) ||
-                  (nextChan?.connectedAt && nextChan.connectedAt !== prevConnectedAt);
-
-                if (rec.status === 'connected' && changedSinceStart) {
-                  setChannels(liveRes.channels);
-                  onUpdateChannelsRef.current?.(liveRes.channels, true);
-                  if (plat === 'drive') {
-                    try {
-                      if (rec.emailOrId) localStorage.setItem('synapes_drive_email', rec.emailOrId);
-                      localStorage.setItem('synapes_drive_connected', 'true');
-                    } catch {
-                      // ignore storage error
-                    }
-                    onUpdateDriveRef.current?.(rec.emailOrId || '', true, true);
-                  }
-                  setLoginModalPlatform(null);
-                  setAuthError(null);
-                  showToast(`Đã liên kết ${rec.channelName || plat.toUpperCase()} thành công!`);
-                } else {
-                  setAuthError(
-                    'Quá trình xác thực OAuth chưa ghi nhận thay đổi mới. Nếu bạn vừa hủy cửa sổ đăng nhập, hãy bấm lại để thử.'
-                  );
-                }
-              })
-              .catch(() => {});
-          }
+          setOauthStatusHint(null);
+          setAuthError('Hết thời gian chờ xác thực OAuth (3 phút). Vui lòng bấm thử lại.');
+          return;
         }
-      }, 700);
+
+        try {
+          if (activePopup && activePopup.closed) {
+            setOauthStatusHint(
+              'Đang đồng bộ kết quả từ cổng đăng nhập... Nếu bạn đã hủy cửa sổ đăng nhập, bấm "Hủy chờ" để thử lại.'
+            );
+          }
+        } catch {
+          // ignore COOP cross-origin property access
+        }
+
+        if (pollInFlight || !activeCodeForSync) return;
+        pollInFlight = true;
+
+        const checkFlowPromise = flowId
+          ? fetch(`/api/oauth/flow-status?flowId=${encodeURIComponent(flowId)}`, {
+              credentials: 'include',
+              headers: getAuthHeaders(activeCodeForSync),
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+
+        void checkFlowPromise
+          .then(async (flowData) => {
+            if (!activeOAuthFlowRef.current || activeOAuthFlowRef.current.flowId !== flowId) return;
+            if (flowData?.success && flowData.status === 'success' && flowData.channel) {
+              applyOAuthOutcome({
+                type: isGoogle ? 'SYNAPES_GOOGLE_OAUTH_RESULT' : 'SYNAPES_OAUTH_RESULT',
+                success: true,
+                platform: plat,
+                flowId,
+                message: flowData.message,
+                channel: flowData.channel,
+              });
+              return;
+            }
+            if (flowData?.success && flowData.status === 'error') {
+              applyOAuthOutcome({
+                type: isGoogle ? 'SYNAPES_GOOGLE_OAUTH_RESULT' : 'SYNAPES_OAUTH_RESULT',
+                success: false,
+                platform: plat,
+                flowId,
+                message: flowData.message || 'Xác thực OAuth 2.0 thất bại.',
+              });
+              return;
+            }
+            // Fallback khi server restart làm mất map in-memory flowId nhưng registry file/PG đã lưu kết nối mới
+            if (flowData?.status === 'unknown' || !flowId) {
+              const liveRes = await fetchLiveChannelsAndDriveForUser(
+                activeCodeForSync,
+                channelsRef.current,
+                DEFAULT_CHANNELS
+              );
+              const rec = liveRes.serverChannelsMap[plat];
+              const nextChan = liveRes.channels.find((c) => c.platform === plat);
+              const changedSinceStart =
+                rec?.status === 'connected' &&
+                (prevStatus !== 'connected' || (nextChan?.tokenExpiry && nextChan.tokenExpiry !== prevTokenHint));
+              if (changedSinceStart && rec) {
+                applyOAuthOutcome({
+                  type: isGoogle ? 'SYNAPES_GOOGLE_OAUTH_RESULT' : 'SYNAPES_OAUTH_RESULT',
+                  success: true,
+                  platform: plat,
+                  flowId,
+                  message: `Đã liên kết ${rec.channelName || plat.toUpperCase()} thành công!`,
+                  channel: rec,
+                });
+              }
+            }
+          })
+          .finally(() => {
+            pollInFlight = false;
+          });
+      }, 1500);
     } catch (err) {
       if (popup && !popup.closed) popup.close();
       setIsSubmittingLogin(false);
+      setOauthStatusHint(null);
       setAuthError('Lỗi kết nối máy chủ khi tạo OAuth URL: ' + String((err as Error)?.message || err));
     }
   };
@@ -1207,9 +1347,61 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
               </div>
 
               {authError && (
-                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] flex items-start gap-2">
-                  <AlertCircle className="w-3.5 h-3.5 text-red-600 flex-shrink-0 mt-0.5" />
-                  <span>{authError}</span>
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 text-red-600 flex-shrink-0 mt-0.5" />
+                    <span>{authError}</span>
+                  </div>
+                  {(isFacebook || isTikTok) &&
+                    /scope|permission|invalid_scope|10008|pages_|video\./i.test(authError) && (
+                      <div className="pl-5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isFacebook) {
+                              setFacebookScopeOverride('standard');
+                              void handleStartOAuthPopup('standard');
+                            } else {
+                              setTiktokScopeOverride('basic');
+                              void handleStartOAuthPopup('basic');
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded bg-red-700 text-white text-[10px] font-semibold hover:bg-red-800 cursor-pointer"
+                        >
+                          Thử lại với chế độ Đăng nhập cơ bản ({isFacebook ? 'public_profile' : 'user.info.basic'})
+                        </button>
+                      </div>
+                    )}
+                  {blockedAuthUrl && (
+                    <div className="pl-5">
+                      <a
+                        href={blockedAuthUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-900 text-white text-[10px] font-semibold"
+                      >
+                        <span>Mở trang đăng nhập ngay</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {oauthStatusHint && isSubmittingLogin && (
+                <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-900 text-[11px] flex items-center justify-between gap-2">
+                  <span>{oauthStatusHint}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopOAuthPoll();
+                      setIsSubmittingLogin(false);
+                      setOauthStatusHint(null);
+                    }}
+                    className="px-2 py-0.5 rounded bg-blue-900 text-white text-[10px] font-semibold flex-shrink-0 cursor-pointer"
+                  >
+                    Hủy chờ
+                  </button>
                 </div>
               )}
 
@@ -1233,11 +1425,27 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
                   {providerServerConfigured ? (
                     <div className="space-y-2">
-                      <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] flex items-start gap-2">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
-                        <span>
-                          Máy chủ đã cấu hình sẵn <strong>{providerDisplayName} OAuth 2.0</strong>. Nhấn nút bên dưới để mở trang đăng nhập chính thức và tự động đồng bộ kênh + gia hạn Token an toàn.
-                        </span>
+                      <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] space-y-2">
+                        <div className="flex items-start gap-2">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
+                          <span>
+                            Máy chủ đã cấu hình sẵn <strong>{providerDisplayName} OAuth 2.0</strong>. Nhấn nút bên dưới để mở trang đăng nhập chính thức và tự động đồng bộ kênh + gia hạn Token an toàn.
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 bg-white/80 border border-emerald-200 rounded px-2 py-1">
+                          <span className="text-[10px] text-emerald-800 font-semibold flex-shrink-0">Redirect URI:</span>
+                          <code className="text-[10px] font-mono text-zinc-800 truncate flex-1 select-all">
+                            {effectiveRedirectUri}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText('redirect', effectiveRedirectUri)}
+                            className="px-1.5 py-0.5 rounded bg-zinc-900 text-white text-[10px] inline-flex items-center gap-1 flex-shrink-0 cursor-pointer"
+                          >
+                            <Copy className="w-2.5 h-2.5" />
+                            <span>{copiedKey === 'redirect' ? 'Đã chép' : 'Copy'}</span>
+                          </button>
+                        </div>
                       </div>
                       {isFacebook && !providersConfig?.facebook?.hasPagePublishScopes && (
                         <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] flex items-start gap-2">
@@ -1371,6 +1579,48 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     </div>
                   )}
 
+                  {(isFacebook || isTikTok) && (
+                    <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/10 space-y-1.5 text-[11px]">
+                      <div className="font-semibold text-zinc-800">
+                        Chế độ phạm vi quyền ({isFacebook ? 'Meta Scopes' : 'TikTok Scopes'}):
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            isFacebook ? setFacebookScopeOverride('standard') : setTiktokScopeOverride('basic')
+                          }
+                          className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
+                            (isFacebook ? effectiveFacebookScopeMode === 'standard' : effectiveTiktokScopeMode === 'basic')
+                              ? 'bg-zinc-900 text-white border-zinc-900'
+                              : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                          }`}
+                        >
+                          <div className="font-semibold">Đăng nhập cơ bản</div>
+                          <div className="text-[10px] opacity-80 font-mono">
+                            {isFacebook ? 'public_profile' : 'user.info.basic'}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            isFacebook ? setFacebookScopeOverride('pages') : setTiktokScopeOverride('full')
+                          }
+                          className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
+                            (isFacebook ? effectiveFacebookScopeMode === 'pages' : effectiveTiktokScopeMode === 'full')
+                              ? 'bg-zinc-900 text-white border-zinc-900'
+                              : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                          }`}
+                        >
+                          <div className="font-semibold">Đầy đủ Đăng Video</div>
+                          <div className="text-[10px] opacity-80 font-mono">
+                            {isFacebook ? 'pages_show_list, pages_manage_posts' : 'user.info.basic, video.upload, video.publish'}
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/5 text-zinc-600 text-[11px] flex items-start gap-2">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0 mt-0.5" />
                     <span>
@@ -1399,6 +1649,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                       type="button"
                       onClick={() => {
                         stopOAuthPoll();
+                        setIsSubmittingLogin(false);
+                        setOauthStatusHint(null);
                         setLoginModalPlatform(null);
                       }}
                       className="btn-secondary"
@@ -1408,7 +1660,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     <button
                       type="button"
                       data-testid="google-oauth-start-btn"
-                      onClick={handleStartOAuthPopup}
+                      onClick={() => void handleStartOAuthPopup()}
                       disabled={isSubmittingLogin}
                       className="btn-primary disabled:opacity-60 inline-flex items-center gap-1.5"
                     >

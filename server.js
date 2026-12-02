@@ -357,6 +357,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), usb=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
 
   // Kiểm tra danh sách đen IP (Anti-DevTools & Threat Enforcer)
   // Ngoại lệ duy nhất: Cho phép gọi /api/security/unlock khi SYNAPES_MASTER_KEY được cấu hình trên máy chủ

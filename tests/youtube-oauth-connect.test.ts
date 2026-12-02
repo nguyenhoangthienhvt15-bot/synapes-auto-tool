@@ -213,7 +213,12 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
       path.resolve(process.cwd(), 'src', 'components', 'SocialChannelsView.tsx'),
       'utf8'
     );
-    expect(uiSrc).toContain("if (rec.status === 'disconnected')");
+    const profileServiceSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'services', 'userProfileService.ts'),
+      'utf8'
+    );
+    expect(profileServiceSrc).toContain("if (rec.status === 'disconnected')");
+    expect(uiSrc).toContain('mergeServerChannelRecord');
     expect(uiSrc).toContain("setActiveFilter('drive')");
   });
 

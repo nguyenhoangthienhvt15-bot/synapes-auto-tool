@@ -211,7 +211,8 @@ async function resolveAndPinHost(rawUrl, options = {}) {
     }
   }
 
-  const pinnedAddress = addresses[0];
+  // Prefer IPv4 when both IPv4 and IPv6 records exist so IPv4-only containers never fail with ENETUNREACH
+  const pinnedAddress = addresses.find((addr) => net.isIP(addr) === 4) || addresses[0];
   return {
     parsed,
     pinnedAddress,
@@ -227,6 +228,9 @@ function sendPinnedHttpRequest(urlObj, pinnedAddress, family, { method, headers,
     const reqHeaders = { ...(headers || {}) };
     if (!reqHeaders.Host && !reqHeaders.host) {
       reqHeaders.Host = urlObj.host;
+    }
+    if (!reqHeaders['User-Agent'] && !reqHeaders['user-agent']) {
+      reqHeaders['User-Agent'] = 'SYNAPES-Studio/1.0 (+https://synapes-auto-tool-web-service.onrender.com)';
     }
 
     let bodyBuf = null;
@@ -378,11 +382,27 @@ export async function safeOutboundFetch(rawUrl, options = {}) {
         bodyBuffer: Buffer.from(ab),
       };
     } else {
+      let transportHeaders = currentHeaders;
+      let transportBody = currentBody;
+      if (
+        typeof FormData !== 'undefined' &&
+        transportBody instanceof FormData &&
+        currentMethod !== 'GET' &&
+        currentMethod !== 'HEAD'
+      ) {
+        const tmpRes = new Response(transportBody);
+        const mpContentType = tmpRes.headers.get('content-type');
+        transportBody = Buffer.from(await tmpRes.arrayBuffer());
+        transportHeaders = { ...currentHeaders };
+        if (mpContentType && !transportHeaders['Content-Type'] && !transportHeaders['content-type']) {
+          transportHeaders['Content-Type'] = mpContentType;
+        }
+      }
       const transport = options.requestFn || sendPinnedHttpRequest;
       rawRes = await transport(parsed, pinnedAddress, family, {
         method: currentMethod,
-        headers: currentHeaders,
-        body: currentBody,
+        headers: transportHeaders,
+        body: transportBody,
         timeoutMs,
         maxBytes,
         signal: options.signal,

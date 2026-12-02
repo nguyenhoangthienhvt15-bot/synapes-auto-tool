@@ -1,0 +1,452 @@
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  handleStudioApiRequest,
+  issueServerAuthToken,
+} from '../server/studioBackendEngine.mjs';
+import { safeOutboundFetch } from '../server/safeHttpClient.mjs';
+
+describe('TikTok & Facebook OAuth Resilience + Anti-Regression Guardrails', () => {
+  let server: http.Server;
+  let port = 0;
+  const userCode = 'TEST_OAUTH_RESILIENCE';
+  let authHeader: Record<string, string>;
+
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      handleStudioApiRequest(req, res).catch((err) => {
+        res.statusCode = 500;
+        res.end(String(err));
+      });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        port = typeof addr === 'object' && addr ? addr.port : 0;
+        resolve();
+      });
+    });
+    authHeader = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${issueServerAuthToken(userCode)}`,
+    };
+  });
+
+  afterAll(async () => {
+    for (const pf of ['facebook', 'tiktok']) {
+      await fetch(`http://127.0.0.1:${port}/api/channels/disconnect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ userCode, platform: pf }),
+      }).catch(() => {});
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('1. Compact OAuth state stays under 400 chars for TikTok & Facebook and survives stateless sealing', async () => {
+    const fbStart = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+      method: 'POST',
+      headers: {
+        ...authHeader,
+        Origin: 'https://synapes-auto-tool-web-service.onrender.com',
+      },
+      body: JSON.stringify({
+        userCode,
+        appId: '1234567890123456',
+        appSecret: 'meta_secret_1234567890',
+        scopeMode: 'standard',
+      }),
+    });
+    expect(fbStart.status).toBe(200);
+    const fbJson = await fbStart.json();
+    expect(fbJson.success).toBe(true);
+    expect(fbJson.flowId).toMatch(/^[a-f0-9]{32}$/);
+    expect(fbJson.state).toMatch(/^st1\./);
+    expect(fbJson.state.length).toBeLessThanOrEqual(400);
+    expect(fbJson.scopes).toEqual(['public_profile']);
+
+    const ttStartBasic = await fetch(`http://127.0.0.1:${port}/api/oauth/tiktok/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode,
+        clientKey: 'aw_tiktok_key_test_1',
+        clientSecret: 'tt_secret_test_123456',
+        scopeMode: 'basic',
+      }),
+    });
+    expect(ttStartBasic.status).toBe(200);
+    const ttJson = await ttStartBasic.json();
+    expect(ttJson.success).toBe(true);
+    expect(ttJson.flowId).toMatch(/^[a-f0-9]{32}$/);
+    expect(ttJson.state.length).toBeLessThanOrEqual(400);
+    expect(ttJson.scopes).toEqual(['user.info.basic']);
+    const ttAuthUrl = new URL(ttJson.authUrl);
+    expect(ttAuthUrl.searchParams.get('client_key')).toBe('aw_tiktok_key_test_1');
+    expect(ttAuthUrl.searchParams.get('scope')).toBe('user.info.basic');
+
+    // Initial flow-status must be pending for owning user and 403 for another user
+    const flowRes = await fetch(
+      `http://127.0.0.1:${port}/api/oauth/flow-status?flowId=${encodeURIComponent(ttJson.flowId)}`,
+      { headers: authHeader }
+    );
+    expect(flowRes.status).toBe(200);
+    const flowJson = await flowRes.json();
+    expect(flowJson.status).toBe('pending');
+
+    const crossFlowRes = await fetch(
+      `http://127.0.0.1:${port}/api/oauth/flow-status?flowId=${encodeURIComponent(ttJson.flowId)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${issueServerAuthToken('OTHER_USER_FLOW_TEST')}`,
+        },
+      }
+    );
+    expect(crossFlowRes.status).toBe(403);
+  });
+
+  it('2. Full Facebook OAuth callback handles Fanpage sync, /me fallback validation, COOP headers & flow-status', async () => {
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) {
+        return realFetch(input, init);
+      }
+      if (url.includes('graph.facebook.com/v21.0/oauth/access_token') && url.includes('code=fb_code_page_ok')) {
+        return new Response(JSON.stringify({ access_token: 'EAA_short_user_tok_123456789012345', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('graph.facebook.com/v21.0/oauth/access_token') && url.includes('fb_exchange_token=')) {
+        return new Response(JSON.stringify({ access_token: 'EAA_long_user_tok_123456789012345', expires_in: 5184000 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/permissions')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { permission: 'public_profile', status: 'granted' },
+              { permission: 'pages_show_list', status: 'granted' },
+              { permission: 'pages_manage_posts', status: 'granted' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: '9988776655',
+                name: 'Synapes Official Fanpage',
+                access_token: 'EAA_page_tok_9988776655_abcdefghij',
+                fan_count: 15400,
+                picture: { data: { url: 'https://cdn.example.com/fb-avatar.jpg' } },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: { message: 'Unexpected test fetch', code: 400 } }), { status: 400 });
+    });
+
+    try {
+      const startRes = await realFetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          appId: '1234567890123456',
+          appSecret: 'meta_secret_value_12345',
+          scopeMode: 'pages',
+        }),
+      });
+      const startJson = await startRes.json();
+      expect(startRes.status).toBe(200);
+      expect(startJson.authUrl).toContain('pages_manage_posts');
+
+      const cbRes = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/facebook/callback?state=${encodeURIComponent(startJson.state)}&code=fb_code_page_ok`
+      );
+      expect(cbRes.status).toBe(200);
+      expect(cbRes.headers.get('cross-origin-opener-policy')).toBe('same-origin-allow-popups');
+      const cbHtml = await cbRes.text();
+      expect(cbHtml).toContain("BroadcastChannel('synapes_oauth_channel')");
+      expect(cbHtml).toContain('synapes_oauth_bridge');
+      expect(cbHtml).toContain('Synapes Official Fanpage');
+
+      // flow-status must now report success with sanitized channel payload
+      const flowRes = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/flow-status?flowId=${encodeURIComponent(startJson.flowId)}`,
+        { headers: authHeader }
+      );
+      expect(flowRes.status).toBe(200);
+      const flowJson = await flowRes.json();
+      expect(flowJson.status).toBe('success');
+      expect(flowJson.channel?.channelId).toBe('9988776655');
+      expect(flowJson.channel?.isPageToken).toBe(true);
+      expect(JSON.stringify(flowJson)).not.toContain('EAA_page_tok_9988776655');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('3. TikTok OAuth callback handles data-wrapped tokens, error objects (no [object Object]), and flow-status errors', async () => {
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) {
+        return realFetch(input, init);
+      }
+      if (url.includes('open.tiktokapis.com/v2/oauth/token/')) {
+        const bodyStr = String(init?.body || '');
+        if (bodyStr.includes('code=tt_bad_code')) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 'invalid_grant', message: 'Authorization code expired', log_id: 'tt_log_999' },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              access_token: 'act.tiktok_valid_token_1234567890abcdef',
+              refresh_token: 'rft.tiktok_refresh_token_1234567890',
+              expires_in: 86400,
+              open_id: 'tt_open_id_777',
+              scope: 'user.info.basic,video.upload,video.publish',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open.tiktokapis.com/v2/user/info/')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              user: {
+                open_id: 'tt_open_id_777',
+                display_name: 'Synapes Creator',
+                avatar_url: 'https://cdn.example.com/tt-avatar.jpg',
+              },
+            },
+            error: { code: 'ok', message: '' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      // Case A: Failed token exchange surfaces real error message (not [object Object]) in both HTML & flow-status
+      const errStart = await realFetch(`http://127.0.0.1:${port}/api/oauth/tiktok/start`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          clientKey: 'aw_tiktok_key_test_1',
+          clientSecret: 'tt_secret_test_123456',
+        }),
+      });
+      const errStartJson = await errStart.json();
+      const errCb = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/tiktok/callback?state=${encodeURIComponent(errStartJson.state)}&code=tt_bad_code`
+      );
+      expect(errCb.status).toBe(400);
+      const errHtml = await errCb.text();
+      expect(errHtml).not.toContain('[object Object]');
+      expect(errHtml).toContain('Authorization code expired');
+      expect(errHtml).toContain('tt_log_999');
+
+      const errFlowRes = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/flow-status?flowId=${encodeURIComponent(errStartJson.flowId)}`,
+        { headers: authHeader }
+      );
+      const errFlowJson = await errFlowRes.json();
+      expect(errFlowJson.status).toBe('error');
+      expect(errFlowJson.message).toContain('Authorization code expired');
+
+      // Case B: Successful TikTok OAuth callback
+      const okStart = await realFetch(`http://127.0.0.1:${port}/api/oauth/tiktok/start`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          clientKey: 'aw_tiktok_key_test_1',
+          clientSecret: 'tt_secret_test_123456',
+        }),
+      });
+      const okStartJson = await okStart.json();
+      const okCb = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/tiktok/callback?state=${encodeURIComponent(okStartJson.state)}&code=tt_good_code`
+      );
+      expect(okCb.status).toBe(200);
+      const okFlowRes = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/flow-status?flowId=${encodeURIComponent(okStartJson.flowId)}`,
+        { headers: authHeader }
+      );
+      const okFlowJson = await okFlowRes.json();
+      expect(okFlowJson.status).toBe('success');
+      expect(okFlowJson.channel?.channelId).toBe('tt_open_id_777');
+      expect(okFlowJson.channel?.channelName).toBe('Synapes Creator');
+      expect(okFlowJson.channel?.hasRefreshToken).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('4. safeOutboundFetch prefers IPv4 over IPv6 when both DNS records are returned (prevents ENETUNREACH)', async () => {
+    let pinnedIpUsed = '';
+    const res = await safeOutboundFetch('https://oauth-ipv4-check.example/test', {
+      lookupFn: async () => [
+        { address: '2606:4700:4700::1111', family: 6 },
+        { address: '93.184.216.34', family: 4 },
+      ],
+      requestFn: async (_parsed, pinnedAddress, family) => {
+        pinnedIpUsed = `${pinnedAddress}:${family}`;
+        return {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/json' },
+          bodyBuffer: Buffer.from('{"ok":true}'),
+        };
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(pinnedIpUsed).toBe('93.184.216.34:4');
+  });
+
+  it('5. Frontend SocialChannelsView enforces COOP-resilient bridges & never aborts early on activePopup.closed', () => {
+    const uiSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'SocialChannelsView.tsx'),
+      'utf8'
+    );
+    expect(uiSrc).toContain("new BroadcastChannel('synapes_oauth_channel')");
+    expect(uiSrc).toContain('/api/oauth/flow-status?flowId=');
+    expect(uiSrc).toContain("window.addEventListener('storage'");
+    expect(uiSrc).not.toMatch(/if\s*\(\s*\(activePopup\s*&&\s*activePopup\.closed\)/);
+  });
+
+  it('6. Facebook OAuth supports Business Login config_id & retries /me/accounts without fan_count when pages_read_engagement is absent', async () => {
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) {
+        return realFetch(input, init);
+      }
+      if (url.includes('graph.facebook.com/v21.0/oauth/access_token') && url.includes('code=fb_code_min_fields')) {
+        return new Response(JSON.stringify({ access_token: 'EAA_short_min_tok_123456789012345', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('graph.facebook.com/v21.0/oauth/access_token') && url.includes('fb_exchange_token=')) {
+        return new Response(JSON.stringify({ access_token: 'EAA_long_min_tok_123456789012345', expires_in: 5184000 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/permissions')) {
+        return new Response(
+          JSON.stringify({ data: [{ permission: 'pages_show_list', status: 'granted' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/accounts') && url.includes('fan_count')) {
+        return new Response(
+          JSON.stringify({ error: { message: '(#100) Missing pages_read_engagement for fan_count', code: 100 } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/accounts') && !url.includes('fan_count')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: '5544332211',
+                name: 'Synapes Minimal Fanpage',
+                access_token: 'EAA_min_page_tok_5544332211_abcdef',
+                picture: { data: { url: 'https://cdn.example.com/min-fb.jpg' } },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const startRes = await realFetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          appId: '1234567890123456',
+          appSecret: 'meta_secret_value_12345',
+          scopeMode: 'pages',
+          configId: '987654321098765',
+        }),
+      });
+      const startJson = await startRes.json();
+      expect(startRes.status).toBe(200);
+      const authParsed = new URL(startJson.authUrl);
+      expect(authParsed.searchParams.get('config_id')).toBe('987654321098765');
+      expect(authParsed.searchParams.get('override_default_response_type')).toBe('true');
+
+      const cbRes = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/facebook/callback?state=${encodeURIComponent(startJson.state)}&code=fb_code_min_fields`
+      );
+      expect(cbRes.status).toBe(200);
+      const flowRes = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/flow-status?flowId=${encodeURIComponent(startJson.flowId)}`,
+        { headers: authHeader }
+      );
+      const flowJson = await flowRes.json();
+      expect(flowJson.status).toBe('success');
+      expect(flowJson.channel?.channelId).toBe('5544332211');
+      expect(flowJson.channel?.channelName).toBe('Synapes Minimal Fanpage');
+      expect(flowJson.channel?.isPageToken).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('7. safeOutboundFetch serializes FormData into real multipart/form-data Buffer instead of [object FormData]', async () => {
+    const form = new FormData();
+    form.append('title', 'Synapes Reel Test');
+    form.append('source', new Blob([Buffer.from('FAKE_MP4_PAYLOAD')], { type: 'video/mp4' }), 'reel.mp4');
+
+    let capturedContentType = '';
+    let capturedBodyText = '';
+    const res = await safeOutboundFetch('https://graph-video.facebook.com/v21.0/me/videos', {
+      method: 'POST',
+      body: form,
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      requestFn: async (_parsed, _ip, _family, reqOpts) => {
+        capturedContentType = String(reqOpts.headers?.['Content-Type'] || reqOpts.headers?.['content-type'] || '');
+        capturedBodyText = Buffer.isBuffer(reqOpts.body) ? reqOpts.body.toString('utf8') : String(reqOpts.body || '');
+        return {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/json' },
+          bodyBuffer: Buffer.from('{"id":"fb_mp_1"}'),
+        };
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(capturedContentType).toMatch(/^multipart\/form-data; boundary=/i);
+    expect(capturedBodyText).not.toContain('[object FormData]');
+    expect(capturedBodyText).toContain('Synapes Reel Test');
+    expect(capturedBodyText).toContain('FAKE_MP4_PAYLOAD');
+  });
+});

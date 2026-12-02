@@ -469,6 +469,71 @@ for (const guardedPath of [gasPath, contractPdfGenPath, registerModalPath]) {
 }
 
 // -----------------------------------------------------------------------------
+// 14. KIỂM ĐỊNH OAUTH ĐA NỀN TẢNG (TIKTOK / FACEBOOK / GOOGLE), CHỐNG COOP & STATE BLOAT
+// -----------------------------------------------------------------------------
+console.log('\n--- [NHÓM 14] KIỂM ĐỊNH OAUTH ĐA NỀN TẢNG, CHỐNG LỖI COOP & STATE BLOAT ---');
+const socialRoutesPath = path.join(ROOT, 'server', 'routes', 'socialDriveRoutes.mjs');
+const socialViewPath = path.join(ROOT, 'src', 'components', 'SocialChannelsView.tsx');
+const safeHttpPath = path.join(ROOT, 'server', 'safeHttpClient.mjs');
+const oauthServerJsPath = path.join(ROOT, 'server.js');
+
+if (fs.existsSync(socialRoutesPath)) {
+  const srContent = fs.readFileSync(socialRoutesPath, 'utf8');
+  assert(
+    srContent.includes("BroadcastChannel('synapes_oauth_channel')") &&
+      srContent.includes('/api/oauth/flow-status') &&
+      srContent.includes('same-origin-allow-popups'),
+    'socialDriveRoutes.mjs tích hợp cầu nối BroadcastChannel + flow-status + COOP same-origin-allow-popups'
+  );
+  assert(
+    srContent.includes('extractTikTokErrorMessage') &&
+      srContent.includes('extractTikTokTokenPayload') &&
+      srContent.includes('process.env.TIKTOK_OAUTH_SCOPES'),
+    'socialDriveRoutes.mjs xử lý chuẩn lỗi/payload TikTok v2 (không [object Object]) & hỗ trợ TIKTOK_OAUTH_SCOPES'
+  );
+  assert(
+    srContent.includes('extractMetaErrorMessage') &&
+      srContent.includes('/v21.0/me/permissions') &&
+      srContent.includes('if (!meRes.ok || !meJson?.id)'),
+    'socialDriveRoutes.mjs kiểm tra lỗi Meta /me, đồng bộ permissions thật và trích xuất lỗi Graph API rõ ràng'
+  );
+  assert(
+    srContent.includes('oauthStateAesKey') && srContent.includes('Buffer.concat([iv, tag, ct]).toString(\'base64url\')'),
+    'socialDriveRoutes.mjs nén OAuth state nhị phân AES-256-GCM tránh vượt giới hạn độ dài TikTok/Meta'
+  );
+}
+
+if (fs.existsSync(socialViewPath)) {
+  const svContent = fs.readFileSync(socialViewPath, 'utf8');
+  assert(
+    svContent.includes("new BroadcastChannel('synapes_oauth_channel')") &&
+      svContent.includes('/api/oauth/flow-status?flowId=') &&
+      svContent.includes("window.addEventListener('storage'"),
+    'SocialChannelsView.tsx lắng nghe đa kênh (postMessage + BroadcastChannel + storage + flow-status) miễn nhiễm COOP'
+  );
+  assert(
+    !/if\s*\(\s*\(activePopup\s*&&\s*activePopup\.closed\)/.test(svContent),
+    'SocialChannelsView.tsx không tự hủy polling sớm khi COOP làm activePopup.closed === true'
+  );
+}
+
+if (fs.existsSync(safeHttpPath)) {
+  const shContent = fs.readFileSync(safeHttpPath, 'utf8');
+  assert(
+    shContent.includes('net.isIP(addr) === 4'),
+    'safeHttpClient.mjs ưu tiên IPv4 khi DNS trả về cả IPv6 và IPv4 để tránh ENETUNREACH'
+  );
+}
+
+if (fs.existsSync(oauthServerJsPath)) {
+  const sjContent = fs.readFileSync(oauthServerJsPath, 'utf8');
+  assert(
+    sjContent.includes("Cross-Origin-Opener-Policy', 'same-origin-allow-popups'"),
+    'server.js cấu hình header Cross-Origin-Opener-Policy: same-origin-allow-popups cho popup OAuth'
+  );
+}
+
+// -----------------------------------------------------------------------------
 // KẾT LUẬN TOÀN BỘ BÀI TEST
 // -----------------------------------------------------------------------------
 console.log('\n============================================================');
