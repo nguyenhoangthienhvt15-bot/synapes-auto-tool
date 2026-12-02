@@ -284,6 +284,33 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     expect(ttCbInvalid.status).toBe(400);
     expect(ttCbInvalid.headers.get('content-security-policy') || '').toContain("script-src 'nonce-");
 
+    // Explicit Meta Business config_id must be honored even when scopeMode is 'standard'
+    const fbBizStartRes = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode: testUserCode,
+        appId: '123456789012345',
+        appSecret: 'meta_secret_test_value_1234',
+        configId: '9988776655443322',
+        scopeMode: 'standard',
+      }),
+    });
+    expect(fbBizStartRes.status).toBe(200);
+    const fbBizStartJson = await fbBizStartRes.json();
+    expect(fbBizStartJson.authUrl).toContain('config_id=9988776655443322');
+    expect(fbBizStartJson.authUrl).toContain('override_default_response_type=true');
+    expect(fbBizStartJson.authUrl).not.toContain('scope=');
+
+    // TikTok error_type + err_msg callback handling with valid state
+    const ttErrCbRes = await fetch(
+      `http://127.0.0.1:${port}/api/oauth/tiktok/callback?state=${encodeURIComponent(ttStartJson.state)}&error_type=invalid_scope&err_msg=Content+Posting+API+not+enabled`
+    );
+    expect(ttErrCbRes.status).toBe(400);
+    const ttErrHtml = await ttErrCbRes.text();
+    expect(ttErrHtml).toContain('invalid_scope');
+    expect(ttErrHtml).toContain('Content Posting API not enabled');
+
     const fs = await import('node:fs');
     const path = await import('node:path');
     const driveUiSrc = fs.readFileSync(

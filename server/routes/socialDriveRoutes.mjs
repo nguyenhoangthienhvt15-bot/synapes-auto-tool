@@ -858,6 +858,7 @@ export async function handleSocialDriveRoutes(ctx) {
       encryptedOAuthToken,
       encryptedRefreshToken,
       encryptedClientSecret: _encryptedClientSecret,
+      encryptedManagedPageTokens: _encryptedManagedPageTokens,
       ...safe
     } = rec;
     return {
@@ -1464,8 +1465,9 @@ export async function handleSocialDriveRoutes(ctx) {
         origin: browserOrigin,
       });
 
-      const metaConfigId = String(body.configId || process.env.META_LOGIN_CONFIG_ID || '').trim();
-      const useBusinessConfig = Boolean(metaConfigId) && scopeMode !== 'standard';
+      const explicitBodyConfigId = String(body.configId || '').trim();
+      const metaConfigId = explicitBodyConfigId || String(process.env.META_LOGIN_CONFIG_ID || '').trim();
+      const useBusinessConfig = Boolean(explicitBodyConfigId) || (Boolean(metaConfigId) && scopeMode !== 'standard');
       const params = new URLSearchParams({
         client_id: effectiveAppId,
         redirect_uri: redirectUri,
@@ -1612,6 +1614,8 @@ export async function handleSocialDriveRoutes(ctx) {
       let warning = '';
       let isPageToken = false;
       let pagesLookupError = '';
+      let managedPages = [];
+      const encryptedManagedPageTokens = {};
 
       try {
         const fetchManagedPages = async (fieldsExpr) => {
@@ -1641,8 +1645,19 @@ export async function handleSocialDriveRoutes(ctx) {
           }
         }
         const pagesList = Array.isArray(pagesJson?.data) ? pagesJson.data : [];
-        const firstPage = pagesList.find((p) => p?.id && p?.access_token) || null;
-        if (firstPage) {
+        const validPages = pagesList.filter((p) => p?.id && p?.access_token);
+        if (validPages.length > 0) {
+          managedPages = validPages.slice(0, 25).map((p) => {
+            const pId = String(p.id);
+            encryptedManagedPageTokens[pId] = encryptSecretAes256Gcm(String(p.access_token));
+            return {
+              id: pId,
+              name: String(p.name || `Facebook Page ${pId}`),
+              avatarUrl: String(p?.picture?.data?.url || ''),
+              fanCount: Number(p.fan_count || 0),
+            };
+          });
+          const firstPage = validPages[0];
           pageId = String(firstPage.id);
           pageName = String(firstPage.name || `Facebook Page ${pageId}`);
           finalAccessToken = String(firstPage.access_token);
@@ -1693,8 +1708,14 @@ export async function handleSocialDriveRoutes(ctx) {
         avatarUrl,
         channelId: pageId,
         isPageToken,
+        ...(managedPages.length > 0 ? { managedPages, encryptedManagedPageTokens } : {}),
         warning,
-        grantedScopes: actualGrantedScopes.length > 0 ? actualGrantedScopes : FACEBOOK_OAUTH_SCOPES,
+        grantedScopes:
+          actualGrantedScopes.length > 0
+            ? actualGrantedScopes
+            : isPageToken
+              ? FACEBOOK_PAGE_PUBLISH_SCOPES
+              : FACEBOOK_STANDARD_SCOPES,
         expiresAt,
         hasRefreshToken: Boolean(longLived.ok),
         maskedToken: masked,
@@ -1894,8 +1915,17 @@ export async function handleSocialDriveRoutes(ctx) {
     const parsed = new URL(rawUrl, 'http://localhost');
     const state = String(parsed.searchParams.get('state') || '').trim();
     const code = String(parsed.searchParams.get('code') || '').trim();
-    const oauthError = String(parsed.searchParams.get('error') || parsed.searchParams.get('err_code') || '').trim();
-    const errorDescription = String(parsed.searchParams.get('error_description') || '').trim();
+    const oauthError = String(
+      parsed.searchParams.get('error') ||
+        parsed.searchParams.get('error_type') ||
+        parsed.searchParams.get('err_code') ||
+        ''
+    ).trim();
+    const errorDescription = String(
+      parsed.searchParams.get('error_description') ||
+        parsed.searchParams.get('err_msg') ||
+        ''
+    ).trim();
 
     const pending = unsealOAuthState(state, 'tiktok');
     if (!pending) {
@@ -2221,6 +2251,86 @@ export async function handleSocialDriveRoutes(ctx) {
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ success: false, error: 'Lỗi xác thực kênh: ' + String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/channels/facebook/select-page' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+      const requestedPageId = String(body.pageId || '').trim().replace(/[^a-zA-Z0-9_]/g, '');
+      if (!requestedPageId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Thiếu pageId cần chuyển đổi.' }));
+        return true;
+      }
+
+      let updatedPublic = null;
+      let notFoundReason = '';
+      await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+        const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+        const fbRec = registry[userCode]?.facebook;
+        if (!fbRec) {
+          notFoundReason = 'Chưa kết nối tài khoản Facebook.';
+          return;
+        }
+        const pages = Array.isArray(fbRec.managedPages) ? fbRec.managedPages : [];
+        const targetMeta = pages.find((p) => p && String(p.id) === requestedPageId);
+        const encTok = fbRec.encryptedManagedPageTokens?.[requestedPageId];
+        if (!targetMeta || !encTok) {
+          notFoundReason = 'Không tìm thấy Fanpage hoặc Page Access Token đã lưu cho pageId này.';
+          return;
+        }
+        const plainTok = decryptSecretAes256Gcm(encTok);
+        if (!plainTok) {
+          notFoundReason = 'Không giải mã được Page Access Token của Fanpage đã chọn.';
+          return;
+        }
+        const masked = plainTok.length > 10 ? `${plainTok.slice(0, 6)}...${plainTok.slice(-4)}` : '****';
+        registry[userCode].facebook = {
+          ...fbRec,
+          channelId: targetMeta.id,
+          channelName: targetMeta.name || `Facebook Page ${targetMeta.id}`,
+          handleOrUrl: `https://www.facebook.com/${targetMeta.id}`,
+          emailOrId: targetMeta.id,
+          avatarUrl: targetMeta.avatarUrl || fbRec.avatarUrl || '',
+          isPageToken: true,
+          warning: '',
+          encryptedOAuthToken: encTok,
+          maskedToken: masked,
+          tokenLength: plainTok.length,
+          status: 'connected',
+          stats: {
+            ...(fbRec.stats || {}),
+            subscriberCount: Number(targetMeta.fanCount || 0),
+          },
+        };
+        writeJsonRegistry(CHANNELS_REGISTRY_FILE, registry);
+        updatedPublic = serializePublicChannelRecord(registry[userCode].facebook);
+      });
+
+      if (!updatedPublic) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: notFoundReason || 'Không tìm thấy Fanpage.' }));
+        return true;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          channel: updatedPublic,
+          message: `Đã chuyển Fanpage xuất bản sang "${updatedPublic.channelName}".`,
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
       return true;
     }
   }
@@ -2961,14 +3071,28 @@ export async function handleSocialDriveRoutes(ctx) {
         res.end(JSON.stringify({ success: false, code: 'FACEBOOK_OAUTH_REQUIRED', error: 'Chưa kết nối Meta/Facebook Page Access Token hợp lệ.' }));
         return true;
       }
-      const accessToken = decryptSecretAes256Gcm(fbRec.encryptedOAuthToken);
+      const requestedPageId = String(body.pageId || '').trim().replace(/[^a-zA-Z0-9_]/g, '');
+      const targetPageId = requestedPageId || String(fbRec.channelId || 'me').trim().replace(/[^a-zA-Z0-9_]/g, '') || 'me';
+      const pageSpecificEncToken = requestedPageId ? fbRec.encryptedManagedPageTokens?.[requestedPageId] : '';
+      const hasEffectivePageToken = Boolean(pageSpecificEncToken) || fbRec.isPageToken !== false;
+      if (!hasEffectivePageToken) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'FACEBOOK_PAGE_TOKEN_REQUIRED',
+            error:
+              'Tài khoản Facebook hiện chỉ mới đăng nhập ở chế độ cơ bản (public_profile), chưa có Page Access Token. Vui lòng vào Trung Tâm Kênh → Facebook → chọn chế độ "Đầy đủ Đăng Video" (hoặc dán Page Access Token tại Tab 2) để đăng video lên Fanpage.',
+          })
+        );
+        return true;
+      }
+      const accessToken = decryptSecretAes256Gcm(pageSpecificEncToken || fbRec.encryptedOAuthToken);
       if (!accessToken) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: false, error: 'Không thể giải mã Facebook Access Token trên máy chủ.' }));
         return true;
       }
-
-      const targetPageId = String(body.pageId || fbRec.channelId || 'me').trim().replace(/[^a-zA-Z0-9_]/g, '') || 'me';
       const rawPublishAt = String(body.publishAt || '').trim();
       let scheduledUnix = 0;
       if (rawPublishAt) {
@@ -3095,7 +3219,12 @@ export async function handleSocialDriveRoutes(ctx) {
         return true;
       }
 
-      const callTikTokInit = async (tok) =>
+      const requestedMode = String(body.publishMode || 'direct').trim().toLowerCase() === 'inbox' ? 'inbox' : 'direct';
+      const allowedPrivacy = new Set(['SELF_ONLY', 'PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR']);
+      const rawPrivacy = String(body.privacyLevel || 'SELF_ONLY').trim().toUpperCase();
+      let effectivePrivacy = allowedPrivacy.has(rawPrivacy) ? rawPrivacy : 'SELF_ONLY';
+
+      const callTikTokDirectInit = async (tok, privacy) =>
         safeOutboundFetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
           method: 'POST',
           headers: {
@@ -3105,7 +3234,7 @@ export async function handleSocialDriveRoutes(ctx) {
           body: JSON.stringify({
             post_info: {
               title,
-              privacy_level: String(body.privacyLevel || 'SELF_ONLY'),
+              privacy_level: privacy,
               disable_duet: false,
               disable_comment: false,
               disable_stitch: false,
@@ -3120,8 +3249,31 @@ export async function handleSocialDriveRoutes(ctx) {
           timeoutMs: 25000,
         });
 
+      const callTikTokInboxInit = async (tok) =>
+        safeOutboundFetch('https://open.tiktokapis.com/v2/post/publish/inbox/video/init/', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          body: JSON.stringify({
+            source_info: {
+              source: 'FILE_UPLOAD',
+              video_size: videoBuffer.length,
+              chunk_size: videoBuffer.length,
+              total_chunk_count: 1,
+            },
+          }),
+          timeoutMs: 25000,
+        });
+
+      const callTikTokInit = async (tok, mode = requestedMode, privacy = effectivePrivacy) =>
+        mode === 'inbox' ? callTikTokInboxInit(tok) : callTikTokDirectInit(tok, privacy);
+
       // Bước 1: Khởi tạo phiên upload FILE_UPLOAD với TikTok Content Posting API v2 (tự refresh nếu 401 và có refresh_token)
-      let initRes = await callTikTokInit(accessToken);
+      let activePublishMode = requestedMode;
+      let fallbackNotice = '';
+      let initRes = await callTikTokInit(accessToken, activePublishMode, effectivePrivacy);
       const effectivePubTtKey = String(process.env.TIKTOK_CLIENT_KEY || ttRec.oauthClientKey || '').trim();
       const effectivePubTtSecret = String(
         process.env.TIKTOK_CLIENT_SECRET ||
@@ -3149,15 +3301,52 @@ export async function handleSocialDriveRoutes(ctx) {
               writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshReg);
             }
           });
-          initRes = await callTikTokInit(accessToken);
+          initRes = await callTikTokInit(accessToken, activePublishMode, effectivePrivacy);
         }
       }
 
-      const initData = await initRes.json().catch(() => ({}));
+      let initData = await initRes.json().catch(() => ({}));
+      let initErrCode = String(initData?.error?.code || '').trim().toLowerCase();
+
+      // Tự động xử lý ứng dụng TikTok Sandbox / chưa qua Audit:
+      // 1) Nếu yêu cầu PUBLIC nhưng app chưa audit -> thử lại Direct Post ở chế độ SELF_ONLY
+      if (
+        activePublishMode === 'direct' &&
+        effectivePrivacy !== 'SELF_ONLY' &&
+        initErrCode === 'unaudited_client_can_only_post_to_private_accounts'
+      ) {
+        effectivePrivacy = 'SELF_ONLY';
+        initRes = await callTikTokDirectInit(accessToken, 'SELF_ONLY');
+        initData = await initRes.json().catch(() => ({}));
+        initErrCode = String(initData?.error?.code || '').trim().toLowerCase();
+        fallbackNotice = 'Ứng dụng TikTok đang ở chế độ Sandbox/chưa duyệt Public nên video được chuyển sang chế độ Riêng tư (SELF_ONLY).';
+      }
+
+      // 2) Nếu Direct Post thiếu quyền video.publish hoặc bị chặn bởi giới hạn Sandbox -> tự động chuyển sang TikTok Inbox/Draft (chỉ cần video.upload)
+      const uploadUrlCheck = String(initData?.data?.upload_url || '').trim();
+      if (
+        activePublishMode === 'direct' &&
+        (!initRes.ok || !uploadUrlCheck) &&
+        (initErrCode === 'scope_not_authorized' ||
+          initErrCode === 'unaudited_client_can_only_post_to_private_accounts' ||
+          initErrCode === 'access_denied')
+      ) {
+        const inboxRes = await callTikTokInboxInit(accessToken);
+        const inboxData = await inboxRes.json().catch(() => ({}));
+        if (inboxRes.ok && inboxData?.data?.upload_url && inboxData?.data?.publish_id) {
+          initRes = inboxRes;
+          initData = inboxData;
+          activePublishMode = 'inbox';
+          fallbackNotice =
+            'Đã tự động chuyển sang luồng TikTok Inbox/Bản nháp (video.upload). Hãy mở ứng dụng TikTok → Hộp thư thông báo để hoàn tất đăng video.';
+        }
+      }
+
       const uploadUrl = String(initData?.data?.upload_url || '').trim();
       const publishId = String(initData?.data?.publish_id || '').trim();
-      if (!initRes.ok || !uploadUrl || !publishId) {
-        if (initRes.status === 401) {
+      const finalErrCode = String(initData?.error?.code || '').trim().toLowerCase();
+      if (!initRes.ok || (finalErrCode && finalErrCode !== 'ok') || !uploadUrl || !publishId) {
+        if (initRes.status === 401 || finalErrCode === 'access_token_invalid') {
           await withFileLock(CHANNELS_REGISTRY_FILE, () => {
             const freshReg = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
             if (freshReg[userCode]?.tiktok) {
@@ -3181,7 +3370,7 @@ export async function handleSocialDriveRoutes(ctx) {
           JSON.stringify({
             success: false,
             code: 'TIKTOK_INIT_FAILED',
-            error: String(initData?.error?.message || `TikTok Upload Init thất bại (HTTP ${initRes.status})`),
+            error: extractTikTokErrorMessage(initData, initRes.status),
           })
         );
         return true;
@@ -3210,7 +3399,10 @@ export async function handleSocialDriveRoutes(ctx) {
           success: true,
           platform: 'tiktok',
           publishId,
-          status: 'uploaded_to_tiktok',
+          publishMode: activePublishMode,
+          privacyLevel: activePublishMode === 'direct' ? effectivePrivacy : 'INBOX_DRAFT',
+          status: activePublishMode === 'inbox' ? 'sent_to_tiktok_inbox' : 'uploaded_to_tiktok',
+          ...(fallbackNotice ? { notice: fallbackNotice } : {}),
           handleOrUrl: ttRec.handleOrUrl || '',
           publishedAt: new Date().toISOString(),
         })
@@ -3220,6 +3412,68 @@ export async function handleSocialDriveRoutes(ctx) {
       const msg = String(err?.message || err);
       res.writeHead(msg.includes('Payload Too Large') ? 413 : 500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ success: false, error: msg }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/channels/tiktok/publish-status' && req.method === 'POST') {
+    try {
+      const body = (await readJsonBody(req)) || {};
+      const requestedUserCode = String(body.userCode || '').trim().toUpperCase();
+      const auth = requireUserAuth(req, res, requestedUserCode, rawUrl);
+      if (!auth) return true;
+      const userCode = auth.userCode;
+      const publishId = String(body.publishId || '').trim();
+      if (!publishId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Thiếu publishId để kiểm tra trạng thái đăng TikTok.' }));
+        return true;
+      }
+      const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+      const ttRec = registry[userCode]?.tiktok;
+      if (!ttRec || !ttRec.encryptedOAuthToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Chưa kết nối tài khoản TikTok.' }));
+        return true;
+      }
+      const accessToken = decryptSecretAes256Gcm(ttRec.encryptedOAuthToken);
+      if (!accessToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Không giải mã được TikTok Access Token.' }));
+        return true;
+      }
+      const stRes = await safeOutboundFetch('https://open.tiktokapis.com/v2/post/publish/status/fetch/', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: JSON.stringify({ publish_id: publishId }),
+        timeoutMs: 15000,
+      });
+      const stData = await stRes.json().catch(() => ({}));
+      const errCode = String(stData?.error?.code || '').trim().toLowerCase();
+      if (!stRes.ok || (errCode && errCode !== 'ok')) {
+        res.writeHead(stRes.status >= 400 ? stRes.status : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: extractTikTokErrorMessage(stData, stRes.status) }));
+        return true;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          publishId,
+          status: String(stData?.data?.status || 'UNKNOWN'),
+          failReason: String(stData?.data?.fail_reason || ''),
+          publicPostIds: Array.isArray(stData?.data?.publicaly_available_post_id)
+            ? stData.data.publicaly_available_post_id
+            : [],
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
       return true;
     }
   }

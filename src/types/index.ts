@@ -319,6 +319,14 @@ export interface ConnectedChannelAccount {
   connectedAt: string;
   verificationMode?: string;
   hasRefreshToken?: boolean;
+  isPageToken?: boolean;
+  warning?: string;
+  managedPages?: Array<{
+    id: string;
+    name: string;
+    avatarUrl?: string;
+    fanCount?: number;
+  }>;
   stats: {
     metricLabel: string;
     metricValue: string;

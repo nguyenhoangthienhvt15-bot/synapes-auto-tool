@@ -232,6 +232,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isTestingUpload, setIsTestingUpload] = useState<string | null>(null);
+  const [isSwitchingFbPage, setIsSwitchingFbPage] = useState(false);
   const [avatarBrokenIds, setAvatarBrokenIds] = useState<Record<string, boolean>>({});
 
   const channelsRef = useRef<ConnectedChannelAccount[]>(channels);
@@ -474,7 +475,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   };
 
   const effectiveFacebookScopeMode: 'standard' | 'pages' =
-    facebookScopeOverride ?? (providersConfig?.facebook?.hasBusinessConfigId ? 'pages' : 'standard');
+    facebookScopeOverride ??
+    (providersConfig?.facebook?.hasBusinessConfigId || inputMetaConfigId.trim() ? 'pages' : 'standard');
   const effectiveTiktokScopeMode: 'basic' | 'full' =
     tiktokScopeOverride ?? (providersConfig?.tiktok?.hasVideoPublishScopes === false ? 'basic' : 'full');
 
@@ -867,6 +869,38 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     showToast(`Đã ngắt kết nối tài khoản ${name}.`);
   };
 
+  const handleSelectFacebookPage = async (pageId: string) => {
+    if (!pageId || isSwitchingFbPage || !currentUser?.code) return;
+    setIsSwitchingFbPage(true);
+    try {
+      const resp = await fetch('/api/channels/facebook/select-page', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders(currentUser.code),
+        },
+        body: JSON.stringify({
+          userCode: currentUser.code,
+          pageId,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.success && data?.channel) {
+        const updated = mergeServerChannelRecord(channelsRef.current, data.channel as ServerChannelRecord, DEFAULT_CHANNELS);
+        setChannels(updated);
+        onUpdateChannelsRef.current?.(updated);
+        showToast(data.message || `Đã chuyển Fanpage xuất bản sang "${data.channel.channelName}".`);
+      } else {
+        showToast(`⚠️ ${data?.error || 'Không thể chuyển Fanpage xuất bản.'}`);
+      }
+    } catch {
+      showToast('⚠️ Lỗi kết nối máy chủ khi chuyển Fanpage Facebook.');
+    } finally {
+      setIsSwitchingFbPage(false);
+    }
+  };
+
   const handleTestUpload = async (channel: ConnectedChannelAccount) => {
     setIsTestingUpload(channel.id);
     try {
@@ -1132,6 +1166,47 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     {isConnected || needsReauth ? chan.tokenExpiry : `Quyền API: ${chan.apiScope}`}
                   </div>
                 </div>
+
+                {/* Bộ chọn Fanpage Facebook khi tài khoản quản lý nhiều Trang */}
+                {chan.platform === 'facebook' && isConnected && Array.isArray(chan.managedPages) && chan.managedPages.length > 1 && (
+                  <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200/80 space-y-1">
+                    <label className="text-[10px] font-semibold text-blue-900 block">
+                      Chọn Fanpage xuất bản ({chan.managedPages.length} Trang đã đồng bộ):
+                    </label>
+                    <select
+                      aria-label="Chọn Fanpage Facebook xuất bản"
+                      value={chan.channelId || ''}
+                      disabled={isSwitchingFbPage}
+                      onChange={(e) => void handleSelectFacebookPage(e.target.value)}
+                      className="w-full bg-white border border-blue-200 rounded-md px-2 py-1 text-[11px] text-zinc-900 font-medium focus:outline-none focus:border-blue-600"
+                    >
+                      {chan.managedPages.map((pg) => (
+                        <option key={pg.id} value={pg.id}>
+                          {pg.name} (ID: {pg.id})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {/* Gợi ý nâng cấp Page Access Token khi Facebook chỉ đang ở chế độ Đăng nhập cơ bản */}
+                {chan.platform === 'facebook' && isConnected && chan.isPageToken === false && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[10px] flex items-center justify-between gap-2">
+                    <span className="leading-snug">
+                      Đang kết nối ở chế độ <strong>cơ bản</strong> (chưa có Page Token để tải video lên Fanpage).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleOpenLoginModal('facebook');
+                        setFacebookScopeOverride('pages');
+                      }}
+                      className="px-2 py-1 rounded bg-amber-700 text-white font-semibold flex-shrink-0 hover:bg-amber-800 cursor-pointer"
+                    >
+                      Cấp quyền Fanpage
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Các nút thao tác đăng nhập & quản lý */}
@@ -1481,6 +1556,14 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                           <AlertCircle className="w-3.5 h-3.5 text-red-600 flex-shrink-0 mt-0.5" />
                           <span>
                             <strong>Cảnh báo cấu hình máy chủ:</strong> {providersConfig.tiktok.clientKeyWarning} Hãy cập nhật đúng <strong>Client Key</strong> trên Render Environment hoặc nhập <strong>Sandbox Client Key (sbaw...)</strong> tại mục <em>Tùy chọn Nhà phát triển</em> bên dưới để đăng nhập ngay.
+                          </span>
+                        </div>
+                      )}
+                      {isTikTok && providersConfig?.tiktok?.isSandboxKey && !providersConfig?.tiktok?.clientKeyWarning && (
+                        <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-950 text-[11px] flex items-start gap-2">
+                          <ShieldCheck className="w-3.5 h-3.5 text-blue-600 flex-shrink-0 mt-0.5" />
+                          <span>
+                            <strong>TikTok Sandbox Mode đang hoạt động:</strong> Đảm bảo tài khoản TikTok của bạn đã được thêm vào danh sách <em>Target Users</em> trong TikTok Developer Sandbox. Khi đăng video, hệ thống tự động hỗ trợ chuyển sang <strong>TikTok Inbox/Bản nháp</strong> nếu ứng dụng chưa duyệt Public.
                           </span>
                         </div>
                       )}

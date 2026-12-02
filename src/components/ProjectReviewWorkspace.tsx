@@ -425,7 +425,9 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                 ytUploadNotes.push(
                   pf === 'facebook'
                     ? `Facebook đã tải video lên thành công (${urlOut || pubData.videoId})`
-                    : `TikTok đã nhận video (publishId: ${pubData.publishId})`
+                    : pubData.status === 'sent_to_tiktok_inbox'
+                      ? `TikTok đã nhận video vào Hộp thư/Bản nháp (publishId: ${pubData.publishId})${pubData.notice ? ` — ${pubData.notice}` : ''}`
+                      : `TikTok đã nhận video (publishId: ${pubData.publishId})${pubData.notice ? ` — ${pubData.notice}` : ''}`
                 );
               } else {
                 failedChannels.push(`${pf.toUpperCase()} Upload (${pubData?.error || 'Lỗi API đăng video'})`);

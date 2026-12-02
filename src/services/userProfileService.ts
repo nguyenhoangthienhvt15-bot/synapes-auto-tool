@@ -921,6 +921,14 @@ export interface ServerChannelRecord {
   grantedScopes?: string[];
   connectedAt?: string;
   hasRefreshToken?: boolean;
+  isPageToken?: boolean;
+  warning?: string;
+  managedPages?: Array<{
+    id: string;
+    name: string;
+    avatarUrl?: string;
+    fanCount?: number;
+  }>;
   stats?: {
     subscriberCount?: number;
     videoCount?: number;
@@ -997,6 +1005,9 @@ export function mergeServerChannelRecord(
       status: nextStatus,
       verificationMode: rec.verificationMode || c.verificationMode,
       hasRefreshToken: Boolean(rec.hasRefreshToken),
+      isPageToken: rec.isPageToken !== undefined ? rec.isPageToken : c.isPageToken,
+      warning: rec.warning !== undefined ? rec.warning : c.warning,
+      managedPages: Array.isArray(rec.managedPages) ? rec.managedPages : c.managedPages,
       connectedAt: formatChannelDateDDMMYYYY(rec.connectedAt) || c.connectedAt,
       tokenExpiry: isReauth
         ? 'OAuth Token hết hạn / bị thu hồi — cần đăng nhập lại'

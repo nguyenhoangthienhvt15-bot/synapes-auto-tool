@@ -30,6 +30,38 @@ services:
         generateValue: true
       - key: LITELLM_MASTER_KEY
         generateValue: true
+      # Persistent Storage (optional Postgres mirror or Render Disk)
+      - key: DATABASE_URL
+        sync: false
+      - key: SYNAPES_DATA_DIR
+        sync: false
+      # Google OAuth 2.0 (YouTube Data API v3 & Google Drive)
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        value: https://synapes-auto-tool-web-service.onrender.com/api/oauth/google/callback
+      # Meta / Facebook OAuth 2.0 (Graph API v21.0 & Page Video Publish)
+      - key: META_APP_ID
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: META_LOGIN_CONFIG_ID
+        sync: false
+      - key: META_OAUTH_SCOPES
+        sync: false
+      - key: META_REDIRECT_URI
+        value: https://synapes-auto-tool-web-service.onrender.com/api/oauth/facebook/callback
+      # TikTok OAuth 2.0 (Login Kit & Content Posting API v2)
+      - key: TIKTOK_CLIENT_KEY
+        sync: false
+      - key: TIKTOK_CLIENT_SECRET
+        sync: false
+      - key: TIKTOK_OAUTH_SCOPES
+        sync: false
+      - key: TIKTOK_REDIRECT_URI
+        value: https://synapes-auto-tool-web-service.onrender.com/api/oauth/tiktok/callback
     headers:
       - path: /*
         name: X-Frame-Options

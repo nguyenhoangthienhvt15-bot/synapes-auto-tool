@@ -484,4 +484,148 @@ describe('TikTok & Facebook OAuth Resilience + Anti-Regression Guardrails', () =
       else process.env.TIKTOK_CLIENT_SECRET = prevSec;
     }
   });
+
+  it('9. Facebook multi-page select-page + Page Token guard, and TikTok Inbox fallback + publish-status', async () => {
+    const dns = await import('node:dns');
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const lookupSpy = vi
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as Awaited<
+        ReturnType<typeof dns.promises.lookup>
+      >);
+
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) return realFetch(input, init);
+
+      if (url.includes('graph.facebook.com/v21.0/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'EAA_multi_user_tok_12345678901234', expires_in: 5184000 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/permissions')) {
+        return new Response(
+          JSON.stringify({ data: [{ permission: 'pages_show_list', status: 'granted' }, { permission: 'pages_manage_posts', status: 'granted' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: '111000111', name: 'Fanpage Chính', access_token: 'EAA_page1_secret_tok_111000111_abc', fan_count: 1200 },
+              { id: '222000222', name: 'Fanpage Phụ Studio', access_token: 'EAA_page2_secret_tok_222000222_xyz', fan_count: 5400 },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open.tiktokapis.com/v2/user/info')) {
+        return new Response(
+          JSON.stringify({ data: { user: { open_id: 'tt_sandbox_99', display_name: 'TikTok Sandbox User' } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open.tiktokapis.com/v2/post/publish/video/init/')) {
+        return new Response(
+          JSON.stringify({ error: { code: 'scope_not_authorized', message: 'video.publish scope not granted' } }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open.tiktokapis.com/v2/post/publish/inbox/video/init/')) {
+        return new Response(
+          JSON.stringify({ data: { publish_id: 'tt_inbox_pub_42', upload_url: 'https://open-upload.tiktokapis.com/inbox/42' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://open-upload.tiktokapis.com/inbox/42' && init?.method === 'PUT') {
+        return new Response('', { status: 201 });
+      }
+      if (url.includes('open.tiktokapis.com/v2/post/publish/status/fetch/')) {
+        return new Response(
+          JSON.stringify({ data: { status: 'SEND_TO_USER_INBOX', publicaly_available_post_id: [] }, error: { code: 'ok' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      // 1) Facebook multi-page OAuth sync & switch page
+      const startRes = await realFetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          appId: '1234567890123456',
+          appSecret: 'meta_secret_value_12345',
+          scopeMode: 'pages',
+        }),
+      });
+      const startJson = await startRes.json();
+      expect(startRes.status).toBe(200);
+
+      const cbRes = await realFetch(
+        `http://127.0.0.1:${port}/api/oauth/facebook/callback?state=${encodeURIComponent(startJson.state)}&code=fb_multi_code`
+      );
+      expect(cbRes.status).toBe(200);
+
+      const statusRes = await realFetch(`http://127.0.0.1:${port}/api/channels/status`, { headers: authHeader });
+      const statusJson = await statusRes.json();
+      expect(statusJson.channels?.facebook?.managedPages?.length).toBe(2);
+      expect(JSON.stringify(statusJson)).not.toContain('encryptedManagedPageTokens');
+      expect(JSON.stringify(statusJson)).not.toContain('EAA_page2_secret_tok');
+
+      const switchRes = await realFetch(`http://127.0.0.1:${port}/api/channels/facebook/select-page`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ userCode, pageId: '222000222' }),
+      });
+      expect(switchRes.status).toBe(200);
+      const switchJson = await switchRes.json();
+      expect(switchJson.channel?.channelId).toBe('222000222');
+      expect(switchJson.channel?.channelName).toBe('Fanpage Phụ Studio');
+
+      // 2) TikTok Inbox/Draft automatic fallback & publish-status query
+      const ttConn = await realFetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          platform: 'tiktok',
+          oauthToken: 'act.SandboxInboxFallbackToken1234567890',
+        }),
+      });
+      expect(ttConn.status).toBe(200);
+
+      const videoBase64 = `data:video/mp4;base64,${Buffer.alloc(1024, 0x55).toString('base64')}`;
+      const pubRes = await realFetch(`http://127.0.0.1:${port}/api/channels/publish-tiktok`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          title: 'Sandbox Fallback Test Video',
+          videoBase64,
+        }),
+      });
+      expect(pubRes.status).toBe(200);
+      const pubJson = await pubRes.json();
+      expect(pubJson.publishMode).toBe('inbox');
+      expect(pubJson.status).toBe('sent_to_tiktok_inbox');
+      expect(pubJson.publishId).toBe('tt_inbox_pub_42');
+
+      const pollRes = await realFetch(`http://127.0.0.1:${port}/api/channels/tiktok/publish-status`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ userCode, publishId: 'tt_inbox_pub_42' }),
+      });
+      expect(pollRes.status).toBe(200);
+      const pollJson = await pollRes.json();
+      expect(pollJson.status).toBe('SEND_TO_USER_INBOX');
+    } finally {
+      spy.mockRestore();
+      lookupSpy.mockRestore();
+    }
+  });
 });
