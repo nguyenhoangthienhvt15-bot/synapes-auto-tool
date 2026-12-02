@@ -431,6 +431,103 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('Keep-Alive', 'timeout=65, max=1000');
 
+  // Public Legal & OAuth Compliance Pages (Server-Rendered HTML for Google, Meta & TikTok crawlers)
+  if (req.method === 'GET' && (cleanUrl === '/privacy' || cleanUrl === '/privacy-policy' || cleanUrl === '/terms' || cleanUrl === '/terms-of-service' || cleanUrl === '/data-deletion')) {
+    const isTerms = cleanUrl === '/terms' || cleanUrl === '/terms-of-service';
+    const isDeletion = cleanUrl === '/data-deletion';
+    const pageTitle = isTerms
+      ? 'Điều Khoản Sử Dụng (Terms of Service) — SYNAPES Studio'
+      : isDeletion
+        ? 'Hướng Dẫn Xóa Dữ Liệu Người Dùng (User Data Deletion) — SYNAPES Studio'
+        : 'Chính Sách Bảo Mật (Privacy Policy) — SYNAPES Studio';
+    const bodyHtml = isTerms
+      ? `<h1>Điều Khoản Sử Dụng — SYNAPES Studio (Terms of Service)</h1>
+        <p class="meta">Cập nhật: 2026 | Đơn vị vận hành: SYNAPES AutoVideo WebApp (https://synapes-auto-tool-web-service.onrender.com)</p>
+        <h2>1. Phạm vi dịch vụ / Scope of Service</h2>
+        <p>SYNAPES Studio cung cấp nền tảng biên tập kịch bản, tạo video và xuất bản nội dung lên các kênh mạng xã hội do chính người dùng sở hữu hoặc quản trị (YouTube, Google Drive, Facebook Fanpage, TikTok) thông qua giao thức ủy quyền chính thức OAuth 2.0.</p>
+        <h2>2. Trách nhiệm người dùng / User Responsibilities</h2>
+        <ul>
+          <li>Mỗi tài khoản đã đăng ký trên hệ thống chỉ được liên kết và xuất bản nội dung lên các kênh mạng xã hội mà mình có quyền quản trị hợp pháp.</li>
+          <li>Người dùng chịu trách nhiệm hoàn toàn về bản quyền và nội dung video đăng tải theo chính sách của YouTube, Google, Meta (Facebook) và TikTok.</li>
+          <li>Nghiêm cấm chia sẻ tài khoản hoặc sử dụng hệ thống cho nội dung vi phạm pháp luật.</li>
+        </ul>
+        <h2>3. Quyền ngắt kết nối / Revocation &amp; Termination</h2>
+        <p>Người dùng có toàn quyền ngắt kết nối bất kỳ nền tảng mạng xã hội nào ngay trong mục <strong>Liên Kết Kênh (OAuth 2.0)</strong> trên giao diện web hoặc trực tiếp từ trang quản lý bảo mật của Google, Facebook và TikTok.</p>
+        <h2>4. Liên hệ / Contact</h2>
+        <p>Email hỗ trợ &amp; quản trị: <a href="mailto:nguyenhoangthien.hvt.15@gmail.com">nguyenhoangthien.hvt.15@gmail.com</a></p>`
+      : isDeletion
+        ? `<h1>Hướng Dẫn Xóa Dữ Liệu Người Dùng (User Data Deletion)</h1>
+        <p class="meta">SYNAPES Studio — Tự chủ dữ liệu 100% cho người dùng YouTube, Google Drive, Facebook &amp; TikTok</p>
+        <h2>Cách 1: Xóa tức thì trong 1 giây ngay trên SYNAPES Studio</h2>
+        <ol>
+          <li>Đăng nhập vào tài khoản của bạn tại <a href="https://synapes-auto-tool-web-service.onrender.com">SYNAPES Studio</a>.</li>
+          <li>Mở mục <strong>Liên Kết Kênh (OAuth 2.0)</strong>.</li>
+          <li>Nhấn biểu tượng <strong>Ngắt kết nối (Đăng xuất)</strong> trên thẻ YouTube, Google Drive, Facebook hoặc TikTok. Hệ thống sẽ xóa vĩnh viễn toàn bộ OAuth Access Token, Refresh Token và hồ sơ kênh liên quan khỏi máy chủ ngay lập tức.</li>
+        </ol>
+        <h2>Cách 2: Thu hồi trực tiếp từ nhà cung cấp &amp; yêu cầu xóa toàn bộ tài khoản</h2>
+        <ul>
+          <li><strong>Google / YouTube / Drive:</strong> Thu hồi tại <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</li>
+          <li><strong>Facebook / Meta:</strong> Vào <em>Cài đặt &amp; quyền riêng tư → Cài đặt → Ứng dụng và trang web</em> và gỡ bỏ <strong>SYNAPES Studio</strong>.</li>
+          <li><strong>TikTok:</strong> Vào <em>Cài đặt → Bảo mật và quyền → Quản lý quyền ứng dụng</em> và gỡ bỏ <strong>SYNAPES Studio</strong>.</li>
+          <li>Để yêu cầu xóa vĩnh viễn toàn bộ hồ sơ tài khoản, gửi email tới <a href="mailto:nguyenhoangthien.hvt.15@gmail.com">nguyenhoangthien.hvt.15@gmail.com</a> kèm mã tài khoản (<code>SNP_...</code>); yêu cầu được xử lý trong vòng 24 giờ.</li>
+        </ul>`
+        : `<h1>Chính Sách Bảo Mật — SYNAPES Studio (Privacy Policy)</h1>
+        <p class="meta">Hiệu lực: 2026 | Website: https://synapes-auto-tool-web-service.onrender.com</p>
+        <h2>1. Dữ liệu chúng tôi thu thập / Data We Collect</h2>
+        <p>Khi người dùng chủ động liên kết tài khoản mạng xã hội qua OAuth 2.0, SYNAPES Studio chỉ truy cập các phạm vi quyền tối thiểu được người dùng chấp thuận:</p>
+        <ul>
+          <li><strong>Google / YouTube Data API v3:</strong> Thông tin kênh cơ bản (<code>youtube.readonly</code>), đăng tải video theo lệnh người dùng (<code>youtube.upload</code>), và email định danh (<code>userinfo.email</code>).</li>
+          <li><strong>Google Drive API v3:</strong> Chỉ sao lưu các tệp dự án do ứng dụng tạo (<code>drive.file</code>). Ứng dụng không đọc hay sửa các tệp cá nhân khác trên Google Drive của bạn.</li>
+          <li><strong>Meta / Facebook Graph API:</strong> Danh sách Fanpage quản trị (<code>pages_show_list</code>, <code>pages_read_engagement</code>) và đăng video lên Fanpage theo yêu cầu (<code>pages_manage_posts</code>).</li>
+          <li><strong>TikTok Open API v2:</strong> Hồ sơ cơ bản (<code>user.info.basic</code>) và tải/xuất bản video (<code>video.upload</code>, <code>video.publish</code>).</li>
+        </ul>
+        <h2>2. Bảo mật &amp; Cô lập dữ liệu đa người dùng / Security &amp; Per-User Isolation</h2>
+        <ul>
+          <li><strong>Không bao giờ lưu mật khẩu mạng xã hội:</strong> Quá trình đăng nhập diễn ra trực tiếp trên cổng chính thức của Google, Meta và TikTok.</li>
+          <li><strong>Mã hóa AES-256-GCM:</strong> Toàn bộ OAuth Access Token và Refresh Token được mã hóa AES-256-GCM ở trạng thái nghỉ trên máy chủ và cô lập tuyệt đối theo từng mã tài khoản người dùng (<code>userCode</code>). Người dùng này không thể truy cập hoặc xem dữ liệu kênh của người dùng khác.</li>
+          <li><strong>Tuân thủ Google API Services User Data Policy:</strong> Việc sử dụng và truyền tải thông tin nhận được từ Google APIs tuân thủ nghiêm ngặt <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, bao gồm các yêu cầu về Limited Use. Chúng tôi không bán, không chia sẻ dữ liệu người dùng cho bên thứ ba và không dùng dữ liệu Google Workspace/YouTube để huấn luyện mô hình AI tổng quát.</li>
+        </ul>
+        <h2>3. Quyền xóa dữ liệu &amp; Liên hệ / Data Deletion &amp; Contact</h2>
+        <p>Xem hướng dẫn xóa dữ liệu tức thì tại <a href="/data-deletion">/data-deletion</a> hoặc liên hệ <a href="mailto:nguyenhoangthien.hvt.15@gmail.com">nguyenhoangthien.hvt.15@gmail.com</a>.</p>`;
+
+    const legalHtml = `<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(pageTitle)}</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#faf8f4;color:#18181b;margin:0;padding:32px 16px;line-height:1.65}
+    main{max-width:780px;margin:0 auto;background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:32px 28px;box-shadow:0 4px 20px rgba(0,0,0,.04)}
+    h1{font-size:22px;margin:0 0 8px;color:#09090b}
+    h2{font-size:15px;margin:22px 0 8px;color:#18181b;border-bottom:1px solid #f4f4f5;padding-bottom:4px}
+    .meta{font-size:12px;color:#71717a;margin:0 0 18px}
+    p,li{font-size:14px;color:#3f3f46}
+    ul,ol{padding-left:20px}
+    a{color:#0f172a;font-weight:600}
+    nav{margin-top:24px;padding-top:14px;border-top:1px solid #e4e4e7;display:flex;gap:14px;flex-wrap:wrap;font-size:13px}
+  </style>
+</head>
+<body>
+  <main>
+    ${bodyHtml}
+    <nav>
+      <a href="/">← Quay lại SYNAPES Studio</a>
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Service</a>
+      <a href="/data-deletion">Data Deletion</a>
+    </nav>
+  </main>
+</body>
+</html>`;
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'public, max-age=3600',
+    });
+    res.end(legalHtml);
+    return;
+  }
+
   // Unified Studio Backend API (/api/topic-research, /api/image-search, /api/image-proxy, /api/llm-generate, /api/tts)
   if (await handleStudioApiRequest(req, res)) {
     return;
