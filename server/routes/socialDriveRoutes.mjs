@@ -17,12 +17,12 @@ const GOOGLE_OAUTH_SCOPES = {
     'https://www.googleapis.com/auth/userinfo.profile',
   ],
 };
-const FACEBOOK_OAUTH_SCOPES = [
-  'pages_show_list',
-  'pages_read_engagement',
-  'pages_manage_posts',
-  'pages_manage_metadata',
-];
+const FACEBOOK_OAUTH_SCOPES = process.env.META_OAUTH_SCOPES
+  ? String(process.env.META_OAUTH_SCOPES)
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  : ['public_profile', 'email'];
 const TIKTOK_OAUTH_SCOPES = [
   'user.info.basic',
   'video.upload',

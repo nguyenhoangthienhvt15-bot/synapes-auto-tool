@@ -239,7 +239,7 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     const fbStartJson = await fbStartRes.json();
     expect(fbStartJson.success).toBe(true);
     expect(fbStartJson.authUrl).toContain('https://www.facebook.com/v21.0/dialog/oauth?');
-    expect(fbStartJson.authUrl).toContain('pages_manage_posts');
+    expect(fbStartJson.authUrl).toContain('public_profile');
 
     const fbCbInvalid = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/callback?state=invalid_fb_state`);
     expect(fbCbInvalid.status).toBe(400);

@@ -717,12 +717,14 @@ export function App() {
     showToast('Cài đặt API Keys AI đã được lưu an toàn.');
   };
 
-  const handleUpdateChannels = (newChannels: ConnectedChannelAccount[]) => {
+  const handleUpdateChannels = (newChannels: ConnectedChannelAccount[], silent = false) => {
     setChannels(newChannels);
     if (currentUser?.code) {
       saveUserProfile(currentUser.code, { channels: newChannels });
     }
-    showToast('Danh sách kênh mạng xã hội đã được cập nhật.');
+    if (!silent) {
+      showToast('Danh sách kênh mạng xã hội đã được cập nhật.');
+    }
   };
 
   const handleUpdateDrive = (email: string, connected: boolean) => {

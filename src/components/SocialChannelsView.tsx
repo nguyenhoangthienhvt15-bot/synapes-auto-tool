@@ -9,7 +9,7 @@ import { getAuthHeaders } from '../services/userProfileService';
 interface SocialChannelsViewProps {
   currentUser?: UserAccount | null;
   channels?: ConnectedChannelAccount[];
-  onUpdateChannels?: (channels: ConnectedChannelAccount[]) => void;
+  onUpdateChannels?: (channels: ConnectedChannelAccount[], silent?: boolean) => void;
   onOpenLogin?: () => void;
   onBack?: () => void;
   initialPlatform?: 'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive';
@@ -271,12 +271,15 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         : activeUserCode
           ? DEFAULT_CHANNELS
           : storedChannelsFallback;
-  const setChannels = useCallback(
-    (next: ConnectedChannelAccount[]) => {
-      setChannelOverride({ userCode: activeUserCode, baseRef: propsChannels, list: next });
-    },
-    [activeUserCode, propsChannels]
-  );
+  const propsChannelsRef = useRef(propsChannels);
+  const activeUserCodeRef = useRef(activeUserCode);
+  const setChannels = useCallback((next: ConnectedChannelAccount[]) => {
+    setChannelOverride({
+      userCode: activeUserCodeRef.current,
+      baseRef: propsChannelsRef.current,
+      list: next,
+    });
+  }, []);
 
   const [filterOverride, setFilterOverride] = useState<{
     base: 'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive';
@@ -321,6 +324,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   useEffect(() => {
     channelsRef.current = channels;
     onUpdateChannelsRef.current = onUpdateChannels;
+    propsChannelsRef.current = propsChannels;
+    activeUserCodeRef.current = activeUserCode;
   });
 
   const showToast = useCallback((msg: string) => {
@@ -439,8 +444,12 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       }
 
       if (changed) {
-        setChannels(next);
-        onUpdateChannelsRef.current?.(next);
+        const prevSerialized = JSON.stringify(channelsRef.current);
+        const nextSerialized = JSON.stringify(next);
+        if (nextSerialized !== prevSerialized) {
+          setChannels(next);
+          onUpdateChannelsRef.current?.(next, true);
+        }
       }
     });
 
@@ -597,6 +606,12 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       if (!resp.ok || !data?.success || !data?.authUrl) {
         if (popup && !popup.closed) popup.close();
         setIsSubmittingLogin(false);
+        if (resp.status === 401 || resp.status === 403) {
+          setAuthError(
+            'Phiên đăng nhập tài khoản Studio đã hết hạn hoặc máy chủ vừa cập nhật. Vui lòng đăng xuất và đăng nhập lại tài khoản Studio của bạn rồi thử lại.'
+          );
+          return;
+        }
         setAuthError(data?.error || `Không thể khởi tạo phiên đăng nhập OAuth 2.0 cho ${plat.toUpperCase()}.`);
         return;
       }
@@ -615,12 +630,32 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
       stopOAuthPoll();
       const startedAt = Date.now();
+      const activeCodeForSync = currentUser?.code || '';
       oauthPollTimerRef.current = window.setInterval(() => {
         if ((popup && popup.closed) || Date.now() - startedAt > 180000) {
           stopOAuthPoll();
           setIsSubmittingLogin(false);
+          if (activeCodeForSync) {
+            fetch('/api/channels/status', {
+              credentials: 'include',
+              headers: { ...getAuthHeaders(activeCodeForSync) },
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((st) => {
+                const rec = st?.channels?.[plat] as ServerChannelRecord | undefined;
+                if (rec && rec.status === 'connected') {
+                  const updated = mergeServerChannelRecord(channelsRef.current, rec);
+                  setChannels(updated);
+                  onUpdateChannelsRef.current?.(updated, true);
+                  setLoginModalPlatform(null);
+                  setAuthError(null);
+                  showToast(`Đã liên kết ${rec.channelName || plat.toUpperCase()} thành công!`);
+                }
+              })
+              .catch(() => {});
+          }
         }
-      }, 600);
+      }, 700);
     } catch (err) {
       if (popup && !popup.closed) popup.close();
       setIsSubmittingLogin(false);
