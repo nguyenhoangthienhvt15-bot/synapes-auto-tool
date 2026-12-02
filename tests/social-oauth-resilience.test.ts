@@ -449,4 +449,39 @@ describe('TikTok & Facebook OAuth Resilience + Anti-Regression Guardrails', () =
     expect(capturedBodyText).toContain('Synapes Reel Test');
     expect(capturedBodyText).toContain('FAKE_MP4_PAYLOAD');
   });
+
+  it('8. Flags abnormal TIKTOK_CLIENT_KEY length in config-status & allows explicit Dev/Sandbox credential override', async () => {
+    const prevKey = process.env.TIKTOK_CLIENT_KEY;
+    const prevSec = process.env.TIKTOK_CLIENT_SECRET;
+    process.env.TIKTOK_CLIENT_KEY = 'awhx_invalid_25_char_key1';
+    process.env.TIKTOK_CLIENT_SECRET = 'server_secret_placeholder';
+    try {
+      const cfgRes = await fetch(`http://127.0.0.1:${port}/api/oauth/providers/config-status`);
+      expect(cfgRes.status).toBe(200);
+      const cfgJson = await cfgRes.json();
+      expect(cfgJson.tiktok.clientKeyLength).toBe(25);
+      expect(cfgJson.tiktok.clientKeyWarning).toContain('25');
+
+      const overrideRes = await fetch(`http://127.0.0.1:${port}/api/oauth/tiktok/start`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          clientKey: 'sbaw_sandbox_18ch1',
+          clientSecret: 'sandbox_secret_123456',
+          scopeMode: 'basic',
+        }),
+      });
+      expect(overrideRes.status).toBe(200);
+      const overrideJson = await overrideRes.json();
+      expect(overrideJson.usingServerCredentials).toBe(false);
+      const authUrl = new URL(overrideJson.authUrl);
+      expect(authUrl.searchParams.get('client_key')).toBe('sbaw_sandbox_18ch1');
+    } finally {
+      if (prevKey === undefined) delete process.env.TIKTOK_CLIENT_KEY;
+      else process.env.TIKTOK_CLIENT_KEY = prevKey;
+      if (prevSec === undefined) delete process.env.TIKTOK_CLIENT_SECRET;
+      else process.env.TIKTOK_CLIENT_SECRET = prevSec;
+    }
+  });
 });

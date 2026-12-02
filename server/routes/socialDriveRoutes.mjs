@@ -1349,6 +1349,12 @@ export async function handleSocialDriveRoutes(ctx) {
     const tiktokClientKey = String(process.env.TIKTOK_CLIENT_KEY || '').trim();
     const tiktokClientSecret = String(process.env.TIKTOK_CLIENT_SECRET || '').trim();
     const tiktokRedirectUri = String(process.env.TIKTOK_REDIRECT_URI || '').trim() || `${reqOrigin}/api/oauth/tiktok/callback`;
+    const tiktokIsSandboxKey = /^sb/i.test(tiktokClientKey);
+    const tiktokClientKeyWarning =
+      tiktokClientKey &&
+      (tiktokClientKey.length < 12 || tiktokClientKey.length > 22 || !/^[A-Za-z0-9_-]+$/.test(tiktokClientKey))
+        ? `TIKTOK_CLIENT_KEY trên máy chủ dài ${tiktokClientKey.length} ký tự (chuẩn TikTok Production là 16 ký tự aw... hoặc Sandbox 18 ký tự sbaw...). TikTok sẽ báo lỗi error_type=client_key nếu sai khóa.`
+        : '';
 
     const isHttpsOrigin = reqOrigin.startsWith('https://');
     const isValidCallbackUri = (u) => /^https?:\/\/[^?#\s]+[^/]$/.test(u);
@@ -1380,6 +1386,9 @@ export async function handleSocialDriveRoutes(ctx) {
         tiktok: {
           serverConfigured: Boolean(tiktokClientKey && tiktokClientSecret),
           hasClientKey: Boolean(tiktokClientKey),
+          clientKeyLength: tiktokClientKey.length,
+          isSandboxKey: tiktokIsSandboxKey,
+          clientKeyWarning: tiktokClientKeyWarning,
           redirectUri: tiktokRedirectUri,
           scopes: TIKTOK_OAUTH_SCOPES,
           hasVideoPublishScopes:
@@ -1416,8 +1425,11 @@ export async function handleSocialDriveRoutes(ctx) {
       const redirectUri = String(process.env.META_REDIRECT_URI || '').trim() || `${reqOrigin}/api/oauth/facebook/callback`;
       const envAppId = String(process.env.META_APP_ID || '').trim();
       const envAppSecret = String(process.env.META_APP_SECRET || '').trim();
-      const effectiveAppId = envAppId || String(body.appId || '').trim();
-      const effectiveAppSecret = envAppSecret || String(body.appSecret || '').trim();
+      const bodyAppId = String(body.appId || '').trim();
+      const bodyAppSecret = String(body.appSecret || '').trim();
+      const hasCustomFbCreds = Boolean(bodyAppId && bodyAppSecret);
+      const effectiveAppId = hasCustomFbCreds ? bodyAppId : envAppId || bodyAppId;
+      const effectiveAppSecret = hasCustomFbCreds ? bodyAppSecret : envAppSecret || bodyAppSecret;
 
       if (!effectiveAppId || !effectiveAppSecret) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1442,7 +1454,7 @@ export async function handleSocialDriveRoutes(ctx) {
             : FACEBOOK_OAUTH_SCOPES;
 
       pruneGoogleOAuthStates();
-      const isUsingServerCreds = Boolean(envAppId && envAppSecret);
+      const isUsingServerCreds = !hasCustomFbCreds && Boolean(envAppId && envAppSecret);
       const { stateToken: state, flowId } = sealOAuthState({
         userCode: auth.userCode,
         platform: 'facebook',
@@ -1479,7 +1491,7 @@ export async function handleSocialDriveRoutes(ctx) {
           state,
           flowId,
           redirectUri,
-          usingServerCredentials: Boolean(envAppId && envAppSecret),
+          usingServerCredentials: isUsingServerCreds,
           scopes: requestedScopes,
         })
       );
@@ -1811,8 +1823,11 @@ export async function handleSocialDriveRoutes(ctx) {
       const redirectUri = String(process.env.TIKTOK_REDIRECT_URI || '').trim() || `${reqOrigin}/api/oauth/tiktok/callback`;
       const envClientKey = String(process.env.TIKTOK_CLIENT_KEY || '').trim();
       const envClientSecret = String(process.env.TIKTOK_CLIENT_SECRET || '').trim();
-      const effectiveClientKey = envClientKey || String(body.clientKey || '').trim();
-      const effectiveClientSecret = envClientSecret || String(body.clientSecret || '').trim();
+      const bodyClientKey = String(body.clientKey || '').trim();
+      const bodyClientSecret = String(body.clientSecret || '').trim();
+      const hasCustomTtCreds = Boolean(bodyClientKey && bodyClientSecret);
+      const effectiveClientKey = hasCustomTtCreds ? bodyClientKey : envClientKey || bodyClientKey;
+      const effectiveClientSecret = hasCustomTtCreds ? bodyClientSecret : envClientSecret || bodyClientSecret;
 
       if (!effectiveClientKey || !effectiveClientSecret) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1837,7 +1852,7 @@ export async function handleSocialDriveRoutes(ctx) {
             : TIKTOK_OAUTH_SCOPES;
 
       pruneGoogleOAuthStates();
-      const isUsingServerCreds = Boolean(envClientKey && envClientSecret);
+      const isUsingServerCreds = !hasCustomTtCreds && Boolean(envClientKey && envClientSecret);
       const { stateToken: state, flowId } = sealOAuthState({
         userCode: auth.userCode,
         platform: 'tiktok',
@@ -1863,7 +1878,7 @@ export async function handleSocialDriveRoutes(ctx) {
           state,
           flowId,
           redirectUri,
-          usingServerCredentials: Boolean(envClientKey && envClientSecret),
+          usingServerCredentials: isUsingServerCreds,
           scopes: requestedScopes,
         })
       );

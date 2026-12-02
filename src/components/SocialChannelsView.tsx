@@ -194,11 +194,27 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [oauthConfig, setOauthConfig] = useState<{ serverConfigured: boolean; redirectUri: string } | null>(null);
   const [providersConfig, setProvidersConfig] = useState<{
     google: { serverConfigured: boolean; redirectUri: string };
-    facebook: { serverConfigured: boolean; redirectUri: string; hasPagePublishScopes?: boolean; scopes?: string[] };
-    tiktok: { serverConfigured: boolean; redirectUri: string; hasVideoPublishScopes?: boolean; scopes?: string[] };
+    facebook: {
+      serverConfigured: boolean;
+      redirectUri: string;
+      hasPagePublishScopes?: boolean;
+      hasBusinessConfigId?: boolean;
+      scopes?: string[];
+    };
+    tiktok: {
+      serverConfigured: boolean;
+      redirectUri: string;
+      hasVideoPublishScopes?: boolean;
+      clientKeyLength?: number;
+      isSandboxKey?: boolean;
+      clientKeyWarning?: string;
+      scopes?: string[];
+    };
   } | null>(null);
   const [facebookScopeOverride, setFacebookScopeOverride] = useState<'standard' | 'pages' | null>(null);
   const [tiktokScopeOverride, setTiktokScopeOverride] = useState<'basic' | 'full' | null>(null);
+  const [showDevOverridePanel, setShowDevOverridePanel] = useState(false);
+  const [inputMetaConfigId, setInputMetaConfigId] = useState('');
   const [blockedAuthUrl, setBlockedAuthUrl] = useState<string | null>(null);
   const [oauthStatusHint, setOauthStatusHint] = useState<string | null>(null);
   const [inputLoginHint, setInputLoginHint] = useState('');
@@ -268,12 +284,16 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
               serverConfigured: Boolean(d.facebook?.serverConfigured),
               redirectUri: String(d.facebook?.redirectUri || `${originFallback}/api/oauth/facebook/callback`),
               hasPagePublishScopes: Boolean(d.facebook?.hasPagePublishScopes),
+              hasBusinessConfigId: Boolean(d.facebook?.hasBusinessConfigId),
               scopes: Array.isArray(d.facebook?.scopes) ? d.facebook.scopes : [],
             },
             tiktok: {
               serverConfigured: Boolean(d.tiktok?.serverConfigured),
               redirectUri: String(d.tiktok?.redirectUri || `${originFallback}/api/oauth/tiktok/callback`),
               hasVideoPublishScopes: Boolean(d.tiktok?.hasVideoPublishScopes ?? true),
+              clientKeyLength: Number(d.tiktok?.clientKeyLength || 0),
+              isSandboxKey: Boolean(d.tiktok?.isSandboxKey),
+              clientKeyWarning: String(d.tiktok?.clientKeyWarning || ''),
               scopes: Array.isArray(d.tiktok?.scopes) ? d.tiktok.scopes : [],
             },
           });
@@ -437,6 +457,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setLoginTab('oauth_popup');
     setFacebookScopeOverride(null);
     setTiktokScopeOverride(null);
+    setShowDevOverridePanel(platform === 'tiktok' && Boolean(providersConfig?.tiktok?.clientKeyWarning));
+    setInputMetaConfigId('');
     setBlockedAuthUrl(null);
     setOauthStatusHint(null);
     setInputLoginHint(gmailHint);
@@ -452,7 +474,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   };
 
   const effectiveFacebookScopeMode: 'standard' | 'pages' =
-    facebookScopeOverride ?? (providersConfig?.facebook?.hasPagePublishScopes ? 'pages' : 'standard');
+    facebookScopeOverride ?? (providersConfig?.facebook?.hasBusinessConfigId ? 'pages' : 'standard');
   const effectiveTiktokScopeMode: 'basic' | 'full' =
     tiktokScopeOverride ?? (providersConfig?.tiktok?.hasVideoPublishScopes === false ? 'basic' : 'full');
 
@@ -537,6 +559,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
             userCode: currentUser?.code || '',
             appId: clientIdClean,
             appSecret: clientSecretClean,
+            configId: inputMetaConfigId.trim(),
             scopeMode: fbScopeToSend,
           }
         : {
@@ -1447,12 +1470,82 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                           </button>
                         </div>
                       </div>
-                      {isFacebook && !providersConfig?.facebook?.hasPagePublishScopes && (
+                      {isTikTok && providersConfig?.tiktok?.clientKeyWarning && (
+                        <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-900 text-[11px] flex items-start gap-2">
+                          <AlertCircle className="w-3.5 h-3.5 text-red-600 flex-shrink-0 mt-0.5" />
+                          <span>
+                            <strong>Cảnh báo cấu hình máy chủ:</strong> {providersConfig.tiktok.clientKeyWarning} Hãy cập nhật đúng <strong>Client Key</strong> trên Render Environment hoặc nhập <strong>Sandbox Client Key (sbaw...)</strong> tại mục <em>Tùy chọn Nhà phát triển</em> bên dưới để đăng nhập ngay.
+                          </span>
+                        </div>
+                      )}
+                      {isFacebook && effectiveFacebookScopeMode === 'pages' && !providersConfig?.facebook?.hasBusinessConfigId && !inputMetaConfigId.trim() && (
                         <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] flex items-start gap-2">
                           <AlertCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0 mt-0.5" />
                           <span>
-                            Máy chủ Meta đang chạy chế độ <strong>Đăng nhập tiêu chuẩn</strong> (<code className="font-mono">public_profile</code>). Để 1-Click OAuth lấy danh sách Fanpage &amp; tự động đăng video, quản trị viên cần cấu hình <code className="font-mono">META_OAUTH_SCOPES=public_profile,pages_show_list,pages_read_engagement,pages_manage_posts</code> (hoặc dán Page Access Token ở <strong>Tab 2</strong>).
+                            Chế độ <strong>Đầy đủ Đăng Video</strong> yêu cầu Meta App đã bật Use Case <em>Manage everything on your Page</em> (hoặc có <strong>Facebook Login for Business `config_id`</strong>). Nếu gặp lỗi <code>Invalid Scopes</code>, hãy chọn <strong>Đăng nhập cơ bản (public_profile)</strong> bên dưới hoặc nhập <code>config_id</code> trong mục Tùy chọn Nhà phát triển.
                           </span>
+                        </div>
+                      )}
+                      {(isFacebook || isTikTok) && (
+                        <div className="rounded-lg border border-black/10 bg-zinc-50/80 p-2.5 space-y-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setShowDevOverridePanel((v) => !v)}
+                            className="w-full flex items-center justify-between text-left font-semibold text-zinc-800 cursor-pointer"
+                          >
+                            <span>
+                              {isFacebook
+                                ? 'Tùy chọn Nhà phát triển (Meta Business config_id / Ghi đè App Dev)'
+                                : 'Tùy chọn Nhà phát triển (Ghi đè TikTok Sandbox Key / Secret)'}
+                            </span>
+                            <span className="text-[10px] font-mono text-zinc-500">
+                              {showDevOverridePanel ? 'Thu gọn ▲' : 'Mở rộng ▼'}
+                            </span>
+                          </button>
+                          {showDevOverridePanel && (
+                            <div className="space-y-2 pt-1 border-t border-black/5">
+                              {isFacebook && (
+                                <div>
+                                  <label className="text-zinc-700 font-medium block mb-1">
+                                    Meta Login for Business Configuration ID (tùy chọn — dùng cho chế độ Đầy đủ Đăng Video)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    placeholder="Ví dụ: 1234567890123456 (từ Facebook Login for Business → Configurations)"
+                                    value={inputMetaConfigId}
+                                    onChange={(e) => setInputMetaConfigId(e.target.value)}
+                                    className="w-full bg-white border border-black/15 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                                  />
+                                </div>
+                              )}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <div>
+                                  <label className="text-zinc-700 font-medium block mb-1">
+                                    {isFacebook ? 'Ghi đè Meta App ID (tùy chọn)' : 'Ghi đè TikTok Client Key / Sandbox (sbaw...)'}
+                                  </label>
+                                  <input
+                                    type="text"
+                                    placeholder={isFacebook ? 'Để trống = dùng mặc định máy chủ' : 'sbawxxxxxxxxxxxxxx (16-18 ký tự)'}
+                                    value={inputOAuthClientId}
+                                    onChange={(e) => setInputOAuthClientId(e.target.value)}
+                                    className="w-full bg-white border border-black/15 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-zinc-700 font-medium block mb-1">
+                                    {isFacebook ? 'Ghi đè Meta App Secret (tùy chọn)' : 'Ghi đè TikTok Client Secret'}
+                                  </label>
+                                  <input
+                                    type="password"
+                                    placeholder="Nhập cùng Key khi ghi đè"
+                                    value={inputOAuthClientSecret}
+                                    onChange={(e) => setInputOAuthClientSecret(e.target.value)}
+                                    className="w-full bg-white border border-black/15 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
