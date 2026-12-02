@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'node:http';
 import {
   handleStudioApiRequest,
@@ -774,5 +774,73 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
     );
     expect(driveBackupSrc).toContain('getAccountLocalVaultStats');
     expect(driveBackupSrc).toContain('importUserProfileBackupFile');
+  });
+
+  it('14. Facebook Smart BYO Token (/api/channels/connect) auto-discovers managed Fanpages & upgrades to Page Access Token', async () => {
+    const dnsMod = await import('node:dns');
+    const lookupSpy = vi
+      .spyOn(dnsMod.default.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as Awaited<ReturnType<typeof dnsMod.default.promises.lookup>>);
+
+    const origFetch = globalThis.fetch.bind(globalThis);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) {
+        return origFetch(input, init);
+      }
+      if (url.includes('graph.facebook.com/v21.0/me/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'pg_byo_1', name: 'SYNAPES Smart Page 1', access_token: 'EAAPageTokenOne1234567890abcdef', fan_count: 1500 },
+              { id: 'pg_byo_2', name: 'SYNAPES Smart Page 2', access_token: 'EAAPageTokenTwo1234567890abcdef', fan_count: 420 },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (/graph\.facebook\.com\/(?:v21\.0\/)?me/.test(url)) {
+        return new Response(
+          JSON.stringify({ id: 'fb_user_byo_1', name: 'External FB User' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          platform: 'facebook',
+          oauthToken: 'EAAExternalUserToken1234567890abcdef',
+        }),
+      });
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.success).toBe(true);
+      expect(data.isPageToken).toBe(true);
+      expect(data.channelId).toBe('pg_byo_1');
+      expect(data.channelName).toBe('SYNAPES Smart Page 1');
+      expect(Array.isArray(data.managedPages)).toBe(true);
+      expect(data.managedPages).toHaveLength(2);
+
+      // Verify switching to second auto-discovered Fanpage works seamlessly
+      const switchRes = await fetch(`http://127.0.0.1:${port}/api/channels/facebook/select-page`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ userCode: testUserCode, pageId: 'pg_byo_2' }),
+      });
+      expect(switchRes.status).toBe(200);
+      const switchData = await switchRes.json();
+      expect(switchData.success).toBe(true);
+      expect(switchData.channel?.channelId).toBe('pg_byo_2');
+      expect(switchData.channel?.channelName).toBe('SYNAPES Smart Page 2');
+    } finally {
+      fetchSpy.mockRestore();
+      lookupSpy.mockRestore();
+    }
   });
 });

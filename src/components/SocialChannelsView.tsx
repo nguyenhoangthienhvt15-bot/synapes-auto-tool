@@ -788,6 +788,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
           status: 'connected',
           verificationMode: data.verificationMode,
           grantedScopes: data.grantedScopes,
+          hasRefreshToken: data.hasRefreshToken,
+          isPageToken: data.isPageToken,
+          managedPages: data.managedPages,
           connectedAt: data.connectedAt || new Date().toISOString(),
           stats: data.stats,
         },
@@ -1191,20 +1194,62 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
                 {/* Gợi ý nâng cấp Page Access Token khi Facebook chỉ đang ở chế độ Đăng nhập cơ bản */}
                 {chan.platform === 'facebook' && isConnected && chan.isPageToken === false && (
-                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[10px] flex items-center justify-between gap-2">
-                    <span className="leading-snug">
-                      Đang kết nối ở chế độ <strong>cơ bản</strong> (chưa có Page Token để tải video lên Fanpage).
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleOpenLoginModal('facebook');
-                        setFacebookScopeOverride('pages');
-                      }}
-                      className="px-2 py-1 rounded bg-amber-700 text-white font-semibold flex-shrink-0 hover:bg-amber-800 cursor-pointer"
-                    >
-                      Cấp quyền Fanpage
-                    </button>
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[10px] space-y-1.5">
+                    <div className="leading-snug">
+                      Đang kết nối ở chế độ <strong>cơ bản</strong> (chưa có Page Token để tải video API lên Fanpage). Bạn có thể tạo Fanpage hoặc dán <strong>Smart BYO Token</strong> từ Graph Explorer.
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleOpenLoginModal('facebook');
+                          setFacebookScopeOverride('pages');
+                        }}
+                        className="px-2 py-1 rounded bg-amber-700 text-white font-semibold hover:bg-amber-800 cursor-pointer"
+                      >
+                        Cấp quyền Fanpage
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleOpenLoginModal('facebook');
+                          setLoginTab('manual_token');
+                        }}
+                        className="px-2 py-1 rounded bg-white border border-amber-300 text-amber-950 font-semibold hover:bg-amber-100 cursor-pointer"
+                      >
+                        Dán Smart BYO Token
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Cầu nối 1-Click Facebook Reels / Business Suite (Hoạt động cho 100% tài khoản Cá nhân & Fanpage, không cần Meta App Review) */}
+                {chan.platform === 'facebook' && (
+                  <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/10 text-[10px] space-y-1.5">
+                    <div className="font-semibold text-zinc-800 flex items-center justify-between">
+                      <span>Đăng nhanh Facebook (Không cần duyệt API)</span>
+                      <span className="text-[9px] font-mono text-emerald-700">100% Tài khoản</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <a
+                        href="https://www.facebook.com/reels/create"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2 py-1 rounded bg-white border border-black/10 text-zinc-800 hover:bg-zinc-100 font-medium inline-flex items-center justify-center gap-1 transition"
+                      >
+                        <span>Facebook Reels</span>
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                      <a
+                        href="https://business.facebook.com/latest/composer"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2 py-1 rounded bg-white border border-black/10 text-zinc-800 hover:bg-zinc-100 font-medium inline-flex items-center justify-center gap-1 transition"
+                      >
+                        <span>Meta Business Suite</span>
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1821,7 +1866,18 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                         </>
                       ) : isFacebook ? (
                         <>
-                          Sau khi xác nhận trên Facebook, hệ thống tự động đổi <strong>Long-Lived Token (60 ngày)</strong> và truy vấn <code className="font-mono">/me/accounts</code> để đồng bộ Fanpage quản trị của bạn.
+                          Mọi người dùng đều có thể chọn <strong>Đăng nhập cơ bản (<code className="font-mono">public_profile</code>)</strong> để xác thực Facebook ngay. Với chế độ <strong>Đầy đủ Đăng Video</strong>, hệ thống tự động đổi <strong>Long-Lived Token (60 ngày)</strong> &amp; quét <code className="font-mono">/me/accounts</code>. Nếu bạn là người dùng ngoài nhóm Quản trị App, hãy chuyển sang{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLoginTab('manual_token');
+                              setAuthError(null);
+                            }}
+                            className="underline font-semibold text-zinc-900 cursor-pointer"
+                          >
+                            Tab 2 (Smart BYO Token)
+                          </button>{' '}
+                          để tự động đồng bộ Fanpage riêng mà không cần Business Verification.
                         </>
                       ) : isTikTok ? (
                         <>
@@ -1902,7 +1958,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   {isFacebook && (
                     <div className="p-3 rounded-lg bg-zinc-50 border border-black/10 text-[11px] text-zinc-700 space-y-1.5">
                       <div className="font-semibold text-zinc-900 flex items-center justify-between gap-2">
-                        <span>Lấy Page Access Token từ Meta Graph API Explorer:</span>
+                        <span>Smart BYO Token — Tự động nhận diện Fanpage (Không cần duyệt App):</span>
                         <a
                           href="https://developers.facebook.com/tools/explorer/"
                           target="_blank"
@@ -1913,9 +1969,10 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                           <ExternalLink className="w-3 h-3" />
                         </a>
                       </div>
-                      <p className="text-zinc-600">
-                        Chọn App → <strong>User or Page</strong> → chọn <strong>Page Access Token</strong> của Fanpage (quyền <code className="font-mono">pages_manage_posts, pages_read_engagement</code>) rồi dán vào ô bên dưới. Tên &amp; Page ID sẽ tự động đồng bộ từ Meta Graph API v21.0.
-                      </p>
+                      <ol className="list-decimal list-inside space-y-1 text-zinc-600">
+                        <li>Mở <strong>Meta Graph API Explorer</strong> → chọn quyền <code className="font-mono">pages_show_list, pages_read_engagement, pages_manage_posts</code> → bấm <strong>Generate Access Token</strong>.</li>
+                        <li>Dán <strong>User Access Token</strong> hoặc <strong>Page Access Token</strong> vào ô bên dưới — máy chủ tự động gọi <code className="font-mono">/v21.0/me/accounts</code> để nâng cấp sang <strong>Page Access Token</strong> và đồng bộ toàn bộ danh sách Fanpage của bạn!</li>
+                      </ol>
                     </div>
                   )}
 

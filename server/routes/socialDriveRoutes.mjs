@@ -2168,34 +2168,130 @@ export async function handleSocialDriveRoutes(ctx) {
       let finalMaskedToken = tokenCheck.masked;
       let finalExpiresIn = Number(tokenCheck.expiresIn || 0);
       let longLivedExchanged = false;
-      if (platform === 'facebook' && process.env.META_APP_ID && process.env.META_APP_SECRET) {
-        const exchanged = await exchangeFacebookLongLivedToken({
-          accessToken: finalToken,
-          appId: String(process.env.META_APP_ID).trim(),
-          appSecret: String(process.env.META_APP_SECRET).trim(),
-        });
-        if (exchanged.ok && exchanged.access_token) {
-          finalToken = exchanged.access_token;
-          finalMaskedToken = finalToken.length > 10 ? `${finalToken.slice(0, 6)}...${finalToken.slice(-4)}` : '****';
-          finalExpiresIn = exchanged.expires_in;
-          longLivedExchanged = true;
+      let fbManagedPages = [];
+      const fbEncryptedManagedPageTokens = {};
+      let fbIsPageToken = false;
+      let fbResolvedChannelId = profile.channelId || '';
+      let fbResolvedChannelName = channelName;
+      let fbResolvedHandleOrUrl = handleOrUrl;
+      let fbResolvedAvatarUrl = profile.avatarUrl || '';
+      let fbResolvedFanCount = Number(profile.subscriberCount || 0);
+      let fbWarning = profile.warning || '';
+
+      if (platform === 'facebook') {
+        const effFbAppId = String(body.appId || process.env.META_APP_ID || '').trim();
+        const effFbAppSecret = String(body.appSecret || process.env.META_APP_SECRET || '').trim();
+        if (effFbAppId && effFbAppSecret) {
+          const exchanged = await exchangeFacebookLongLivedToken({
+            accessToken: finalToken,
+            appId: effFbAppId,
+            appSecret: effFbAppSecret,
+          });
+          if (exchanged.ok && exchanged.access_token) {
+            finalToken = exchanged.access_token;
+            finalMaskedToken = finalToken.length > 10 ? `${finalToken.slice(0, 6)}...${finalToken.slice(-4)}` : '****';
+            finalExpiresIn = exchanged.expires_in;
+            longLivedExchanged = true;
+          }
+        }
+
+        // Smart BYO Token: tự động truy vấn /v21.0/me/accounts để nâng cấp User Token -> Page Access Token & đồng bộ danh sách Fanpage
+        try {
+          const fetchPagesManual = async (fieldsExpr) => {
+            const qs = new URLSearchParams({ fields: fieldsExpr, access_token: finalToken });
+            const resp = await safeOutboundFetch(
+              `https://graph.facebook.com/v21.0/me/accounts?${qs.toString()}`,
+              { method: 'GET', timeoutMs: 10000 }
+            );
+            const json = await resp.json().catch(() => ({}));
+            return { resp, json };
+          };
+          let { resp: pRes, json: pJson } = await fetchPagesManual('id,name,access_token,fan_count,picture.type(large)');
+          if (!pRes.ok && pJson?.error) {
+            const fallback = await fetchPagesManual('id,name,access_token,picture.type(large)');
+            if (fallback.resp.ok) {
+              pRes = fallback.resp;
+              pJson = fallback.json;
+            }
+          }
+          const pagesList = pRes.ok && Array.isArray(pJson?.data) ? pJson.data : [];
+          const validPages = pagesList.filter((p) => p?.id && p?.access_token);
+          if (validPages.length > 0) {
+            fbManagedPages = validPages.slice(0, 25).map((p) => {
+              const pId = String(p.id);
+              fbEncryptedManagedPageTokens[pId] = encryptSecretAes256Gcm(String(p.access_token));
+              return {
+                id: pId,
+                name: String(p.name || `Facebook Page ${pId}`),
+                fanCount: Number(p.fan_count || 0),
+                avatarUrl: String(p?.picture?.data?.url || ''),
+              };
+            });
+            const firstPage = validPages[0];
+            finalToken = String(firstPage.access_token);
+            finalMaskedToken = finalToken.length > 10 ? `${finalToken.slice(0, 6)}...${finalToken.slice(-4)}` : '****';
+            fbResolvedChannelId = String(firstPage.id);
+            fbResolvedChannelName = String(firstPage.name || fbResolvedChannelName);
+            fbResolvedHandleOrUrl = `https://www.facebook.com/${fbResolvedChannelId}`;
+            fbResolvedAvatarUrl = String(firstPage?.picture?.data?.url || fbResolvedAvatarUrl);
+            fbResolvedFanCount = Number(firstPage.fan_count || 0);
+            fbIsPageToken = true;
+          } else {
+            // Kiểm tra xem Token người dùng dán có phải đã là Page Access Token trực tiếp hay không
+            const meQs = new URLSearchParams({
+              fields: 'id,name,category,fan_count,picture.type(large)',
+              access_token: finalToken,
+            });
+            const mePageRes = await safeOutboundFetch(
+              `https://graph.facebook.com/v21.0/me?${meQs.toString()}`,
+              { method: 'GET', timeoutMs: 8000 }
+            );
+            const mePageJson = await mePageRes.json().catch(() => ({}));
+            if (mePageRes.ok && mePageJson?.id && (mePageJson.category || typeof mePageJson.fan_count === 'number')) {
+              fbIsPageToken = true;
+              fbResolvedChannelId = String(mePageJson.id);
+              fbResolvedChannelName = String(mePageJson.name || fbResolvedChannelName);
+              fbResolvedHandleOrUrl = `https://www.facebook.com/${fbResolvedChannelId}`;
+              fbResolvedAvatarUrl = String(mePageJson?.picture?.data?.url || fbResolvedAvatarUrl);
+              fbResolvedFanCount = Number(mePageJson.fan_count || 0);
+              fbEncryptedManagedPageTokens[fbResolvedChannelId] = encryptSecretAes256Gcm(finalToken);
+              fbManagedPages = [
+                {
+                  id: fbResolvedChannelId,
+                  name: fbResolvedChannelName,
+                  fanCount: fbResolvedFanCount,
+                  avatarUrl: fbResolvedAvatarUrl,
+                },
+              ];
+            }
+          }
+        } catch {
+          // non-fatal: giữ nguyên token đã xác thực từ validateOAuthCredentialToken
         }
       }
+
       const optionalRefreshToken = String(body.refreshToken || '').trim();
       const expiresAt = finalExpiresIn
         ? new Date(Date.now() + finalExpiresIn * 1000).toISOString()
         : '';
       const channelEntry = {
         platform,
-        channelName,
-        handleOrUrl,
-        emailOrId,
-        avatarUrl: profile.avatarUrl || '',
-        channelId: profile.channelId || '',
+        channelName: platform === 'facebook' ? fbResolvedChannelName : channelName,
+        handleOrUrl: platform === 'facebook' ? fbResolvedHandleOrUrl : handleOrUrl,
+        emailOrId: platform === 'facebook' && fbResolvedChannelId ? fbResolvedChannelId : emailOrId,
+        avatarUrl: platform === 'facebook' ? fbResolvedAvatarUrl : (profile.avatarUrl || ''),
+        channelId: platform === 'facebook' ? fbResolvedChannelId : (profile.channelId || ''),
         hasYouTubeChannel: Boolean(profile.hasYouTubeChannel),
-        warning: profile.warning || '',
+        warning: platform === 'facebook' ? fbWarning : (profile.warning || ''),
         grantedScopes: tokenCheck.grantedScopes || [],
         expiresAt,
+        ...(platform === 'facebook' && fbIsPageToken
+          ? {
+              isPageToken: true,
+              managedPages: fbManagedPages,
+              encryptedManagedPageTokens: fbEncryptedManagedPageTokens,
+            }
+          : {}),
         ...(longLivedExchanged ? { hasRefreshToken: true } : {}),
         maskedToken: finalMaskedToken,
         encryptedOAuthToken: encryptSecretAes256Gcm(finalToken),
@@ -2204,9 +2300,9 @@ export async function handleSocialDriveRoutes(ctx) {
         tokenLength: finalToken.length,
         connectedAt: nowIso,
         status: 'connected',
-        stats: profile.channelId
+        stats: (platform === 'facebook' ? fbResolvedChannelId : profile.channelId)
           ? {
-              subscriberCount: Number(profile.subscriberCount || 0),
+              subscriberCount: platform === 'facebook' ? fbResolvedFanCount : Number(profile.subscriberCount || 0),
               hiddenSubscriberCount: Boolean(profile.hiddenSubscriberCount),
               videoCount: Number(profile.videoCount || 0),
               viewCount: Number(profile.viewCount || 0),
@@ -2237,14 +2333,19 @@ export async function handleSocialDriveRoutes(ctx) {
         });
       }
 
+      const connectMsg =
+        platform === 'facebook' && fbIsPageToken
+          ? `Đã tự động nhận diện ${fbManagedPages.length > 1 ? `${fbManagedPages.length} Fanpage` : 'Fanpage'} "${fbResolvedChannelName}" (Page Access Token mã hóa AES-256-GCM).`
+          : profile.warning
+            ? `Đã xác thực Google (${tokenCheck.masked}), lưu ý: ${profile.warning}`
+            : `Đã xác thực OAuth và mã hóa AES-256-GCM kết nối ${platform.toUpperCase()} (${finalMaskedToken}).`;
+
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
           success: true,
           ...serializePublicChannelRecord(channelEntry),
-          message: profile.warning
-            ? `Đã xác thực Google (${tokenCheck.masked}), lưu ý: ${profile.warning}`
-            : `Đã xác thực OAuth và mã hóa AES-256-GCM kết nối ${platform.toUpperCase()} (${tokenCheck.masked}).`,
+          message: connectMsg,
         })
       );
       return true;
