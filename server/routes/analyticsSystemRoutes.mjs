@@ -29,7 +29,7 @@ function saveSignatureRecord(email, sig) {
   return true;
 }
 
-function getSignatureRecord(email) {
+function getSignatureRecord(email, dataDir = path.resolve(process.cwd(), 'data')) {
   const key = normalizeSignatureEmail(email);
   if (!key) return '';
   const memHit = SIGNATURE_STORE.get(key);
@@ -37,7 +37,7 @@ function getSignatureRecord(email) {
     return memHit.signatureImage;
   }
   try {
-    const regFile = path.join(path.resolve(process.cwd(), 'data'), 'registrations.json');
+    const regFile = path.join(dataDir, 'registrations.json');
     if (fs.existsSync(regFile)) {
       const regList = JSON.parse(fs.readFileSync(regFile, 'utf8'));
       if (Array.isArray(regList)) {
@@ -242,7 +242,9 @@ export async function handleAnalyticsSystemRoutes(ctx) {
     decryptProfileSecretsAtRest,
     isSafeExternalUrl,
     safeOutboundFetch,
+    DATA_DIR,
   } = ctx;
+  const effectiveDataDir = DATA_DIR || path.resolve(process.cwd(), 'data');
 
   if (cleanUrl === '/api/system/ip-time' && req.method === 'GET') {
     try {
@@ -419,7 +421,7 @@ export async function handleAnalyticsSystemRoutes(ctx) {
         return true;
       }
     }
-    const sig = getSignatureRecord(queryEmail);
+    const sig = getSignatureRecord(queryEmail, effectiveDataDir);
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -527,7 +529,7 @@ export async function handleAnalyticsSystemRoutes(ctx) {
 
       // Lưu trữ an toàn cục bộ trên máy chủ backend (giới hạn 500 bản ghi gần nhất để tránh phình file)
       try {
-        const regFile = path.resolve(process.cwd(), 'data', 'registrations.json');
+        const regFile = path.join(effectiveDataDir, 'registrations.json');
         await withFileLock(regFile, () => {
           let regList = [];
           if (fs.existsSync(regFile)) {

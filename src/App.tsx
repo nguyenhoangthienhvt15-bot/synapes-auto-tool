@@ -13,7 +13,8 @@ import {
 import {
   getActiveSession, setActiveSession, clearActiveSession,
   getUserProfile, saveUserProfile, EMPTY_AI_CONFIG, getDisconnectedChannels,
-  syncUserProfileToServer, restoreUserProfileFromServer, exportUserProfileBackupFile
+  syncUserProfileToServer, restoreUserProfileFromServer, exportUserProfileBackupFile,
+  fetchLiveChannelsAndDriveForUser, persistLiveSocialSnapshotLocally
 } from './services/userProfileService';
 
 // Core Critical Components (Static for Instant First Paint)
@@ -260,30 +261,61 @@ export function App() {
     };
   }, [currentUser?.code, currentUser?.isLoggedIn]);
 
-  // Đồng bộ hồ sơ từ máy chủ chỉ sau khi intro kết thúc để tránh nghẽn luồng chính lúc chạy hiệu ứng
+  // Đồng bộ hồ sơ từ máy chủ + trạng thái OAuth/Drive thực tế chỉ sau khi intro kết thúc
   useEffect(() => {
     if (introOverlayState.visible) return;
     if (!currentUser || !currentUser.isLoggedIn || !currentUser.code) return;
     let isCancelled = false;
+    const activeCode = currentUser.code;
 
-    void restoreUserProfileFromServer(currentUser.code).then((res) => {
-      if (isCancelled || !res.success || !res.profile) return;
-      const synced = res.profile;
-      setAiConfig(synced.aiConfig);
-      setSelectedAiProvider(synced.aiConfig.activeProvider || synced.aiConfig.mode || 'gemini');
-      setProjects(synced.projects);
-      setChannels(synced.channels);
-      setDriveEmail(synced.driveEmail);
-      setIsDriveConnected(synced.driveConnected);
-      setSelectedProject((prev) => {
-        if (prev) {
-          const matched = synced.projects.find((p) => p.id === prev.id);
-          if (matched && (matched.status === 'pending_approval' || (matched.status as string) === 'pending')) {
-            return matched;
+    void Promise.all([
+      restoreUserProfileFromServer(activeCode),
+      fetchLiveChannelsAndDriveForUser(activeCode, getDisconnectedChannels()),
+    ]).then(([res, liveSocial]) => {
+      if (isCancelled) return;
+      const synced = res.success && res.profile ? res.profile : null;
+      if (synced) {
+        setAiConfig(synced.aiConfig);
+        setSelectedAiProvider(synced.aiConfig.activeProvider || synced.aiConfig.mode || 'gemini');
+        setProjects(synced.projects);
+        setSelectedProject((prev) => {
+          if (prev) {
+            const matched = synced.projects.find((p) => p.id === prev.id);
+            if (matched && (matched.status === 'pending_approval' || (matched.status as string) === 'pending')) {
+              return matched;
+            }
           }
-        }
-        return pickPendingProject(synced.projects);
-      });
+          return pickPendingProject(synced.projects);
+        });
+      }
+
+      const authoritativeChannels = liveSocial.hasAuthoritativeChannels
+        ? liveSocial.channels
+        : synced?.channels;
+      const authoritativeDriveEmail = liveSocial.hasAuthoritativeDrive
+        ? liveSocial.driveEmail
+        : synced?.driveEmail;
+      const authoritativeDriveConnected = liveSocial.hasAuthoritativeDrive
+        ? liveSocial.driveConnected
+        : synced?.driveConnected;
+
+      if (authoritativeChannels) {
+        setChannels(authoritativeChannels);
+      }
+      if (authoritativeDriveEmail !== undefined) {
+        setDriveEmail(authoritativeDriveEmail);
+      }
+      if (authoritativeDriveConnected !== undefined) {
+        setIsDriveConnected(authoritativeDriveConnected);
+      }
+      if (liveSocial.hasAuthoritativeChannels || liveSocial.hasAuthoritativeDrive) {
+        persistLiveSocialSnapshotLocally(activeCode, {
+          ...(liveSocial.hasAuthoritativeChannels ? { channels: liveSocial.channels } : {}),
+          ...(liveSocial.hasAuthoritativeDrive
+            ? { driveEmail: liveSocial.driveEmail, driveConnected: liveSocial.driveConnected }
+            : {}),
+        });
+      }
     });
 
     return () => {
@@ -727,13 +759,15 @@ export function App() {
     }
   };
 
-  const handleUpdateDrive = (email: string, connected: boolean) => {
+  const handleUpdateDrive = (email: string, connected: boolean, silent = false) => {
     setDriveEmail(email);
     setIsDriveConnected(connected);
     if (currentUser?.code) {
       saveUserProfile(currentUser.code, { driveEmail: email, driveConnected: connected });
     }
-    showToast(connected ? 'Đã liên kết Google Drive thành công!' : 'Đã ngắt kết nối Google Drive.');
+    if (!silent) {
+      showToast(connected ? 'Đã liên kết Google Drive thành công!' : 'Đã ngắt kết nối Google Drive.');
+    }
   };
 
   const handleSendTempPasswordEmail = (email: string, code: string, tempPass: string) => {
@@ -1121,6 +1155,7 @@ export function App() {
                   currentUser={currentUser}
                   channels={channels}
                   onUpdateChannels={handleUpdateChannels}
+                  onUpdateDrive={handleUpdateDrive}
                   onOpenLogin={() => setIsAuthModalOpen(true)}
                   initialPlatform={
                     activeView === 'connect-youtube'

@@ -754,6 +754,246 @@ export function saveUserProfile(
   );
 }
 
+export interface ServerChannelRecord {
+  platform?: string;
+  channelName?: string;
+  handleOrUrl?: string;
+  emailOrId?: string;
+  avatarUrl?: string;
+  channelId?: string;
+  maskedToken?: string;
+  status?: 'connected' | 'disconnected' | 'reauth_needed';
+  verificationMode?: string;
+  grantedScopes?: string[];
+  connectedAt?: string;
+  hasRefreshToken?: boolean;
+  stats?: {
+    subscriberCount?: number;
+    videoCount?: number;
+  };
+}
+
+function formatChannelDateDDMMYYYY(isoOrNow?: string): string {
+  const d = isoOrNow ? new Date(isoOrNow) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}/${d.getFullYear()}`;
+}
+
+function formatChannelMetricCount(val: unknown): string {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return '0';
+  return n.toLocaleString('vi-VN');
+}
+
+function formatChannelScopeList(scopes: unknown, fallback: string): string {
+  if (!Array.isArray(scopes) || scopes.length === 0) return fallback;
+  return scopes
+    .map((s) => String(s).replace('https://www.googleapis.com/auth/', ''))
+    .join(', ');
+}
+
+export function sanitizeDisconnectedChannels(
+  list: ConnectedChannelAccount[],
+  defaultsList: ConnectedChannelAccount[] = getDisconnectedChannels()
+): ConnectedChannelAccount[] {
+  return list.map((c) => {
+    if (c.status !== 'disconnected') return c;
+    const def = defaultsList.find((d) => d.id === c.id || d.platform === c.platform);
+    return {
+      ...c,
+      handle: def?.handle || 'Chưa liên kết kênh',
+      email: '',
+      avatarUrl: '',
+    };
+  });
+}
+
+export function mergeServerChannelRecord(
+  list: ConnectedChannelAccount[],
+  rec: ServerChannelRecord | null | undefined,
+  defaultsList: ConnectedChannelAccount[] = getDisconnectedChannels()
+): ConnectedChannelAccount[] {
+  if (!rec || !rec.platform) return list;
+  const targetPf = String(rec.platform).toLowerCase();
+
+  return list.map((c) => {
+    if (c.platform !== targetPf) return c;
+    if (rec.status === 'disconnected') {
+      const def = defaultsList.find((d) => d.id === c.id || d.platform === targetPf);
+      return def
+        ? { ...def }
+        : {
+            ...c,
+            avatarUrl: '',
+            email: '',
+            status: 'disconnected' as const,
+            tokenExpiry: 'Chưa cấp OAuth Token',
+            connectedAt: '',
+          };
+    }
+    const isReauth = rec.status === 'reauth_needed';
+    const nextStatus = isReauth ? ('reauth_needed' as const) : ('connected' as const);
+    return {
+      ...c,
+      name: rec.channelName || c.name,
+      handle: rec.handleOrUrl || c.handle,
+      email: rec.emailOrId || c.email,
+      channelId: rec.channelId || c.channelId,
+      avatarUrl: rec.avatarUrl !== undefined ? rec.avatarUrl : (c.avatarUrl || ''),
+      status: nextStatus,
+      verificationMode: rec.verificationMode || c.verificationMode,
+      hasRefreshToken: Boolean(rec.hasRefreshToken),
+      connectedAt: formatChannelDateDDMMYYYY(rec.connectedAt) || c.connectedAt,
+      tokenExpiry: isReauth
+        ? 'OAuth Token hết hạn / bị thu hồi — cần đăng nhập lại'
+        : `Đã xác thực OAuth (${rec.maskedToken || 'Verified'})${rec.hasRefreshToken ? ' • Auto-Refresh' : ''}`,
+      apiScope: formatChannelScopeList(rec.grantedScopes, c.apiScope),
+      stats: {
+        ...c.stats,
+        metricValue:
+          rec.stats && typeof rec.stats.subscriberCount === 'number'
+            ? formatChannelMetricCount(rec.stats.subscriberCount)
+            : c.stats.metricValue,
+        totalPublishedVideos:
+          rec.stats && typeof rec.stats.videoCount === 'number'
+            ? rec.stats.videoCount
+            : c.stats.totalPublishedVideos,
+      },
+    };
+  });
+}
+
+export async function fetchLiveChannelsAndDriveForUser(
+  userCode: string,
+  baseChannels: ConnectedChannelAccount[],
+  defaultsList: ConnectedChannelAccount[] = getDisconnectedChannels()
+): Promise<{
+  channels: ConnectedChannelAccount[];
+  serverChannelsMap: Record<string, ServerChannelRecord>;
+  driveEmail: string;
+  driveConnected: boolean;
+  hasAuthoritativeChannels: boolean;
+  hasAuthoritativeDrive: boolean;
+}> {
+  const codeClean = String(userCode || '').trim().toUpperCase();
+  if (!codeClean) {
+    return {
+      channels: sanitizeDisconnectedChannels(baseChannels, defaultsList),
+      serverChannelsMap: {},
+      driveEmail: '',
+      driveConnected: false,
+      hasAuthoritativeChannels: false,
+      hasAuthoritativeDrive: false,
+    };
+  }
+
+  const hdrs = getAuthHeaders(codeClean);
+  const [chData, driveData] = await Promise.all([
+    fetch('/api/channels/status', {
+      credentials: 'include',
+      headers: hdrs,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    fetch('/api/drive/status', {
+      credentials: 'include',
+      headers: hdrs,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+  ]);
+
+  let next = sanitizeDisconnectedChannels(baseChannels, defaultsList);
+  let hasAuthoritativeChannels = false;
+  let hasAuthoritativeDrive = false;
+  let driveEmail = '';
+  let driveConnected = false;
+  const serverChannelsMap: Record<string, ServerChannelRecord> = {};
+
+  if (chData?.success && chData.channels && typeof chData.channels === 'object') {
+    hasAuthoritativeChannels = true;
+    Object.assign(serverChannelsMap, chData.channels as Record<string, ServerChannelRecord>);
+    for (const pf of ['youtube', 'tiktok', 'facebook', 'drive'] as const) {
+      const rec = serverChannelsMap[pf];
+      next = mergeServerChannelRecord(
+        next,
+        rec ? rec : { platform: pf, status: 'disconnected' },
+        defaultsList
+      );
+    }
+  }
+
+  if (driveData?.success) {
+    hasAuthoritativeDrive = true;
+    const driveStatus: 'connected' | 'disconnected' | 'reauth_needed' =
+      driveData.status === 'reauth_needed'
+        ? 'reauth_needed'
+        : driveData.connected
+          ? 'connected'
+          : 'disconnected';
+    driveConnected = driveStatus === 'connected';
+    driveEmail = driveConnected ? String(driveData.email || '') : '';
+    const existingDrive = serverChannelsMap.drive;
+    const driveRec: ServerChannelRecord = {
+      platform: 'drive',
+      channelName:
+        driveData.accountName ||
+        existingDrive?.channelName ||
+        (driveData.email ? `Google Drive (${driveData.email})` : 'Google Drive Storage'),
+      handleOrUrl:
+        driveData.folderUrl ||
+        driveData.email ||
+        existingDrive?.handleOrUrl ||
+        'Chưa liên kết Google Drive',
+      emailOrId: driveData.email || existingDrive?.emailOrId || '',
+      avatarUrl: driveData.avatarUrl || existingDrive?.avatarUrl || '',
+      grantedScopes:
+        Array.isArray(driveData.grantedScopes) && driveData.grantedScopes.length > 0
+          ? driveData.grantedScopes
+          : existingDrive?.grantedScopes,
+      maskedToken: driveData.maskedToken || existingDrive?.maskedToken || '',
+      verificationMode: driveData.verificationMode || existingDrive?.verificationMode || '',
+      hasRefreshToken: Boolean(driveData.hasRefreshToken || existingDrive?.hasRefreshToken),
+      connectedAt: driveData.connectedAt || existingDrive?.connectedAt || '',
+      status: driveStatus,
+    };
+    next = mergeServerChannelRecord(next, driveRec, defaultsList);
+  }
+
+  return {
+    channels: next,
+    serverChannelsMap,
+    driveEmail,
+    driveConnected,
+    hasAuthoritativeChannels,
+    hasAuthoritativeDrive,
+  };
+}
+
+export function persistLiveSocialSnapshotLocally(
+  code: string,
+  patch: { channels?: ConnectedChannelAccount[]; driveEmail?: string; driveConnected?: boolean }
+): void {
+  const codeClean = String(code || '').trim().toUpperCase();
+  if (!codeClean) return;
+  const storageKey = `${USER_DATA_PREFIX}${codeClean}`;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as UserProfileData;
+    if (!parsed || typeof parsed !== 'object') return;
+    const next: UserProfileData = {
+      ...parsed,
+      ...(patch.channels !== undefined ? { channels: patch.channels } : {}),
+      ...(patch.driveEmail !== undefined ? { driveEmail: patch.driveEmail } : {}),
+      ...(patch.driveConnected !== undefined ? { driveConnected: patch.driveConnected } : {}),
+    };
+    localStorage.setItem(storageKey, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Đồng bộ dữ liệu mở rộng (giọng nhân bản VoiceStudio, kho Core Video Repos) lên Profile máy chủ
  * của tài khoản đang đăng nhập để tránh mất dữ liệu khi đổi trình duyệt / xóa localStorage.

@@ -381,4 +381,260 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
       }).catch(() => {});
     }
   });
+
+  it('9. Meta POST /data-deletion signed_request callback, SYNAPES_DATA_DIR unification & App.tsx live login sync', async () => {
+    const cryptoMod = await import('node:crypto');
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { resolveDataDir } = await import('../server/studioBackendEngine.mjs');
+
+    expect(typeof resolveDataDir).toBe('function');
+    const prevDataDir = process.env.SYNAPES_DATA_DIR;
+    process.env.SYNAPES_DATA_DIR = './tmp_custom_data_dir';
+    expect(resolveDataDir()).toBe(path.resolve('./tmp_custom_data_dir'));
+    if (prevDataDir === undefined) delete process.env.SYNAPES_DATA_DIR;
+    else process.env.SYNAPES_DATA_DIR = prevDataDir;
+
+    const cfgRes = await fetch(`http://127.0.0.1:${port}/api/oauth/providers/config-status`);
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = await cfgRes.json();
+    expect(typeof cfgJson.facebook?.hasPagePublishScopes).toBe('boolean');
+    expect(Array.isArray(cfgJson.facebook?.recommendedPageScopes)).toBe(true);
+
+    const prevMetaSecret = process.env.META_APP_SECRET;
+    process.env.META_APP_SECRET = 'unit_test_meta_app_secret_123456';
+    try {
+      const badDelRes = await fetch(`http://127.0.0.1:${port}/data-deletion`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'signed_request=invalid_sig.eyJ1c2VyX2lkIjoiZmJfMTIzIn0',
+      });
+      expect(badDelRes.status).toBe(400);
+
+      const payloadB64 = Buffer.from(JSON.stringify({ user_id: 'fb_del_user_99', issued_at: 1700000000 }), 'utf8').toString('base64url');
+      const sigB64 = cryptoMod
+        .createHmac('sha256', process.env.META_APP_SECRET)
+        .update(payloadB64)
+        .digest('base64url');
+      const okDelRes = await fetch(`http://127.0.0.1:${port}/data-deletion`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `signed_request=${encodeURIComponent(`${sigB64}.${payloadB64}`)}`,
+      });
+      expect(okDelRes.status).toBe(200);
+      const okDelJson = await okDelRes.json();
+      expect(okDelJson.confirmation_code).toMatch(/^del_[a-f0-9]+$/);
+      expect(okDelJson.url).toContain('/data-deletion?code=');
+    } finally {
+      if (prevMetaSecret === undefined) delete process.env.META_APP_SECRET;
+      else process.env.META_APP_SECRET = prevMetaSecret;
+    }
+
+    const backendSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'studioBackendEngine.mjs'), 'utf8');
+    expect(backendSrc).toContain("path.join(resolveDataDir(), 'social_channels_registry.json')");
+    expect(backendSrc).toContain("path.join(resolveDataDir(), 'drive_connection_registry.json')");
+
+    const socialRoutesSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'routes', 'socialDriveRoutes.mjs'), 'utf8');
+    expect(socialRoutesSrc).toContain('oauthClientId: resolvedGoogleClientId');
+    expect(socialRoutesSrc).not.toContain('oauthClientId: pending.clientId');
+
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'App.tsx'), 'utf8');
+    expect(appSrc).toContain('fetchLiveChannelsAndDriveForUser');
+    expect(appSrc).toContain('onUpdateDrive={handleUpdateDrive}');
+  });
+
+  it('10. Saved project video (/api/render-jobs/saved & https URL) uploads across YouTube, Facebook & TikTok with SSRF/IDOR protection', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const dns = await import('node:dns');
+    const { vi } = await import('vitest');
+    const { resolveDataDir } = await import('../server/studioBackendEngine.mjs');
+
+    const realFetch = globalThis.fetch.bind(globalThis);
+    const lookupSpy = vi
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as Awaited<
+        ReturnType<typeof dns.promises.lookup>
+      >);
+
+    const savedJobId = `job_social_pub_${Date.now()}`;
+    const userDir = path.join(resolveDataDir(), 'rendered_videos', testUserCode);
+    fs.mkdirSync(userDir, { recursive: true });
+    const savedMp4Path = path.join(userDir, `${savedJobId}.mp4`);
+    fs.writeFileSync(savedMp4Path, Buffer.alloc(1024, 0x42));
+
+    const prevMap = (globalThis as Record<string, unknown>).__SYNAPES_RENDER_JOBS;
+    const jobMap = prevMap instanceof Map ? prevMap : new Map();
+    (globalThis as Record<string, unknown>).__SYNAPES_RENDER_JOBS = jobMap;
+    jobMap.set(savedJobId, {
+      jobId: savedJobId,
+      ownerUserCode: testUserCode,
+      status: 'completed',
+      savedFilePath: savedMp4Path,
+      savedContentType: 'video/mp4',
+      savedBytes: 1024,
+      videoUrl: `/api/render-jobs/saved?jobId=${savedJobId}`,
+    });
+
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) {
+        return realFetch(input, init);
+      }
+      if (url.includes('oauth2.googleapis.com/tokeninfo')) {
+        return new Response(
+          JSON.stringify({
+            email: 'creator@example.com',
+            expires_in: 3600,
+            scope: 'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('googleapis.com/youtube/v3/channels')) {
+        return new Response(
+          JSON.stringify({ items: [{ id: 'UC_SAVED_VID_1', snippet: { title: 'Saved Video YT', customUrl: '@savedvid' }, statistics: {} }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('googleapis.com/upload/youtube/v3/videos') && init?.method === 'POST') {
+        return new Response('', {
+          status: 200,
+          headers: { location: 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=saved_job_yt_1' },
+        });
+      }
+      if (url === 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=saved_job_yt_1' && init?.method === 'PUT') {
+        return new Response(JSON.stringify({ id: 'yt_saved_vid_123' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (/graph\.facebook\.com\/(?:v21\.0\/)?me/.test(url)) {
+        return new Response(JSON.stringify({ id: 'fb_page_saved', name: 'Saved Video FB' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('graph-video.facebook.com/v21.0/')) {
+        return new Response(JSON.stringify({ id: 'fb_saved_vid_456' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('open.tiktokapis.com/v2/user/info')) {
+        return new Response(
+          JSON.stringify({ data: { user: { open_id: 'tt_saved_1', display_name: 'Saved Video TT' } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open.tiktokapis.com/v2/post/publish/video/init/')) {
+        return new Response(
+          JSON.stringify({ data: { publish_id: 'tt_saved_pub_789', upload_url: 'https://open-upload.tiktokapis.com/video/upload/789' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://open-upload.tiktokapis.com/video/upload/789' && init?.method === 'PUT') {
+        return new Response('', { status: 201 });
+      }
+      if (url === 'https://cdn.example.com/project_video.mp4') {
+        return new Response(Buffer.alloc(1024, 0x43), {
+          status: 200,
+          headers: { 'Content-Type': 'video/mp4' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      await realFetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          platform: 'youtube',
+          oauthToken: 'ya29.a0ValidSavedVideoYoutubeToken123456',
+        }),
+      });
+      await realFetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          platform: 'facebook',
+          oauthToken: 'EAAValidSavedVideoFacebookToken1234567890',
+        }),
+      });
+      await realFetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          platform: 'tiktok',
+          oauthToken: 'act.ValidSavedVideoTikTokToken1234567890',
+        }),
+      });
+
+      const savedUrl = `/api/render-jobs/saved?jobId=${savedJobId}`;
+      const [ytPub, fbPub, ttPub] = await Promise.all([
+        realFetch(`http://127.0.0.1:${port}/api/channels/publish-youtube`, {
+          method: 'POST',
+          headers: authHeader,
+          body: JSON.stringify({ title: 'Project Saved YT', videoUrl: savedUrl }),
+        }).then(async (r) => ({ status: r.status, json: await r.json() })),
+        realFetch(`http://127.0.0.1:${port}/api/channels/publish-facebook`, {
+          method: 'POST',
+          headers: authHeader,
+          body: JSON.stringify({ title: 'Project Saved FB', videoUrl: 'https://cdn.example.com/project_video.mp4' }),
+        }).then(async (r) => ({ status: r.status, json: await r.json() })),
+        realFetch(`http://127.0.0.1:${port}/api/channels/publish-tiktok`, {
+          method: 'POST',
+          headers: authHeader,
+          body: JSON.stringify({ title: 'Project Saved TT', videoUrl: savedUrl }),
+        }).then(async (r) => ({ status: r.status, json: await r.json() })),
+      ]);
+
+      expect(ytPub.status).toBe(200);
+      expect(ytPub.json.videoId).toBe('yt_saved_vid_123');
+      expect(fbPub.status).toBe(200);
+      expect(fbPub.json.videoId).toBe('fb_saved_vid_456');
+      expect(ttPub.status).toBe(200);
+      expect(ttPub.json.publishId).toBe('tt_saved_pub_789');
+
+      // Cross-user savedJobId must be blocked 403
+      const otherHdr = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${issueServerAuthToken('OTHER_USER_IDOR')}`,
+      };
+      const idorRes = await realFetch(`http://127.0.0.1:${port}/api/channels/publish-youtube`, {
+        method: 'POST',
+        headers: otherHdr,
+        body: JSON.stringify({ title: 'IDOR Attempt', videoUrl: savedUrl }),
+      });
+      expect(idorRes.status).toBe(403);
+
+      // SSRF private IP videoUrl must be blocked 403
+      const ssrfRes = await realFetch(`http://127.0.0.1:${port}/api/channels/publish-youtube`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({ title: 'SSRF Attempt', videoUrl: 'https://127.0.0.1/secret.mp4' }),
+      });
+      expect(ssrfRes.status).toBe(403);
+    } finally {
+      spy.mockRestore();
+      lookupSpy.mockRestore();
+      jobMap.delete(savedJobId);
+      try {
+        if (fs.existsSync(savedMp4Path)) fs.unlinkSync(savedMp4Path);
+      } catch {
+        // ignore cleanup
+      }
+      for (const pf of ['youtube', 'facebook', 'tiktok']) {
+        await realFetch(`http://127.0.0.1:${port}/api/channels/disconnect`, {
+          method: 'POST',
+          headers: authHeader,
+          body: JSON.stringify({ userCode: testUserCode, platform: pf }),
+        }).catch(() => {});
+      }
+    }
+  });
 });

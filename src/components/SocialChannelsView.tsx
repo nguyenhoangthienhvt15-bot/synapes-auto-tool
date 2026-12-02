@@ -4,12 +4,19 @@ import {
   LogIn, LogOut, UploadCloud, Check, AlertCircle, X, Copy, HardDrive
 } from 'lucide-react';
 import { ConnectedChannelAccount, UserAccount } from '../types';
-import { getAuthHeaders } from '../services/userProfileService';
+import {
+  getAuthHeaders,
+  ServerChannelRecord,
+  mergeServerChannelRecord,
+  sanitizeDisconnectedChannels,
+  fetchLiveChannelsAndDriveForUser,
+} from '../services/userProfileService';
 
 interface SocialChannelsViewProps {
   currentUser?: UserAccount | null;
   channels?: ConnectedChannelAccount[];
   onUpdateChannels?: (channels: ConnectedChannelAccount[], silent?: boolean) => void;
+  onUpdateDrive?: (email: string, connected: boolean, silent?: boolean) => void;
   onOpenLogin?: () => void;
   onBack?: () => void;
   initialPlatform?: 'all' | 'youtube' | 'tiktok' | 'facebook' | 'drive';
@@ -88,104 +95,6 @@ const DEFAULT_CHANNELS: ConnectedChannelAccount[] = [
   },
 ];
 
-const PLATFORM_ID_MAP: Record<string, 'yt' | 'tt' | 'fb' | 'gd'> = {
-  youtube: 'yt',
-  tiktok: 'tt',
-  facebook: 'fb',
-  drive: 'gd',
-};
-
-function formatDateDDMMYYYY(isoOrNow?: string): string {
-  const d = isoOrNow ? new Date(isoOrNow) : new Date();
-  if (Number.isNaN(d.getTime())) return '';
-  return `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}/${d.getFullYear()}`;
-}
-
-function formatMetricCount(val: unknown): string {
-  const n = Number(val);
-  if (!Number.isFinite(n) || n < 0) return '0';
-  return n.toLocaleString('vi-VN');
-}
-
-function formatScopeList(scopes: unknown, fallback: string): string {
-  if (!Array.isArray(scopes) || scopes.length === 0) return fallback;
-  return scopes
-    .map((s) => String(s).replace('https://www.googleapis.com/auth/', ''))
-    .join(', ');
-}
-
-interface ServerChannelRecord {
-  platform?: string;
-  channelName?: string;
-  handleOrUrl?: string;
-  emailOrId?: string;
-  avatarUrl?: string;
-  channelId?: string;
-  maskedToken?: string;
-  status?: 'connected' | 'disconnected' | 'reauth_needed';
-  verificationMode?: string;
-  grantedScopes?: string[];
-  connectedAt?: string;
-  hasRefreshToken?: boolean;
-  stats?: {
-    subscriberCount?: number;
-    videoCount?: number;
-  };
-}
-
-function mergeServerChannelRecord(
-  list: ConnectedChannelAccount[],
-  rec: ServerChannelRecord | null | undefined
-): ConnectedChannelAccount[] {
-  if (!rec || !rec.platform) return list;
-  const targetId = PLATFORM_ID_MAP[String(rec.platform).toLowerCase()];
-  if (!targetId) return list;
-
-  return list.map((c) => {
-    if (c.id !== targetId) return c;
-    if (rec.status === 'disconnected') {
-      const def = DEFAULT_CHANNELS.find((d) => d.id === targetId);
-      return def ? { ...def } : {
-        ...c,
-        avatarUrl: '',
-        email: '',
-        status: 'disconnected' as const,
-        tokenExpiry: 'Chưa cấp OAuth Token',
-        connectedAt: '',
-      };
-    }
-    const isReauth = rec.status === 'reauth_needed';
-    const nextStatus = isReauth ? ('reauth_needed' as const) : ('connected' as const);
-    return {
-      ...c,
-      name: rec.channelName || c.name,
-      handle: rec.handleOrUrl || c.handle,
-      email: rec.emailOrId || c.email,
-      channelId: rec.channelId || c.channelId,
-      avatarUrl: rec.avatarUrl || '',
-      status: nextStatus,
-      verificationMode: rec.verificationMode || c.verificationMode,
-      hasRefreshToken: Boolean(rec.hasRefreshToken),
-      connectedAt: formatDateDDMMYYYY(rec.connectedAt) || c.connectedAt,
-      tokenExpiry: isReauth
-        ? 'OAuth Token hết hạn / bị thu hồi — cần đăng nhập lại'
-        : `Đã xác thực OAuth (${rec.maskedToken || 'Verified'})${rec.hasRefreshToken ? ' • Auto-Refresh' : ''}`,
-      apiScope: formatScopeList(rec.grantedScopes, c.apiScope),
-      stats: {
-        ...c.stats,
-        metricValue:
-          rec.stats && typeof rec.stats.subscriberCount === 'number'
-            ? formatMetricCount(rec.stats.subscriberCount)
-            : c.stats.metricValue,
-        totalPublishedVideos:
-          rec.stats && typeof rec.stats.videoCount === 'number'
-            ? rec.stats.videoCount
-            : c.stats.totalPublishedVideos,
-      },
-    };
-  });
-}
-
 const PlatformGlyph: React.FC<{ platform: ConnectedChannelAccount['platform'] }> = ({ platform }) => {
   if (platform === 'youtube') {
     return (
@@ -221,23 +130,11 @@ const PlatformGlyph: React.FC<{ platform: ConnectedChannelAccount['platform'] }>
   );
 };
 
-function sanitizeDisconnectedChannels(list: ConnectedChannelAccount[]): ConnectedChannelAccount[] {
-  return list.map((c) => {
-    if (c.status !== 'disconnected') return c;
-    const def = DEFAULT_CHANNELS.find((d) => d.id === c.id);
-    return {
-      ...c,
-      handle: def?.handle || 'Chưa liên kết kênh',
-      email: '',
-      avatarUrl: '',
-    };
-  });
-}
-
 export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   currentUser,
   channels: propsChannels,
   onUpdateChannels,
+  onUpdateDrive,
   onOpenLogin,
   onBack,
   initialPlatform = 'all',
@@ -247,7 +144,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return sanitizeDisconnectedChannels(parsed);
+        if (Array.isArray(parsed) && parsed.length > 0) return sanitizeDisconnectedChannels(parsed, DEFAULT_CHANNELS);
       }
     } catch {
       // fallback
@@ -267,7 +164,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     channelOverride.baseRef === propsChannels
       ? channelOverride.list
       : propsChannels && propsChannels.length > 0
-        ? sanitizeDisconnectedChannels(propsChannels)
+        ? sanitizeDisconnectedChannels(propsChannels, DEFAULT_CHANNELS)
         : activeUserCode
           ? DEFAULT_CHANNELS
           : storedChannelsFallback;
@@ -297,7 +194,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [oauthConfig, setOauthConfig] = useState<{ serverConfigured: boolean; redirectUri: string } | null>(null);
   const [providersConfig, setProvidersConfig] = useState<{
     google: { serverConfigured: boolean; redirectUri: string };
-    facebook: { serverConfigured: boolean; redirectUri: string };
+    facebook: { serverConfigured: boolean; redirectUri: string; hasPagePublishScopes?: boolean; scopes?: string[] };
     tiktok: { serverConfigured: boolean; redirectUri: string };
   } | null>(null);
   const [inputLoginHint, setInputLoginHint] = useState('');
@@ -319,11 +216,13 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
   const channelsRef = useRef<ConnectedChannelAccount[]>(channels);
   const onUpdateChannelsRef = useRef(onUpdateChannels);
+  const onUpdateDriveRef = useRef(onUpdateDrive);
   const oauthPollTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     channelsRef.current = channels;
     onUpdateChannelsRef.current = onUpdateChannels;
+    onUpdateDriveRef.current = onUpdateDrive;
     propsChannelsRef.current = propsChannels;
     activeUserCodeRef.current = activeUserCode;
   });
@@ -361,6 +260,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
             facebook: {
               serverConfigured: Boolean(d.facebook?.serverConfigured),
               redirectUri: String(d.facebook?.redirectUri || `${originFallback}/api/oauth/facebook/callback`),
+              hasPagePublishScopes: Boolean(d.facebook?.hasPagePublishScopes),
+              scopes: Array.isArray(d.facebook?.scopes) ? d.facebook.scopes : [],
             },
             tiktok: {
               serverConfigured: Boolean(d.tiktok?.serverConfigured),
@@ -388,67 +289,17 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       };
     }
 
-    Promise.all([
-      fetch('/api/channels/status', {
-        credentials: 'include',
-        headers: { ...getAuthHeaders(currentUser.code) },
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-      fetch('/api/drive/status', {
-        credentials: 'include',
-        headers: { ...getAuthHeaders(currentUser.code) },
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    ]).then(([chData, driveData]) => {
+    void fetchLiveChannelsAndDriveForUser(currentUser.code, channelsRef.current, DEFAULT_CHANNELS).then((res) => {
       if (cancelled) return;
-      let next = channelsRef.current;
-      let changed = false;
-
-      if (chData?.success && chData.channels) {
-        changed = true;
-        const serverMap = chData.channels as Record<string, ServerChannelRecord>;
-        for (const pf of ['youtube', 'tiktok', 'facebook'] as const) {
-          const rec = serverMap[pf];
-          next = mergeServerChannelRecord(
-            next,
-            rec ? rec : { platform: pf, status: 'disconnected' }
-          );
-        }
-        if (serverMap.drive) {
-          next = mergeServerChannelRecord(next, serverMap.drive);
-        }
-      }
-
-      if (driveData?.success) {
-        changed = true;
-        const driveStatus: 'connected' | 'disconnected' | 'reauth_needed' =
-          driveData.status === 'reauth_needed'
-            ? 'reauth_needed'
-            : driveData.connected
-              ? 'connected'
-              : 'disconnected';
-        const driveRec: ServerChannelRecord = {
-          platform: 'drive',
-          channelName: driveData.accountName || (driveData.email ? `Google Drive (${driveData.email})` : 'Google Drive Storage'),
-          handleOrUrl: driveData.folderUrl || driveData.email || 'Chưa liên kết Google Drive',
-          emailOrId: driveData.email || '',
-          maskedToken: driveData.maskedToken || '',
-          verificationMode: driveData.verificationMode || '',
-          hasRefreshToken: Boolean(driveData.hasRefreshToken),
-          connectedAt: driveData.connectedAt || '',
-          status: driveStatus,
-        };
-        next = mergeServerChannelRecord(next, driveRec);
-      }
-
-      if (changed) {
+      if (res.hasAuthoritativeChannels || res.hasAuthoritativeDrive) {
         const prevSerialized = JSON.stringify(channelsRef.current);
-        const nextSerialized = JSON.stringify(next);
+        const nextSerialized = JSON.stringify(res.channels);
         if (nextSerialized !== prevSerialized) {
-          setChannels(next);
-          onUpdateChannelsRef.current?.(next, true);
+          setChannels(res.channels);
+          onUpdateChannelsRef.current?.(res.channels, true);
+        }
+        if (res.hasAuthoritativeDrive) {
+          onUpdateDriveRef.current?.(res.driveEmail, res.driveConnected, true);
         }
       }
     });
@@ -469,20 +320,22 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       setIsSubmittingLogin(false);
 
       if (msg.success && msg.channel) {
-        const updated = mergeServerChannelRecord(channelsRef.current, msg.channel as ServerChannelRecord);
+        const rec = msg.channel as ServerChannelRecord;
+        const updated = mergeServerChannelRecord(channelsRef.current, rec, DEFAULT_CHANNELS);
         setChannels(updated);
         onUpdateChannelsRef.current?.(updated);
-        if (msg.platform === 'drive' && msg.channel.emailOrId) {
+        if (msg.platform === 'drive') {
           try {
-            localStorage.setItem('synapes_drive_email', msg.channel.emailOrId);
+            if (rec.emailOrId) localStorage.setItem('synapes_drive_email', rec.emailOrId);
             localStorage.setItem('synapes_drive_connected', 'true');
           } catch {
             // ignore storage error
           }
+          onUpdateDriveRef.current?.(rec.emailOrId || '', true, true);
         }
         setLoginModalPlatform(null);
         setAuthError(null);
-        showToast(msg.message || `Đã xác thực OAuth và liên kết kênh "${msg.channel.channelName}" thành công!`);
+        showToast(msg.message || `Đã xác thực OAuth và liên kết kênh "${rec.channelName}" thành công!`);
       } else {
         setAuthError(msg.message || 'Xác thực OAuth 2.0 thất bại.');
       }
@@ -616,12 +469,13 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         return;
       }
 
-      if (popup && !popup.closed) {
-        popup.location.href = data.authUrl;
-        popup.focus();
+      let activePopup: Window | null = popup;
+      if (activePopup && !activePopup.closed) {
+        activePopup.location.href = data.authUrl;
+        activePopup.focus();
       } else {
-        const reopened = window.open(data.authUrl, `synapes_${providerKey}_oauth`, 'width=560,height=720');
-        if (!reopened) {
+        activePopup = window.open(data.authUrl, `synapes_${providerKey}_oauth`, 'width=560,height=720');
+        if (!activePopup) {
           setIsSubmittingLogin(false);
           setAuthError('Trình duyệt đã chặn cửa sổ popup OAuth. Vui lòng cho phép popup cho trang web này rồi bấm thử lại.');
           return;
@@ -631,25 +485,62 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       stopOAuthPoll();
       const startedAt = Date.now();
       const activeCodeForSync = currentUser?.code || '';
+      const prevChan = channelsRef.current.find((c) => c.platform === plat);
+      const prevStatus = prevChan?.status || 'disconnected';
+      const prevTokenHint = prevChan?.tokenExpiry || '';
+      const prevConnectedAt = prevChan?.connectedAt || '';
+
       oauthPollTimerRef.current = window.setInterval(() => {
-        if ((popup && popup.closed) || Date.now() - startedAt > 180000) {
+        if ((activePopup && activePopup.closed) || Date.now() - startedAt > 180000) {
           stopOAuthPoll();
           setIsSubmittingLogin(false);
           if (activeCodeForSync) {
-            fetch('/api/channels/status', {
-              credentials: 'include',
-              headers: { ...getAuthHeaders(activeCodeForSync) },
-            })
-              .then((r) => (r.ok ? r.json() : null))
-              .then((st) => {
-                const rec = st?.channels?.[plat] as ServerChannelRecord | undefined;
-                if (rec && rec.status === 'connected') {
-                  const updated = mergeServerChannelRecord(channelsRef.current, rec);
-                  setChannels(updated);
-                  onUpdateChannelsRef.current?.(updated, true);
+            void fetchLiveChannelsAndDriveForUser(activeCodeForSync, channelsRef.current, DEFAULT_CHANNELS)
+              .then((liveRes) => {
+                const rec = liveRes.serverChannelsMap[plat];
+                if (!rec) {
+                  setAuthError(
+                    'Cửa sổ xác thực OAuth đã đóng trước khi hoàn tất liên kết. Vui lòng thử lại hoặc kiểm tra quyền đã cấp.'
+                  );
+                  return;
+                }
+                if (rec.status === 'disconnected') {
+                  setAuthError(
+                    'Cửa sổ xác thực OAuth đã đóng trước khi hoàn tất liên kết. Vui lòng thử lại hoặc kiểm tra quyền đã cấp.'
+                  );
+                  return;
+                }
+                if (rec.status === 'reauth_needed') {
+                  setChannels(liveRes.channels);
+                  onUpdateChannelsRef.current?.(liveRes.channels, true);
+                  setAuthError('OAuth Token của kênh này đã hết hạn hoặc bị từ chối. Vui lòng cấp quyền lại.');
+                  return;
+                }
+                const nextChan = liveRes.channels.find((c) => c.platform === plat);
+                const changedSinceStart =
+                  prevStatus !== 'connected' ||
+                  (nextChan?.tokenExpiry && nextChan.tokenExpiry !== prevTokenHint) ||
+                  (nextChan?.connectedAt && nextChan.connectedAt !== prevConnectedAt);
+
+                if (rec.status === 'connected' && changedSinceStart) {
+                  setChannels(liveRes.channels);
+                  onUpdateChannelsRef.current?.(liveRes.channels, true);
+                  if (plat === 'drive') {
+                    try {
+                      if (rec.emailOrId) localStorage.setItem('synapes_drive_email', rec.emailOrId);
+                      localStorage.setItem('synapes_drive_connected', 'true');
+                    } catch {
+                      // ignore storage error
+                    }
+                    onUpdateDriveRef.current?.(rec.emailOrId || '', true, true);
+                  }
                   setLoginModalPlatform(null);
                   setAuthError(null);
                   showToast(`Đã liên kết ${rec.channelName || plat.toUpperCase()} thành công!`);
+                } else {
+                  setAuthError(
+                    'Quá trình xác thực OAuth chưa ghi nhận thay đổi mới. Nếu bạn vừa hủy cửa sổ đăng nhập, hãy bấm lại để thử.'
+                  );
                 }
               })
               .catch(() => {});
@@ -713,23 +604,30 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         }
       }
 
-      const updated = mergeServerChannelRecord(channelsRef.current, {
-        platform: plat,
-        channelName: data.channelName || channelNameClean,
-        handleOrUrl: data.handleOrUrl || handleClean,
-        emailOrId: data.emailOrId || emailOrIdClean,
-        avatarUrl: data.avatarUrl || '',
-        channelId: data.channelId || '',
-        maskedToken: data.maskedToken,
-        status: 'connected',
-        verificationMode: data.verificationMode,
-        grantedScopes: data.grantedScopes,
-        connectedAt: data.connectedAt || new Date().toISOString(),
-        stats: data.stats,
-      });
+      const updated = mergeServerChannelRecord(
+        channelsRef.current,
+        {
+          platform: plat,
+          channelName: data.channelName || channelNameClean,
+          handleOrUrl: data.handleOrUrl || handleClean,
+          emailOrId: data.emailOrId || emailOrIdClean,
+          avatarUrl: data.avatarUrl || '',
+          channelId: data.channelId || '',
+          maskedToken: data.maskedToken,
+          status: 'connected',
+          verificationMode: data.verificationMode,
+          grantedScopes: data.grantedScopes,
+          connectedAt: data.connectedAt || new Date().toISOString(),
+          stats: data.stats,
+        },
+        DEFAULT_CHANNELS
+      );
 
       setChannels(updated);
       onUpdateChannels?.(updated);
+      if (plat === 'drive') {
+        onUpdateDrive?.(data.emailOrId || emailOrIdClean, true, true);
+      }
       showToast(data.message || `Đã xác thực và liên kết tài khoản ${data.channelName || channelNameClean} thành công!`);
       setLoginModalPlatform(null);
     } catch (err) {
@@ -794,6 +692,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
 
     setChannels(updated);
     onUpdateChannels?.(updated);
+    if (resolvedPlatform === 'drive') {
+      onUpdateDrive?.('', false, true);
+    }
     showToast(`Đã ngắt kết nối tài khoản ${name}.`);
   };
 
@@ -814,11 +715,15 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && data?.success) {
-        const updated = mergeServerChannelRecord(channelsRef.current, {
-          platform: channel.platform,
-          ...data,
-          status: 'connected',
-        });
+        const updated = mergeServerChannelRecord(
+          channelsRef.current,
+          {
+            platform: channel.platform,
+            ...data,
+            status: 'connected',
+          },
+          DEFAULT_CHANNELS
+        );
         setChannels(updated);
         onUpdateChannels?.(updated);
         showToast(
@@ -826,10 +731,14 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         );
       } else {
         if (resp.status === 401 || data?.status === 'reauth_needed') {
-          const updated = mergeServerChannelRecord(channelsRef.current, {
-            platform: channel.platform,
-            status: 'reauth_needed',
-          });
+          const updated = mergeServerChannelRecord(
+            channelsRef.current,
+            {
+              platform: channel.platform,
+              status: 'reauth_needed',
+            },
+            DEFAULT_CHANNELS
+          );
           setChannels(updated);
           onUpdateChannels?.(updated);
         }
@@ -1323,11 +1232,21 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   )}
 
                   {providerServerConfigured ? (
-                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] flex items-start gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
-                      <span>
-                        Máy chủ đã cấu hình sẵn <strong>{providerDisplayName} OAuth 2.0</strong>. Nhấn nút bên dưới để mở trang đăng nhập chính thức và tự động đồng bộ kênh + gia hạn Token an toàn.
-                      </span>
+                    <div className="space-y-2">
+                      <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] flex items-start gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
+                        <span>
+                          Máy chủ đã cấu hình sẵn <strong>{providerDisplayName} OAuth 2.0</strong>. Nhấn nút bên dưới để mở trang đăng nhập chính thức và tự động đồng bộ kênh + gia hạn Token an toàn.
+                        </span>
+                      </div>
+                      {isFacebook && !providersConfig?.facebook?.hasPagePublishScopes && (
+                        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] flex items-start gap-2">
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0 mt-0.5" />
+                          <span>
+                            Máy chủ Meta đang chạy chế độ <strong>Đăng nhập tiêu chuẩn</strong> (<code className="font-mono">public_profile</code>). Để 1-Click OAuth lấy danh sách Fanpage &amp; tự động đăng video, quản trị viên cần cấu hình <code className="font-mono">META_OAUTH_SCOPES=public_profile,pages_show_list,pages_read_engagement,pages_manage_posts</code> (hoặc dán Page Access Token ở <strong>Tab 2</strong>).
+                          </span>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] space-y-2.5">

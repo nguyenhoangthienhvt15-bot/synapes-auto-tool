@@ -50,11 +50,16 @@ export {
   _splitTextSafeForGoogleTts,
 };
 
-const CHANNELS_REGISTRY_FILE = path.resolve(process.cwd(), 'data', 'social_channels_registry.json');
-const DRIVE_REGISTRY_FILE = path.resolve(process.cwd(), 'data', 'drive_connection_registry.json');
-const DRIVE_ARCHIVES_DIR = path.resolve(process.cwd(), 'data', 'drive_archives');
-const USER_PROFILES_DIR = path.resolve(process.cwd(), 'data', 'user_profiles');
-const PLATFORM_TRAFFIC_FILE = path.resolve(process.cwd(), 'data', 'platform_traffic.json');
+export function resolveDataDir() {
+  const customDir = String(process.env.SYNAPES_DATA_DIR || '').trim();
+  return customDir ? path.resolve(customDir) : path.resolve(process.cwd(), 'data');
+}
+
+const CHANNELS_REGISTRY_FILE = path.join(resolveDataDir(), 'social_channels_registry.json');
+const DRIVE_REGISTRY_FILE = path.join(resolveDataDir(), 'drive_connection_registry.json');
+const DRIVE_ARCHIVES_DIR = path.join(resolveDataDir(), 'drive_archives');
+const USER_PROFILES_DIR = path.join(resolveDataDir(), 'user_profiles');
+const PLATFORM_TRAFFIC_FILE = path.join(resolveDataDir(), 'platform_traffic.json');
 
 function readJsonRegistry(filePath, fallback) {
   try {
@@ -816,11 +821,6 @@ export function getTrustedClientIp(req) {
 const AUTH_SYNC_SECRET = resolveRequiredSecret(['SYNAPES_SYNC_SECRET', 'WEBHOOK_SECRET'], 'webhook_sync');
 const AUTH_TOKEN_SECRET = resolveRequiredSecret(['JWT_SECRET', 'SYNAPES_AUTH_SECRET'], 'jwt_auth');
 const VAULT_ROOT_SECRET = resolveRequiredSecret(['MASTER_VAULT_KEY', 'SYNAPES_VAULT_KEY'], 'vault_master');
-
-function resolveDataDir() {
-  const customDir = String(process.env.SYNAPES_DATA_DIR || '').trim();
-  return customDir ? path.resolve(customDir) : path.resolve(process.cwd(), 'data');
-}
 
 const AUTH_DIRECTORY_FILE = path.join(resolveDataDir(), 'auth_directory.json');
 const RUNTIME_SYNC_STATE_FILE = path.join(resolveDataDir(), 'runtime_sync_state.json');
@@ -2489,7 +2489,7 @@ export async function handleStudioApiRequest(req, res) {
   const rawUrl = req.url || '/';
   const cleanUrl = rawUrl.split('?')[0].split('#')[0];
 
-  if (!cleanUrl.startsWith('/api/')) {
+  if (!cleanUrl.startsWith('/api/') && !(cleanUrl === '/data-deletion' && req.method === 'POST')) {
     return false;
   }
 
@@ -2548,6 +2548,7 @@ export async function handleStudioApiRequest(req, res) {
     DRIVE_ARCHIVES_DIR,
     USER_PROFILES_DIR,
     PLATFORM_TRAFFIC_FILE,
+    DATA_DIR: resolveDataDir(),
     constantTimeVerify,
     getTrustedClientIp,
     requireUserAuth,
@@ -5201,7 +5202,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
         dockerWorkerConfigured: isDockerWorkerConfigured,
         updatedAt: now,
       };
-      const stitchDir = path.resolve(process.cwd(), 'data', 'drive_archives');
+      const stitchDir = DRIVE_ARCHIVES_DIR;
       const stitchPath = path.join(stitchDir, `stitch_master_${safeProjId}.json`);
       const stitchWriteOk = await withFileLock(stitchPath, () => {
         if (fs.existsSync(stitchPath)) {
@@ -5231,7 +5232,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
       if (ffmpegInstalled && Array.isArray(clips) && clips.length > 0) {
         try {
           const userDirName = String(auth.userCode || 'PUBLIC').trim().toUpperCase().replace(/[^A-Za-z0-9_-]/g, '_') || 'PUBLIC';
-          const userVideosDir = path.resolve(process.cwd(), 'data', 'rendered_videos', userDirName);
+          const userVideosDir = path.join(resolveDataDir(), 'rendered_videos', userDirName);
           const resolvedClipPaths = [];
           const renderJobsMap = globalThis.__SYNAPES_RENDER_JOBS;
           for (const clip of clips) {
@@ -5354,6 +5355,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
   }
 
   if (
+    cleanUrl === '/data-deletion' ||
     cleanUrl.startsWith('/api/oauth/') ||
     cleanUrl.startsWith('/api/channels/') ||
     cleanUrl.startsWith('/api/drive/') ||

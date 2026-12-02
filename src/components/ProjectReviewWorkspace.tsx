@@ -273,6 +273,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
     };
 
     const verifiedChannels: string[] = [];
+    const uploadedPlatforms: string[] = [];
     const failedChannels: string[] = [];
     const ytUploadNotes: string[] = [];
     const manualExportNotes: string[] = [];
@@ -285,16 +286,83 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
     let localVideoBlob: Blob | null = selectedYoutubeVideoFile;
     let localVideoMime = selectedYoutubeVideoFile?.type || 'video/mp4';
-    if (!localVideoBlob && project.videoUrl && (project.videoUrl.startsWith('blob:') || project.videoUrl.startsWith('data:video/'))) {
-      try {
-        const bRes = await fetch(project.videoUrl);
-        if (bRes.ok) {
-          localVideoBlob = await bRes.blob();
-          if (localVideoBlob.type) localVideoMime = localVideoBlob.type;
-        }
-      } catch {
-        localVideoBlob = null;
+    let remoteVideoUrl = '';
+    let videoTooLargeNote = '';
+
+    const isLikelyVideoSource = (u: string): boolean => {
+      const clean = u.trim();
+      if (!clean) return false;
+      if (clean.startsWith('data:video/') || clean.startsWith('/api/render-jobs/saved') || clean.startsWith('/api/video-proxy')) {
+        return true;
       }
+      if (/^https?:\/\/.+\.(mp4|webm|mov|m4v)(\?|$)/i.test(clean)) return true;
+      return false;
+    };
+
+    const candidateSources: string[] = [];
+    if (project.videoUrl && project.videoUrl.trim()) {
+      candidateSources.push(project.videoUrl.trim());
+    }
+    for (const sc of project.storyboard || []) {
+      if (sc.clipUrl && sc.clipUrl.trim()) candidateSources.push(sc.clipUrl.trim());
+      if (sc.customMediaUrl && isLikelyVideoSource(sc.customMediaUrl)) {
+        candidateSources.push(sc.customMediaUrl.trim());
+      }
+    }
+
+    if (!localVideoBlob) {
+      for (const candidate of candidateSources) {
+        if (candidate.startsWith('blob:') || candidate.startsWith('data:video/')) {
+          try {
+            const bRes = await fetch(candidate);
+            if (bRes.ok) {
+              const b = await bRes.blob();
+              if (b.size > 0) {
+                if (b.size <= 40 * 1024 * 1024) {
+                  localVideoBlob = b;
+                  if (b.type) localVideoMime = b.type;
+                  break;
+                } else {
+                  videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
+                }
+              }
+            }
+          } catch {
+            // Stale blob URL after refresh — continue checking server-saved clipUrl / remote URL
+          }
+        } else if (
+          candidate.startsWith('/api/render-jobs/saved') ||
+          candidate.startsWith('/api/video-proxy') ||
+          /^https:\/\//i.test(candidate)
+        ) {
+          remoteVideoUrl = candidate;
+          break;
+        }
+      }
+    }
+
+    let preparedVideoPayload: { videoBase64?: string; videoUrl?: string; mimeType?: string } | null = null;
+    if (localVideoBlob && localVideoBlob.size > 0) {
+      if (localVideoBlob.size <= 40 * 1024 * 1024) {
+        const buf = await localVideoBlob.arrayBuffer();
+        preparedVideoPayload = {
+          videoBase64: arrayBufferToBase64(buf),
+          mimeType: localVideoMime,
+        };
+      } else {
+        videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
+      }
+    } else if (remoteVideoUrl) {
+      preparedVideoPayload = {
+        videoUrl: remoteVideoUrl,
+        mimeType: localVideoMime,
+      };
+    }
+
+    let publishAtIso: string | undefined;
+    if (isScheduled) {
+      const parsedDt = new Date(`${dStr}T${tStr}:00`);
+      if (!Number.isNaN(parsedDt.getTime())) publishAtIso = parsedDt.toISOString();
     }
 
     for (let i = 0; i < targets.length; i++) {
@@ -314,19 +382,12 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
         if (resp.ok && data?.success) {
           verifiedChannels.push(pf);
           if (pf === 'facebook' || pf === 'tiktok') {
-            if (localVideoBlob && localVideoBlob.size > 0 && localVideoBlob.size <= 40 * 1024 * 1024) {
+            if (preparedVideoPayload) {
               setPublishStepText(
                 pf === 'facebook'
                   ? 'Đang tải video lên Meta Graph API v21.0 (Facebook)...'
                   : 'Đang tải video lên TikTok Content Posting API v2...'
               );
-              const buf = await localVideoBlob.arrayBuffer();
-              const videoBase64 = arrayBufferToBase64(buf);
-              let publishAtIso: string | undefined;
-              if (isScheduled) {
-                const parsedDt = new Date(`${dStr}T${tStr}:00`);
-                if (!Number.isNaN(parsedDt.getTime())) publishAtIso = parsedDt.toISOString();
-              }
               const pubEndpoint = pf === 'facebook' ? '/api/channels/publish-facebook' : '/api/channels/publish-tiktok';
               const pubResp = await fetch(pubEndpoint, {
                 method: 'POST',
@@ -336,13 +397,13 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                   title: project.metadata?.title || project.title,
                   description: project.metadata?.description || project.title,
                   publishAt: publishAtIso,
-                  videoBase64,
-                  mimeType: localVideoMime,
+                  ...preparedVideoPayload,
                 }),
               });
               const pubData = await pubResp.json().catch(() => ({}));
               if (pubResp.ok && pubData?.success) {
                 ytUploadSucceeded = true;
+                uploadedPlatforms.push(pf.toUpperCase());
                 const urlOut = String(pubData.postUrl || data.handleOrUrl || '');
                 if (urlOut) verifiedPublishedUrls[pf] = urlOut;
                 ytUploadNotes.push(
@@ -355,18 +416,13 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
               }
             } else {
               if (data.handleOrUrl) verifiedPublishedUrls[pf] = data.handleOrUrl;
-              manualExportNotes.push(`${pf.toUpperCase()}: Chưa có tệp MP4/WebM để tải trực tiếp qua API`);
+              manualExportNotes.push(
+                `${pf.toUpperCase()}: ${videoTooLargeNote || 'Chưa có tệp MP4/WebM để tải trực tiếp qua API'}`
+              );
             }
           } else if (pf === 'youtube') {
-            if (localVideoBlob && localVideoBlob.size > 0 && localVideoBlob.size <= 40 * 1024 * 1024) {
+            if (preparedVideoPayload) {
               setPublishStepText('Đang tải video lên YouTube Data API v3 (Resumable Upload)...');
-              const buf = await localVideoBlob.arrayBuffer();
-              const videoBase64 = arrayBufferToBase64(buf);
-              let publishAtIso: string | undefined;
-              if (isScheduled) {
-                const parsedDt = new Date(`${dStr}T${tStr}:00`);
-                if (!Number.isNaN(parsedDt.getTime())) publishAtIso = parsedDt.toISOString();
-              }
               const pubResp = await fetch('/api/channels/publish-youtube', {
                 method: 'POST',
                 credentials: 'include',
@@ -377,13 +433,13 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                   tags: project.metadata?.tags || [],
                   privacyStatus: isScheduled ? 'private' : 'public',
                   publishAt: publishAtIso,
-                  videoBase64,
-                  mimeType: localVideoMime,
+                  ...preparedVideoPayload,
                 }),
               });
               const pubData = await pubResp.json().catch(() => ({}));
               if (pubResp.ok && pubData?.success && pubData?.videoId) {
                 ytUploadSucceeded = true;
+                uploadedPlatforms.push('YOUTUBE');
                 const watchUrl = String(pubData.watchUrl || `https://www.youtube.com/watch?v=${pubData.videoId}`);
                 verifiedPublishedUrls.youtube = watchUrl;
                 ytUploadNotes.push(
@@ -397,9 +453,8 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
             } else {
               if (data.handleOrUrl) verifiedPublishedUrls.youtube = data.handleOrUrl;
               ytUploadNotes.push(
-                localVideoBlob && localVideoBlob.size > 40 * 1024 * 1024
-                  ? 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.'
-                  : 'Chưa có tệp MP4/WebM (hãy xuất WebCodecs MP4 hoặc chọn file video) để tự động tải lên YouTube API.'
+                videoTooLargeNote ||
+                  'Chưa có tệp MP4/WebM (hãy xuất WebCodecs MP4, render clip, hoặc chọn file video) để tự động tải lên YouTube API.'
               );
             }
           }
@@ -461,8 +516,9 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
     }
 
     if (ytUploadSucceeded) {
+      const targetNames = uploadedPlatforms.length > 0 ? uploadedPlatforms.join(', ') : 'MXH';
       setPublishStepText(
-        `Đã tải video thật lên YouTube Data API v3! ${detailNotes.join(' · ')}`
+        `Đã tải video thành công lên ${targetNames}! ${detailNotes.join(' · ')}`
       );
       onUpdateProject({
         ...project,
@@ -1049,11 +1105,11 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                   type="button"
                   onClick={() => youtubeUploadInputRef.current?.click()}
                   className="btn-secondary text-xs cursor-pointer"
-                  title="Chọn tệp MP4/WebM để tải lên trực tiếp qua YouTube Data API v3 (tối đa 40MB)"
+                  title="Chọn tệp MP4/WebM để tải lên trực tiếp các kênh đã liên kết (tối đa 40MB)"
                 >
                   <Upload className="w-3.5 h-3.5 text-zinc-500" />
                   <span className="max-w-[140px] truncate">
-                    {selectedYoutubeVideoFile ? selectedYoutubeVideoFile.name : 'Chọn MP4 YouTube'}
+                    {selectedYoutubeVideoFile ? selectedYoutubeVideoFile.name : 'Chọn Video MP4/WebM'}
                   </span>
                 </button>
                 <button

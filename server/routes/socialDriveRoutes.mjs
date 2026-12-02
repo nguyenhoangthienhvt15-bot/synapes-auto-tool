@@ -457,6 +457,7 @@ export async function handleSocialDriveRoutes(ctx) {
     CHANNELS_REGISTRY_FILE,
     DRIVE_REGISTRY_FILE,
     DRIVE_ARCHIVES_DIR,
+    DATA_DIR,
     constantTimeVerify,
     requireUserAuth,
     readJsonBody,
@@ -466,8 +467,28 @@ export async function handleSocialDriveRoutes(ctx) {
     withFileLock,
     encryptSecretAes256Gcm,
     decryptSecretAes256Gcm,
+    resolveAndValidateSafeUrl,
     safeOutboundFetch,
   } = ctx;
+
+  const effectiveDataDir = DATA_DIR || path.resolve(process.cwd(), 'data');
+
+  const readRawTextBody = (request, maxBytes = 64 * 1024) =>
+    new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      request.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          request.destroy();
+          reject(new Error('Payload Too Large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      request.on('error', reject);
+    });
 
   const sealOAuthState = (payloadObj) => {
     const nonce = crypto.randomBytes(16).toString('hex');
@@ -1034,7 +1055,10 @@ export async function handleSocialDriveRoutes(ctx) {
             maskedToken: masked,
             encryptedOAuthToken: encryptSecretAes256Gcm(accessToken),
             ...(refreshToken ? { encryptedRefreshToken: encryptSecretAes256Gcm(refreshToken), hasRefreshToken: true } : {}),
-            oauthClientId: pending.clientId,
+            oauthClientId: resolvedGoogleClientId,
+            ...(resolvedGoogleClientSecret && pending.clientSecret !== '__ENV__'
+              ? { encryptedClientSecret: encryptSecretAes256Gcm(resolvedGoogleClientSecret) }
+              : {}),
             verificationMode: 'google_oauth2_pkce_verified',
             connectedAt: nowIso,
             connected: true,
@@ -1103,6 +1127,15 @@ export async function handleSocialDriveRoutes(ctx) {
           hasAppId: Boolean(metaAppId),
           redirectUri: metaRedirectUri,
           scopes: FACEBOOK_OAUTH_SCOPES,
+          hasPagePublishScopes:
+            FACEBOOK_OAUTH_SCOPES.includes('pages_manage_posts') &&
+            FACEBOOK_OAUTH_SCOPES.includes('pages_show_list'),
+          recommendedPageScopes: [
+            'public_profile',
+            'pages_show_list',
+            'pages_read_engagement',
+            'pages_manage_posts',
+          ],
         },
         tiktok: {
           serverConfigured: Boolean(tiktokClientKey && tiktokClientSecret),
@@ -1361,6 +1394,79 @@ export async function handleSocialDriveRoutes(ctx) {
       });
       res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': cspHeader });
       res.end(html);
+      return true;
+    }
+  }
+
+  // Meta Data Deletion Request Callback (POST /data-deletion or /api/oauth/facebook/data-deletion with signed_request)
+  if ((cleanUrl === '/data-deletion' || cleanUrl === '/api/oauth/facebook/data-deletion') && req.method === 'POST') {
+    try {
+      const metaAppSecret = String(process.env.META_APP_SECRET || '').trim();
+      if (!metaAppSecret) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'META_APP_SECRET chưa được cấu hình trên máy chủ.' }));
+        return true;
+      }
+      const rawBody = await readRawTextBody(req, 64 * 1024);
+      const params = new URLSearchParams(rawBody);
+      let signedRequest = String(params.get('signed_request') || '').trim();
+      if (!signedRequest && rawBody.trim().startsWith('{')) {
+        try {
+          signedRequest = String(JSON.parse(rawBody)?.signed_request || '').trim();
+        } catch {
+          signedRequest = '';
+        }
+      }
+      const dotIdx = signedRequest.indexOf('.');
+      if (dotIdx <= 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Thiếu hoặc sai định dạng signed_request.' }));
+        return true;
+      }
+      const encodedSig = signedRequest.slice(0, dotIdx);
+      const encodedPayload = signedRequest.slice(dotIdx + 1);
+      const sigBuf = Buffer.from(encodedSig.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+      const expectedSigBuf = crypto.createHmac('sha256', metaAppSecret).update(encodedPayload).digest();
+      if (sigBuf.length !== expectedSigBuf.length || !crypto.timingSafeEqual(sigBuf, expectedSigBuf)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, error: 'Chữ ký signed_request của Meta không hợp lệ.' }));
+        return true;
+      }
+
+      const decodedPayload = JSON.parse(
+        Buffer.from(encodedPayload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+      );
+      const metaUserId = String(decodedPayload?.user_id || '').trim();
+      if (metaUserId) {
+        await withFileLock(CHANNELS_REGISTRY_FILE, () => {
+          const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
+          let mutated = false;
+          for (const [uCode, uMap] of Object.entries(registry)) {
+            const fb = uMap?.facebook;
+            if (fb && (String(fb.channelId || '') === metaUserId || String(fb.emailOrId || '') === metaUserId)) {
+              delete registry[uCode].facebook;
+              mutated = true;
+            }
+          }
+          if (mutated) {
+            writeJsonRegistry(CHANNELS_REGISTRY_FILE, registry);
+          }
+        });
+      }
+
+      const confirmationCode = `del_${crypto.createHash('sha256').update(`${metaUserId}:${Date.now()}`).digest('hex').slice(0, 16)}`;
+      const reqOrigin = resolveRequestOrigin(req);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          url: `${reqOrigin}/data-deletion?code=${encodeURIComponent(confirmationCode)}`,
+          confirmation_code: confirmationCode,
+        })
+      );
+      return true;
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
       return true;
     }
   }
@@ -2126,6 +2232,150 @@ export async function handleSocialDriveRoutes(ctx) {
   }
 
   // --------------------------------------------------------------------------
+  // SHARED VIDEO BINARY RESOLVER FOR SOCIAL PUBLISH (Base64 / Saved Job / HTTPS URL)
+  // --------------------------------------------------------------------------
+  const resolvePublishVideoBuffer = async ({ body, userCode, defaultMime = 'video/mp4', platformLabel = 'MXH' }) => {
+    const rawVideo = String(body?.videoBase64 || '').trim();
+    const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
+    let mimeType = String(body?.mimeType || (base64Match ? base64Match[1] : defaultMime)).toLowerCase();
+    const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
+
+    if (base64Payload && base64Payload.length >= 128) {
+      const videoBuffer = Buffer.from(base64Payload, 'base64');
+      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INVALID_VIDEO_SIZE',
+          error: `Kích thước tệp video không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).`,
+        };
+      }
+      return { ok: true, videoBuffer, mimeType };
+    }
+
+    let rawUrlSource = String(body?.videoUrl || '').trim();
+    let jobId = String(body?.savedJobId || '').trim();
+    if (!jobId && rawUrlSource.startsWith('/api/render-jobs/saved')) {
+      try {
+        const u = new URL(rawUrlSource, 'http://localhost');
+        jobId = String(u.searchParams.get('jobId') || '').trim();
+      } catch {
+        jobId = '';
+      }
+    }
+    if (rawUrlSource.startsWith('/api/video-proxy')) {
+      try {
+        const u = new URL(rawUrlSource, 'http://localhost');
+        rawUrlSource = String(u.searchParams.get('url') || '').trim();
+      } catch {
+        rawUrlSource = '';
+      }
+    }
+
+    if (jobId) {
+      let record = globalThis.__SYNAPES_RENDER_JOBS instanceof Map ? globalThis.__SYNAPES_RENDER_JOBS.get(jobId) : null;
+      if (!record) {
+        const jobsFile = path.join(effectiveDataDir, 'render_jobs.json');
+        const list = readJsonRegistry(jobsFile, []);
+        if (Array.isArray(list)) {
+          record = list.find((j) => j && String(j.jobId || '').trim() === jobId) || null;
+        }
+      }
+      if (!record) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'SAVED_VIDEO_NOT_FOUND',
+          error: 'Không tìm thấy tệp video đã lưu trên máy chủ cho dự án này.',
+        };
+      }
+      if (record.ownerUserCode && String(record.ownerUserCode).trim().toUpperCase() !== userCode.toUpperCase()) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN_CROSS_USER',
+          error: 'Không có quyền xuất bản tệp video thuộc tài khoản khác.',
+        };
+      }
+      if (record.savedFilePath) {
+        const videosRoot = path.resolve(effectiveDataDir, 'rendered_videos');
+        const resolvedPath = path.resolve(String(record.savedFilePath));
+        const rel = path.relative(videosRoot, resolvedPath);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(resolvedPath)) {
+          const videoBuffer = fs.readFileSync(resolvedPath);
+          if (videoBuffer.length >= 512 && videoBuffer.length <= 48 * 1024 * 1024) {
+            return {
+              ok: true,
+              videoBuffer,
+              mimeType: String(record.savedContentType || mimeType || 'video/mp4').toLowerCase(),
+            };
+          }
+          return {
+            ok: false,
+            statusCode: 400,
+            code: 'INVALID_VIDEO_SIZE',
+            error: `Kích thước tệp video đã lưu không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).`,
+          };
+        }
+      }
+      const fallbackRemote = String(record.upstreamVideoUrl || record.videoUrl || '').trim();
+      if (/^https:\/\//i.test(fallbackRemote)) {
+        rawUrlSource = fallbackRemote;
+      }
+    }
+
+    if (/^https:\/\//i.test(rawUrlSource)) {
+      if (typeof resolveAndValidateSafeUrl === 'function') {
+        const safety = await resolveAndValidateSafeUrl(rawUrlSource);
+        if (!safety.ok) {
+          return {
+            ok: false,
+            statusCode: 403,
+            code: 'SSRF_BLOCKED_VIDEO_URL',
+            error: `URL video bị chặn bởi chính sách bảo mật SSRF (${safety.reason || 'unsafe_url'}).`,
+          };
+        }
+      }
+      const vidRes = await safeOutboundFetch(rawUrlSource, {
+        method: 'GET',
+        headers: { Accept: 'video/*,application/octet-stream,*/*' },
+        timeoutMs: 45000,
+        maxBytes: 48 * 1024 * 1024,
+      });
+      if (!vidRes.ok) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'VIDEO_URL_FETCH_FAILED',
+          error: `Không thể tải video từ URL dự án (HTTP ${vidRes.status}).`,
+        };
+      }
+      const ab = await vidRes.arrayBuffer();
+      const videoBuffer = Buffer.from(ab);
+      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INVALID_VIDEO_SIZE',
+          error: `Kích thước tệp video tải về không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).`,
+        };
+      }
+      const hdrCt = String(vidRes.headers?.get?.('content-type') || '').toLowerCase();
+      if (hdrCt.includes('webm') || /\.webm(\?|$)/i.test(rawUrlSource)) mimeType = 'video/webm';
+      else if (hdrCt.includes('quicktime') || /\.mov(\?|$)/i.test(rawUrlSource)) mimeType = 'video/quicktime';
+      else if (hdrCt.startsWith('video/')) mimeType = hdrCt.split(';')[0].trim();
+      return { ok: true, videoBuffer, mimeType };
+    }
+
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'MISSING_VIDEO_BINARY',
+      error: `Thiếu dữ liệu video (.webm/.mp4) hợp lệ để tải lên ${platformLabel}.`,
+    };
+  };
+
+  // --------------------------------------------------------------------------
   // REAL YOUTUBE DATA API V3 RESUMABLE UPLOAD & SCHEDULED PUBLISH (/api/channels/publish-youtube)
   // --------------------------------------------------------------------------
   if (cleanUrl === '/api/channels/publish-youtube' && req.method === 'POST') {
@@ -2161,39 +2411,24 @@ export async function handleSocialDriveRoutes(ctx) {
         publishAtIso = new Date(parsedMs).toISOString();
       }
 
-      const rawVideo = String(body.videoBase64 || '').trim();
-      const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
-      const mimeType = String(body.mimeType || (base64Match ? base64Match[1] : 'video/webm')).toLowerCase();
-      const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
-
       if (!title) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: false, error: 'Thiếu tiêu đề video YouTube.' }));
         return true;
       }
-      if (!base64Payload || base64Payload.length < 128) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(
-          JSON.stringify({
-            success: false,
-            code: 'MISSING_VIDEO_BINARY',
-            error: 'Thiếu dữ liệu video (.webm/.mp4) đã xuất để tải lên YouTube Data API v3.',
-          })
-        );
-        return true;
-      }
 
-      const videoBuffer = Buffer.from(base64Payload, 'base64');
-      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: `Kích thước tệp video không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).`,
-          })
-        );
+      const resolvedVid = await resolvePublishVideoBuffer({
+        body,
+        userCode,
+        defaultMime: 'video/webm',
+        platformLabel: 'YouTube Data API v3',
+      });
+      if (!resolvedVid.ok) {
+        res.writeHead(resolvedVid.statusCode || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: resolvedVid.code, error: resolvedVid.error }));
         return true;
       }
+      const { videoBuffer, mimeType } = resolvedVid;
 
       const tokenRes = await resolveValidGoogleOAuthTokenForUser(userCode, 'youtube');
       if (!tokenRes.ok) {
@@ -2314,22 +2549,23 @@ export async function handleSocialDriveRoutes(ctx) {
 
       const title = String(body.title || '').trim().slice(0, 255);
       const description = String(body.description || '').trim().slice(0, 5000);
-      const rawVideo = String(body.videoBase64 || '').trim();
-      const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
-      const mimeType = String(body.mimeType || (base64Match ? base64Match[1] : 'video/mp4')).toLowerCase();
-      const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
-
-      if (!title || !base64Payload || base64Payload.length < 128) {
+      if (!title) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ success: false, code: 'MISSING_VIDEO_BINARY', error: 'Thiếu tiêu đề hoặc dữ liệu video hợp lệ để tải lên Meta Graph API.' }));
+        res.end(JSON.stringify({ success: false, code: 'MISSING_TITLE', error: 'Thiếu tiêu đề video để tải lên Meta Graph API.' }));
         return true;
       }
-      const videoBuffer = Buffer.from(base64Payload, 'base64');
-      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ success: false, error: `Kích thước tệp video không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).` }));
+      const resolvedVid = await resolvePublishVideoBuffer({
+        body,
+        userCode,
+        defaultMime: 'video/mp4',
+        platformLabel: 'Meta Graph API',
+      });
+      if (!resolvedVid.ok) {
+        res.writeHead(resolvedVid.statusCode || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: resolvedVid.code, error: resolvedVid.error }));
         return true;
       }
+      const { videoBuffer, mimeType } = resolvedVid;
 
       const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
       const fbRec = registry[userCode]?.facebook;
@@ -2440,22 +2676,23 @@ export async function handleSocialDriveRoutes(ctx) {
       const userCode = auth.userCode;
 
       const title = String(body.title || '').trim().slice(0, 150);
-      const rawVideo = String(body.videoBase64 || '').trim();
-      const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
-      const mimeType = String(body.mimeType || (base64Match ? base64Match[1] : 'video/mp4')).toLowerCase();
-      const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
-
-      if (!title || !base64Payload || base64Payload.length < 128) {
+      if (!title) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ success: false, code: 'MISSING_VIDEO_BINARY', error: 'Thiếu tiêu đề hoặc dữ liệu video hợp lệ để tải lên TikTok Content Posting API.' }));
+        res.end(JSON.stringify({ success: false, code: 'MISSING_TITLE', error: 'Thiếu tiêu đề video để tải lên TikTok Content Posting API.' }));
         return true;
       }
-      const videoBuffer = Buffer.from(base64Payload, 'base64');
-      if (videoBuffer.length < 512 || videoBuffer.length > 48 * 1024 * 1024) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ success: false, error: `Kích thước tệp video không hợp lệ (${videoBuffer.length} bytes, tối đa 48MB).` }));
+      const resolvedVid = await resolvePublishVideoBuffer({
+        body,
+        userCode,
+        defaultMime: 'video/mp4',
+        platformLabel: 'TikTok Content Posting API',
+      });
+      if (!resolvedVid.ok) {
+        res.writeHead(resolvedVid.statusCode || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: resolvedVid.code, error: resolvedVid.error }));
         return true;
       }
+      const { videoBuffer, mimeType } = resolvedVid;
 
       const registry = readJsonRegistry(CHANNELS_REGISTRY_FILE, {});
       const ttRec = registry[userCode]?.tiktok;
@@ -2622,6 +2859,8 @@ export async function handleSocialDriveRoutes(ctx) {
         email: rec?.email || chanDrive?.emailOrId || '',
         accountName: rec?.accountName || chanDrive?.channelName || '',
         folderUrl: rec?.folderUrl || chanDrive?.handleOrUrl || '',
+        avatarUrl: chanDrive?.avatarUrl || '',
+        grantedScopes: Array.isArray(chanDrive?.grantedScopes) ? chanDrive.grantedScopes : [],
         maskedToken: rec?.maskedToken || chanDrive?.maskedToken || '',
         verificationMode: rec?.verificationMode || chanDrive?.verificationMode || '',
         hasRefreshToken: Boolean(rec?.hasRefreshToken || chanDrive?.hasRefreshToken),
@@ -2966,7 +3205,7 @@ export async function handleSocialDriveRoutes(ctx) {
     const auth = requireUserAuth(req, res, '', rawUrl);
     if (!auth) return true;
     const userCode = auth.userCode;
-    const SCHEDULE_JOBS_FILE = path.resolve(process.cwd(), 'data', 'scheduled_jobs.json');
+    const SCHEDULE_JOBS_FILE = path.join(effectiveDataDir, 'scheduled_jobs.json');
 
     try {
       if (req.method === 'GET') {

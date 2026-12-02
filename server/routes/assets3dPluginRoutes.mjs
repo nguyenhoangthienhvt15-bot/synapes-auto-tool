@@ -33,9 +33,10 @@ export async function handleAssets3dPluginRoutes(ctx) {
     isSafeExternalUrl,
     resolveAndValidateSafeUrl,
     safeOutboundFetch,
+    DATA_DIR,
   } = ctx;
 
-  const dataDir = path.resolve(process.cwd(), 'data');
+  const dataDir = DATA_DIR || path.resolve(process.cwd(), 'data');
   const renderJobsFile = path.join(dataDir, 'render_jobs.json');
   const assets3dFile = path.join(dataDir, 'assets_3d_manifests.json');
 
@@ -133,7 +134,7 @@ export async function handleAssets3dPluginRoutes(ctx) {
       if (outcome.jobRecord.status === 'completed' && !outcome.jobRecord.savedFilePath) {
         await persistRenderedVideoServer({
           record: outcome.jobRecord,
-          dataDir: path.resolve(process.cwd(), 'data'),
+          dataDir,
           resolveAndValidateSafeUrl,
           safeOutboundFetch,
         });
@@ -215,7 +216,7 @@ export async function handleAssets3dPluginRoutes(ctx) {
         return true;
       }
 
-      const videosRoot = path.resolve(process.cwd(), 'data', 'rendered_videos');
+      const videosRoot = path.join(dataDir, 'rendered_videos');
       const resolvedPath = path.resolve(String(record.savedFilePath));
       const rel = path.relative(videosRoot, resolvedPath);
       if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(resolvedPath)) {
@@ -592,7 +593,7 @@ export async function handleAssets3dPluginRoutes(ctx) {
         isSafeExternalUrl,
         resolveAndValidateSafeUrl,
         assetsMap: ASSETS_3D_JOBS,
-        dataDir: path.resolve(process.cwd(), 'data'),
+        dataDir,
         ownerUserCode: auth.userCode,
       });
 
@@ -683,7 +684,7 @@ export async function handleAssets3dPluginRoutes(ctx) {
         if (outcome.jobRecord.status === 'completed' && !outcome.jobRecord.savedFilePath) {
           await persistRenderedVideoServer({
             record: outcome.jobRecord,
-            dataDir: path.resolve(process.cwd(), 'data'),
+            dataDir,
             resolveAndValidateSafeUrl,
             safeOutboundFetch,
           });
@@ -777,7 +778,7 @@ export async function handleAssets3dPluginRoutes(ctx) {
           if (genericRecord.status === 'completed' && !genericRecord.savedFilePath) {
             await persistRenderedVideoServer({
               record: genericRecord,
-              dataDir: path.resolve(process.cwd(), 'data'),
+              dataDir,
               resolveAndValidateSafeUrl,
               safeOutboundFetch,
             });
