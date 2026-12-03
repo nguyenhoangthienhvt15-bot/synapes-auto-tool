@@ -6,6 +6,11 @@ let pgPool = null;
 let pgInitialized = false;
 let pgInitPromise = null;
 let pgDataDir = path.resolve(process.cwd(), 'data');
+let pgHydratedCount = 0;
+let pgLastMirrorAt = '';
+let pgLastError = '';
+const PG_KEY_CHAINS = new Map();
+const PG_INFLIGHT_PROMISES = new Set();
 
 const SYNCED_FILE_ALLOWLIST = new Set([
   'social_channels_registry.json',
@@ -41,7 +46,8 @@ function getOrCreatePool() {
     ...(isLocal ? {} : { ssl: { rejectUnauthorized: false } }),
   });
   pgPool.on('error', (err) => {
-    console.warn('[SYNAPES PG Vault] Pool warning:', err?.message || err);
+    pgLastError = String(err?.message || err);
+    console.warn('[SYNAPES PG Vault] Pool warning:', pgLastError);
   });
   return pgPool;
 }
@@ -53,6 +59,7 @@ export function resolveVaultKeyForFile(filePath, dataDir = pgDataDir) {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
   if (SYNCED_FILE_ALLOWLIST.has(rel)) return rel;
   if (rel.startsWith('user_profiles/') && rel.endsWith('.json')) return rel;
+  if (rel.startsWith('drive_archives/') && rel.endsWith('.json')) return rel;
   return null;
 }
 
@@ -89,11 +96,15 @@ export async function initPgVaultAndHydrateDataDir(dataDir) {
         hydratedCount++;
       }
       pgInitialized = true;
+      pgHydratedCount = hydratedCount;
+      pgLastError = '';
       console.log(`[SYNAPES PG Vault] Connected PostgreSQL & hydrated ${hydratedCount} persisted state files.`);
       return { enabled: true, hydratedCount };
     } catch (err) {
-      console.warn('[SYNAPES PG Vault] Falling back to local disk:', err?.message || err);
-      return { enabled: false, hydratedCount: 0, error: String(err?.message || err) };
+      pgLastError = String(err?.message || err);
+      pgInitPromise = null;
+      console.warn('[SYNAPES PG Vault] Falling back to local disk:', pgLastError);
+      return { enabled: false, hydratedCount: 0, error: pgLastError };
     }
   })();
 
@@ -107,27 +118,82 @@ export function scheduleMirrorJsonToPgVault(filePath, jsonText) {
   const pool = getOrCreatePool();
   if (!pool) return;
 
-  const runUpsert = async () => {
-    if (!pgInitialized) {
-      await initPgVaultAndHydrateDataDir(pgDataDir);
+  const payloadText = String(jsonText ?? '');
+  const prevChain = PG_KEY_CHAINS.get(key) || Promise.resolve();
+
+  const runUpsertWithRetry = async () => {
+    const delays = [0, 300, 900];
+    let lastErr = null;
+    for (let i = 0; i < delays.length; i += 1) {
+      if (delays[i] > 0) {
+        await new Promise((r) => setTimeout(r, delays[i]));
+      }
+      try {
+        if (!pgInitialized) {
+          await initPgVaultAndHydrateDataDir(pgDataDir);
+        }
+        await pool.query(
+          `INSERT INTO synapes_kv_store (key, value_json, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
+          [key, payloadText]
+        );
+        pgLastMirrorAt = new Date().toISOString();
+        pgLastError = '';
+        return;
+      } catch (err) {
+        lastErr = err;
+      }
     }
-    await pool.query(
-      `INSERT INTO synapes_kv_store (key, value_json, updated_at)
-       VALUES ($1, $2, NOW())
-       ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
-      [key, String(jsonText ?? '')]
-    );
+    pgLastError = String(lastErr?.message || lastErr || 'PG mirror error');
+    console.warn(`[SYNAPES PG Vault] Mirror failed after retries for ${key}:`, pgLastError);
   };
 
-  void runUpsert().catch((err) => {
-    console.warn(`[SYNAPES PG Vault] Mirror failed for ${key}:`, err?.message || err);
+  const nextTask = prevChain.catch(() => {}).then(runUpsertWithRetry);
+  PG_KEY_CHAINS.set(key, nextTask);
+  PG_INFLIGHT_PROMISES.add(nextTask);
+  void nextTask.finally(() => {
+    PG_INFLIGHT_PROMISES.delete(nextTask);
+    if (PG_KEY_CHAINS.get(key) === nextTask) {
+      PG_KEY_CHAINS.delete(key);
+    }
   });
 }
 
+export async function flushPgVaultMirrorQueue(timeoutMs = 4500) {
+  if (PG_INFLIGHT_PROMISES.size === 0) return { flushed: 0, timedOut: false };
+  const snapshot = Array.from(PG_INFLIGHT_PROMISES);
+  let timedOut = false;
+  await Promise.race([
+    Promise.allSettled(snapshot),
+    new Promise((resolve) => {
+      setTimeout(() => {
+        timedOut = true;
+        resolve(null);
+      }, Math.max(500, timeoutMs));
+    }),
+  ]);
+  return { flushed: snapshot.length, timedOut };
+}
+
 export function getPgVaultStatus() {
+  const customDataDir = String(process.env.SYNAPES_DATA_DIR || '').trim();
+  const hasPersistentDisk = Boolean(customDataDir);
+  const pgConfigured = isPgEnabled();
   return {
-    configured: isPgEnabled(),
+    configured: pgConfigured,
     initialized: pgInitialized,
+    hydratedCount: pgHydratedCount,
+    pendingWrites: PG_INFLIGHT_PROMISES.size,
+    lastMirrorAt: pgLastMirrorAt,
+    lastError: pgLastError,
+    hasPersistentDisk,
+    safeAcrossRedeploy: Boolean((pgConfigured && pgInitialized) || hasPersistentDisk),
+    storageMode: pgConfigured && pgInitialized
+      ? 'postgresql_durable_vault'
+      : hasPersistentDisk
+        ? 'persistent_disk_mount'
+        : 'local_ephemeral_fs',
     dataDir: pgDataDir,
   };
 }

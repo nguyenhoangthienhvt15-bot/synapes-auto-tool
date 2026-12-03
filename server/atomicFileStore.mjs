@@ -37,7 +37,27 @@ export function writeTextAtomic(filePath, content) {
   const tmpPath = `${resolved}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmpPath, String(content ?? ''), 'utf8');
-    fs.renameSync(tmpPath, resolved);
+    let renamed = false;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, resolved);
+        renamed = true;
+        break;
+      } catch (renameErr) {
+        const code = String(renameErr?.code || '');
+        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+          const until = Date.now() + 15 * (attempt + 1);
+          while (Date.now() < until) {
+            /* brief sync spin wait for Windows AV/handle release */
+          }
+          continue;
+        }
+        throw renameErr;
+      }
+    }
+    if (!renamed) {
+      fs.renameSync(tmpPath, resolved);
+    }
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

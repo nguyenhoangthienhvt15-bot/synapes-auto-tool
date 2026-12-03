@@ -432,17 +432,51 @@ export function getAuthHeaders(userCode?: string): Record<string, string> {
   return {};
 }
 
+const pendingSyncPayloads = new Map<string, UserProfileData>();
+let unloadFlushRegistered = false;
+
+export function flushPendingProfileSync(): void {
+  if (pendingSyncPayloads.size === 0) return;
+  for (const [codeClean, payload] of Array.from(pendingSyncPayloads.entries())) {
+    const t = syncTimers.get(codeClean);
+    if (t) {
+      clearTimeout(t);
+      syncTimers.delete(codeClean);
+    }
+    pendingSyncPayloads.delete(codeClean);
+    void syncUserProfileToServer(codeClean, payload, { keepalive: true });
+  }
+}
+
+function ensureUnloadFlushHooks(): void {
+  if (unloadFlushRegistered || typeof window === 'undefined') return;
+  unloadFlushRegistered = true;
+  window.addEventListener('pagehide', () => {
+    flushPendingProfileSync();
+  });
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingProfileSync();
+      }
+    });
+  }
+}
+
 export async function syncUserProfileToServer(
   code: string,
-  explicitData?: UserProfileData
+  explicitData?: UserProfileData,
+  opts?: { keepalive?: boolean }
 ): Promise<{ success: boolean; updatedAt?: string; sha256Checksum?: string; error?: string }> {
   const codeClean = (code || '').trim().toUpperCase();
   if (!codeClean) return { success: false, error: 'Missing user code' };
   const payload = explicitData || getUserProfile(codeClean);
+  pendingSyncPayloads.delete(codeClean);
   try {
     const resp = await fetch('/api/user/profile-backup', {
       method: 'POST',
       credentials: 'include',
+      ...(opts?.keepalive ? { keepalive: true } : {}),
       headers: {
         'Content-Type': 'application/json',
         ...getAuthHeaders(codeClean),
@@ -478,20 +512,49 @@ export async function syncUserProfileToServer(
   }
 }
 
-function mergeProjectsServerFirst(
+export function mergeProjectsServerFirst(
   serverProjects: Project[] = [],
   localProjects: Project[] = []
 ): Project[] {
+  const localById = new Map<string, Project>();
+  for (const lp of localProjects) {
+    if (lp?.id) localById.set(lp.id, lp);
+  }
+
   const merged: Project[] = [];
   const seenIds = new Set<string>();
 
-  for (const p of [...serverProjects, ...localProjects]) {
-    if (!p || !p.id) continue;
-    if (seenIds.has(p.id)) {
-      continue;
+  for (const sp of serverProjects) {
+    if (!sp || !sp.id || seenIds.has(sp.id)) continue;
+    seenIds.add(sp.id);
+    const lp = localById.get(sp.id);
+    if (!lp) {
+      merged.push(sp);
+    } else {
+      merged.push({
+        ...sp,
+        videoUrl: sp.videoUrl && !sp.videoUrl.startsWith('blob:') ? sp.videoUrl : (lp.videoUrl || sp.videoUrl),
+        customAudioUrl: sp.customAudioUrl || lp.customAudioUrl,
+        storyboard: (sp.storyboard || []).map((sc, idx) => {
+          const lsc = (lp.storyboard || [])[idx];
+          if (!lsc) return sc;
+          return {
+            ...sc,
+            imageUrl: sc.imageUrl || lsc.imageUrl,
+            customAudioUrl: sc.customAudioUrl || lsc.customAudioUrl,
+            customMediaUrl: sc.customMediaUrl || lsc.customMediaUrl,
+            clipUrl: sc.clipUrl || lsc.clipUrl,
+          };
+        }),
+      });
     }
-    seenIds.add(p.id);
-    merged.push(p);
+  }
+
+  // Non-destructive union: preserve any local IndexedDB projects that are not yet on the server
+  for (const lp of localProjects) {
+    if (!lp || !lp.id || seenIds.has(lp.id)) continue;
+    seenIds.add(lp.id);
+    merged.push(lp);
   }
   return merged;
 }
@@ -757,6 +820,8 @@ export function saveUserProfile(
     return;
   }
 
+  ensureUnloadFlushHooks();
+  pendingSyncPayloads.set(codeClean, updated);
   const prevTimer = syncTimers.get(codeClean);
   if (prevTimer) clearTimeout(prevTimer);
   syncTimers.set(

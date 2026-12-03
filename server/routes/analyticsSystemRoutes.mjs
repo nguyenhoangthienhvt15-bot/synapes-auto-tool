@@ -709,15 +709,54 @@ export async function handleAnalyticsSystemRoutes(ctx) {
       if (!auth) return true;
 
       const rawProfileData = body.profile && typeof body.profile === 'object' ? body.profile : {};
-      const encryptedProfile = encryptProfileSecretsAtRest(rawProfileData);
-      const canonicalJson = JSON.stringify(encryptedProfile);
-      const sha256Checksum = crypto.createHash('sha256').update(canonicalJson).digest('hex');
+      const allowEmptyOverwrite = Boolean(body.allowEmptyOverwrite);
+      const allowKeyClear = Boolean(body.allowKeyClear);
       const nowIso = new Date().toISOString();
 
       fs.mkdirSync(USER_PROFILES_DIR, { recursive: true });
       const filePath = path.join(USER_PROFILES_DIR, `${safeCode}.json`);
-      const nextHistory = await withFileLock(filePath, () => {
+      const backupOutcome = await withFileLock(filePath, () => {
         const existing = readJsonRegistry(filePath, {});
+        const existingProfile =
+          existing && existing.profile && typeof existing.profile === 'object'
+            ? existing.profile
+            : null;
+
+        // Non-destructive guard: never let an empty/unhydrated client wipe existing server projects or encrypted API keys
+        const mergedRawProfile = { ...rawProfileData };
+        const incomingProjects = Array.isArray(rawProfileData.projects) ? rawProfileData.projects : [];
+        const existingProjects = Array.isArray(existingProfile?.projects) ? existingProfile.projects : [];
+        if (incomingProjects.length === 0 && existingProjects.length > 0 && !allowEmptyOverwrite) {
+          mergedRawProfile.projects = existingProjects;
+        }
+
+        const encryptedProfile = encryptProfileSecretsAtRest(mergedRawProfile);
+
+        // Preserve non-empty encrypted secrets from existing backup if incoming payload has blank keys (e.g. fresh incognito sync)
+        if (!allowKeyClear && existingProfile?.aiConfig && typeof existingProfile.aiConfig === 'object') {
+          const nextAi =
+            encryptedProfile.aiConfig && typeof encryptedProfile.aiConfig === 'object'
+              ? { ...encryptedProfile.aiConfig }
+              : {};
+          for (const [provKey, prevProvVal] of Object.entries(existingProfile.aiConfig)) {
+            if (!prevProvVal || typeof prevProvVal !== 'object') continue;
+            const curProvVal =
+              nextAi[provKey] && typeof nextAi[provKey] === 'object'
+                ? { ...nextAi[provKey] }
+                : { ...prevProvVal };
+            if (!String(curProvVal.apiKey || '').trim() && String(prevProvVal.apiKey || '').trim()) {
+              curProvVal.apiKey = prevProvVal.apiKey;
+            }
+            if (!String(curProvVal.apiToken || '').trim() && String(prevProvVal.apiToken || '').trim()) {
+              curProvVal.apiToken = prevProvVal.apiToken;
+            }
+            nextAi[provKey] = curProvVal;
+          }
+          encryptedProfile.aiConfig = nextAi;
+        }
+
+        const canonicalJson = JSON.stringify(encryptedProfile);
+        const sha256Checksum = crypto.createHash('sha256').update(canonicalJson).digest('hex');
         const prevHistory = Array.isArray(existing.backupHistory) ? existing.backupHistory : [];
         const updatedHistory = [
           {
@@ -730,16 +769,26 @@ export async function handleAnalyticsSystemRoutes(ctx) {
           ...prevHistory,
         ].slice(0, 8);
 
+        const prevSnapshot =
+          existingProfile && existing.sha256Checksum && existing.sha256Checksum !== sha256Checksum
+            ? {
+                updatedAt: existing.updatedAt || nowIso,
+                sha256Checksum: existing.sha256Checksum,
+                profile: existingProfile,
+              }
+            : existing.previousSnapshot || null;
+
         const snapshotRecord = {
           userCode: safeCode,
           updatedAt: nowIso,
           sha256Checksum,
           encryptionAlgorithm: 'aes-256-gcm',
           profile: encryptedProfile,
+          ...(prevSnapshot ? { previousSnapshot: prevSnapshot } : {}),
           backupHistory: updatedHistory,
         };
         writeJsonAtomic(filePath, snapshotRecord);
-        return updatedHistory;
+        return { sha256Checksum, updatedHistory };
       });
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -748,9 +797,9 @@ export async function handleAnalyticsSystemRoutes(ctx) {
           success: true,
           userCode: safeCode,
           updatedAt: nowIso,
-          sha256Checksum,
+          sha256Checksum: backupOutcome.sha256Checksum,
           encryptedAtRest: true,
-          backupHistory: nextHistory,
+          backupHistory: backupOutcome.updatedHistory,
         })
       );
       return true;

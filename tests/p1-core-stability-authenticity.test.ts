@@ -493,4 +493,102 @@ describe('P1 Core Stability, Security & Authenticity Remediation Suite', () => {
       else if (fs.existsSync(renderJobsPath)) fs.unlinkSync(renderJobsPath);
     }
   });
+
+  it('DEPLOY-DATA-SAFETY: Non-destructive profile backup preserves projects & encrypted keys across stale/empty syncs, and PG vault covers all customer registries', async () => {
+    const safeUser = `SNP_PERSIST_${Date.now()}`;
+    const token = issueServerAuthToken(safeUser);
+    const profFile = path.join(dataDir, 'user_profiles', `${safeUser}.json`);
+    createdFiles.push(profFile);
+
+    // 1. Customer saves 2 projects and a real Gemini API key
+    const firstSave = await callEndpoint(
+      port,
+      'POST',
+      '/api/user/profile-backup',
+      {
+        userCode: safeUser,
+        profile: {
+          code: safeUser,
+          name: 'Khách Hàng Bền Vững',
+          aiConfig: { gemini: { apiKey: 'AIzaSyPersistTestKey1234567890' } },
+          projects: [
+            { id: 'prj_keep_1', title: 'Dự án 1', storyboard: [] },
+            { id: 'prj_keep_2', title: 'Dự án 2', storyboard: [] },
+          ],
+          channels: [{ id: 'yt', platform: 'youtube', status: 'connected' }],
+        },
+      },
+      { Authorization: `Bearer ${token}` }
+    );
+    expect(firstSave.status).toBe(200);
+    expect(firstSave.json?.success).toBe(true);
+
+    // 2. Simulate an unhydrated/fresh browser sending empty projects & blank key after a deploy
+    const emptyOverwriteAttempt = await callEndpoint(
+      port,
+      'POST',
+      '/api/user/profile-backup',
+      {
+        userCode: safeUser,
+        profile: {
+          code: safeUser,
+          name: 'Khách Hàng Bền Vững',
+          aiConfig: { gemini: { apiKey: '' } },
+          projects: [],
+          channels: [],
+        },
+      },
+      { Authorization: `Bearer ${token}` }
+    );
+    expect(emptyOverwriteAttempt.status).toBe(200);
+
+    // 3. Restoring from server MUST still return both projects AND the preserved encrypted Gemini API key!
+    const restored = await callEndpoint(
+      port,
+      'GET',
+      `/api/user/profile-backup?code=${encodeURIComponent(safeUser)}`,
+      undefined,
+      { Authorization: `Bearer ${token}` }
+    );
+    expect(restored.status).toBe(200);
+    expect(restored.json?.checksumValid).toBe(true);
+    expect(Array.isArray(restored.json?.profile?.projects)).toBe(true);
+    expect(restored.json?.profile?.projects?.length).toBe(2);
+    expect(restored.json?.profile?.aiConfig?.gemini?.apiKey).toBe('AIzaSyPersistTestKey1234567890');
+
+    // 4. Verify dbVaultStore covers auth, OAuth channels, Drive, profiles & drive_archives + graceful flush
+    const { resolveVaultKeyForFile, flushPgVaultMirrorQueue, getPgVaultStatus } = await import(
+      '../server/dbVaultStore.mjs'
+    );
+    expect(resolveVaultKeyForFile(path.join(dataDir, 'auth_directory.json'), dataDir)).toBe('auth_directory.json');
+    expect(resolveVaultKeyForFile(path.join(dataDir, 'social_channels_registry.json'), dataDir)).toBe(
+      'social_channels_registry.json'
+    );
+    expect(resolveVaultKeyForFile(path.join(dataDir, 'drive_connection_registry.json'), dataDir)).toBe(
+      'drive_connection_registry.json'
+    );
+    expect(resolveVaultKeyForFile(path.join(dataDir, 'user_profiles', `${safeUser}.json`), dataDir)).toBe(
+      `user_profiles/${safeUser}.json`
+    );
+    expect(resolveVaultKeyForFile(path.join(dataDir, 'drive_archives', 'proj_1.json'), dataDir)).toBe(
+      'drive_archives/proj_1.json'
+    );
+    const flushRes = await flushPgVaultMirrorQueue(1000);
+    expect(flushRes.timedOut).toBe(false);
+    const st = getPgVaultStatus();
+    expect(typeof st.storageMode).toBe('string');
+    expect(typeof st.safeAcrossRedeploy).toBe('boolean');
+
+    // 5. Verify client mergeProjectsServerFirst preserves both server & local projects + local media
+    const { mergeProjectsServerFirst } = await import('../src/services/userProfileService');
+    const merged = mergeProjectsServerFirst(
+      [{ id: 'p1', title: 'Server P1', storyboard: [{ id: 1, imageUrl: '' }] } as never],
+      [
+        { id: 'p1', title: 'Local P1', storyboard: [{ id: 1, imageUrl: 'data:image/png;base64,AAA' }] } as never,
+        { id: 'p2', title: 'Local Only P2', storyboard: [] } as never,
+      ]
+    );
+    expect(merged.map((p) => p.id)).toEqual(['p1', 'p2']);
+    expect(merged[0].storyboard?.[0]?.imageUrl).toBe('data:image/png;base64,AAA');
+  });
 });

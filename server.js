@@ -6,6 +6,7 @@ import zlib from 'zlib';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { handleStudioApiRequest, IP_BLACKLIST, getTrustedClientIp, initPersistentVaultOnBoot } from './server/studioBackendEngine.mjs';
+import { flushPgVaultMirrorQueue, getPgVaultStatus } from './server/dbVaultStore.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -406,6 +407,7 @@ const server = http.createServer(async (req, res) => {
       res.end();
       return;
     }
+    const vaultStatus = getPgVaultStatus();
     res.end(
       JSON.stringify({
         status: 'ok',
@@ -413,6 +415,15 @@ const server = http.createServer(async (req, res) => {
         type: 'web-service',
         timestamp: new Date().toISOString(),
         uptime: process.uptime(),
+        persistence: {
+          storageMode: vaultStatus.storageMode,
+          pgConfigured: vaultStatus.configured,
+          pgInitialized: vaultStatus.initialized,
+          hydratedCount: vaultStatus.hydratedCount,
+          pendingWrites: vaultStatus.pendingWrites,
+          hasPersistentDisk: vaultStatus.hasPersistentDisk,
+          safeAcrossRedeploy: vaultStatus.safeAcrossRedeploy,
+        },
       })
     );
     return;
@@ -713,12 +724,27 @@ process.on('unhandledRejection', (reason) => {
   console.error('[SYNAPES Server UnhandledRejection]', reason);
 });
 
-process.on('SIGTERM', () => {
-  console.log('Received SIGTERM, closing Web Service server...');
+let isShuttingDown = false;
+async function handleGracefulShutdown(signalName) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`Received ${signalName}, flushing persistent vault writes & closing Web Service server...`);
+  try {
+    const flushRes = await flushPgVaultMirrorQueue(4500);
+    if (flushRes.flushed > 0) {
+      console.log(`[SYNAPES PG Vault] Flushed ${flushRes.flushed} pending writes (timedOut=${flushRes.timedOut}).`);
+    }
+  } catch (err) {
+    console.warn('[SYNAPES PG Vault] Shutdown flush warning:', err?.message || err);
+  }
   server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
+process.on('SIGTERM', () => {
+  void handleGracefulShutdown('SIGTERM');
 });
 
 process.on('SIGINT', () => {
-  console.log('Received SIGINT, closing Web Service server...');
-  server.close(() => process.exit(0));
+  void handleGracefulShutdown('SIGINT');
 });

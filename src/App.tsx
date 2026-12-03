@@ -15,7 +15,7 @@ import {
   getUserProfile, saveUserProfile, EMPTY_AI_CONFIG, getDisconnectedChannels,
   syncUserProfileToServer, restoreUserProfileFromServer, exportUserProfileBackupFile,
   fetchLiveChannelsAndDriveForUser, persistLiveSocialSnapshotLocally,
-  hydrateFullAccountProfileFromLocalVault, UserProfileData
+  hydrateFullAccountProfileFromLocalVault, mergeProjectsServerFirst, UserProfileData
 } from './services/userProfileService';
 import { deleteProjectVideoBlobFromIdb } from './services/localAccountVaultIdb';
 
@@ -284,28 +284,10 @@ export function App() {
     ]).then(([res, liveSocial, localIdb]) => {
       if (isCancelled) return;
       const synced = res.success && res.profile ? res.profile : null;
-      const baseProjects = synced?.projects || localIdb?.projects || [];
-      const localById = new Map((localIdb?.projects || []).map((p) => [p.id, p]));
-      const mergedProjects = baseProjects.map((p) => {
-        const lp = localById.get(p.id);
-        if (!lp) return p;
-        return {
-          ...p,
-          videoUrl: p.videoUrl && !p.videoUrl.startsWith('blob:') ? p.videoUrl : (lp.videoUrl || p.videoUrl),
-          customAudioUrl: p.customAudioUrl || lp.customAudioUrl,
-          storyboard: (p.storyboard || []).map((sc, idx) => {
-            const lsc = (lp.storyboard || [])[idx];
-            if (!lsc) return sc;
-            return {
-              ...sc,
-              imageUrl: sc.imageUrl || lsc.imageUrl,
-              customAudioUrl: sc.customAudioUrl || lsc.customAudioUrl,
-              customMediaUrl: sc.customMediaUrl || lsc.customMediaUrl,
-              clipUrl: sc.clipUrl || lsc.clipUrl,
-            };
-          }),
-        };
-      });
+      const mergedProjects = mergeProjectsServerFirst(
+        synced?.projects || [],
+        localIdb?.projects || []
+      );
 
       if (synced || localIdb) {
         const effectiveAiConfig = synced?.aiConfig || localIdb?.aiConfig || EMPTY_AI_CONFIG;
@@ -321,6 +303,15 @@ export function App() {
           }
           return pickPendingProject(mergedProjects);
         });
+
+        // If server had no backup yet (e.g. fresh ephemeral deploy) or was missing local projects, re-hydrate server from local vault
+        if (localIdb && (!synced || mergedProjects.length > (synced.projects || []).length)) {
+          void syncUserProfileToServer(activeCode, {
+            ...localIdb,
+            aiConfig: effectiveAiConfig,
+            projects: mergedProjects,
+          });
+        }
       }
 
       const authoritativeChannels = liveSocial.hasAuthoritativeChannels
