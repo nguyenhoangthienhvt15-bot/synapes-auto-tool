@@ -628,4 +628,58 @@ describe('TikTok & Facebook OAuth Resilience + Anti-Regression Guardrails', () =
       lookupSpy.mockRestore();
     }
   });
+
+  it('10. Prevents Facebook non-admin config_id lockouts (defaults standard scope) & explains TikTok non_sandbox_target cleanly', async () => {
+    const cfgRes = await fetch(`http://127.0.0.1:${port}/api/oauth/providers/config-status`);
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = await cfgRes.json();
+    expect(cfgJson.facebook?.recommendedDefaultScopeMode).toBe('standard');
+
+    // Facebook standard scope omits config_id so non-admin users are never blocked by unapproved Business Configs
+    const fbStart = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode,
+        appId: '123456789012345',
+        appSecret: 'fb_secret_test_123456',
+        scopeMode: 'standard',
+      }),
+    });
+    expect(fbStart.status).toBe(200);
+    const fbStartJson = await fbStart.json();
+    expect(String(fbStartJson.authUrl)).toContain('scope=public_profile');
+    expect(String(fbStartJson.authUrl)).not.toContain('config_id=');
+
+    const fbErrCb = await fetch(
+      `http://127.0.0.1:${port}/api/oauth/facebook/callback?state=${encodeURIComponent(fbStartJson.state)}&error=invalid_scope&error_description=Feature+Unavailable`
+    );
+    expect(fbErrCb.status).toBe(400);
+    const fbErrHtml = await fbErrCb.text();
+    expect(fbErrHtml).toContain('public_profile');
+    expect(fbErrHtml).toContain('Smart BYO Page Token');
+
+    // TikTok non_sandbox_target callback returns clear Vietnamese guidance & TikTok Studio fallback
+    const ttStart = await fetch(`http://127.0.0.1:${port}/api/oauth/tiktok/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        userCode,
+        clientKey: 'sbaw_sandbox_key_12',
+        clientSecret: 'tt_secret_test_123456',
+      }),
+    });
+    expect(ttStart.status).toBe(200);
+    const ttStartJson = await ttStart.json();
+    expect(ttStartJson.isSandboxKey).toBe(true);
+
+    const ttErrCb = await fetch(
+      `http://127.0.0.1:${port}/api/oauth/tiktok/callback?state=${encodeURIComponent(ttStartJson.state)}&error=non_sandbox_target`
+    );
+    expect(ttErrCb.status).toBe(400);
+    const ttErrHtml = await ttErrCb.text();
+    expect(ttErrHtml).toContain('non_sandbox_target');
+    expect(ttErrHtml).toContain('Target Users');
+    expect(ttErrHtml).toContain('TikTok Studio');
+  });
 });

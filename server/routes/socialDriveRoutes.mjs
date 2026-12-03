@@ -1360,6 +1360,9 @@ export async function handleSocialDriveRoutes(ctx) {
     const isHttpsOrigin = reqOrigin.startsWith('https://');
     const isValidCallbackUri = (u) => /^https?:\/\/[^?#\s]+[^/]$/.test(u);
 
+    const metaAppReviewApproved =
+      process.env.META_APP_REVIEW_APPROVED === '1' || process.env.META_APP_REVIEW_APPROVED === 'true';
+
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(
       JSON.stringify({
@@ -1375,6 +1378,8 @@ export async function handleSocialDriveRoutes(ctx) {
           serverConfigured: Boolean(metaAppId && metaAppSecret),
           hasAppId: Boolean(metaAppId),
           hasBusinessConfigId: Boolean(String(process.env.META_LOGIN_CONFIG_ID || '').trim()),
+          appReviewApproved: metaAppReviewApproved,
+          recommendedDefaultScopeMode: metaAppReviewApproved ? 'pages' : 'standard',
           redirectUri: metaRedirectUri,
           scopes: FACEBOOK_OAUTH_SCOPES,
           hasPagePublishScopes:
@@ -1390,6 +1395,9 @@ export async function handleSocialDriveRoutes(ctx) {
           clientKeyLength: tiktokClientKey.length,
           isSandboxKey: tiktokIsSandboxKey,
           clientKeyWarning: tiktokClientKeyWarning,
+          sandboxRestrictionNote: tiktokIsSandboxKey
+            ? 'Máy chủ đang dùng TikTok Sandbox Key (sbaw...): chỉ tài khoản đã thêm vào Target Users mới đăng nhập OAuth được (tài khoản khác bị TikTok báo non_sandbox_target). Mọi tài khoản có thể dùng cầu nối 1-Click TikTok Studio hoặc nâng cấp TIKTOK_CLIENT_KEY sang Production Key trên Render.'
+            : '',
           redirectUri: tiktokRedirectUri,
           scopes: TIKTOK_OAUTH_SCOPES,
           hasVideoPublishScopes:
@@ -1534,14 +1542,25 @@ export async function handleSocialDriveRoutes(ctx) {
       pending.appSecret === '__ENV__' ? String(process.env.META_APP_SECRET || '').trim() : String(pending.appSecret || '').trim();
 
     if (oauthError || !code) {
+      const combinedFbErr = `${oauthError} ${errorDescription}`.toLowerCase();
+      const isFbScopeOrRoleBlocked =
+        combinedFbErr.includes('invalid_scope') ||
+        combinedFbErr.includes('feature unavailable') ||
+        combinedFbErr.includes('app not active') ||
+        combinedFbErr.includes('insufficient_permission') ||
+        combinedFbErr.includes('not_authorized') ||
+        combinedFbErr.includes('config_id');
+      const fbFriendlyMsg = oauthError
+        ? isFbScopeOrRoleBlocked
+          ? `Facebook chặn phiên đăng nhập (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}). Nguyên nhân: Meta App chưa bật Live Mode hoặc đang yêu cầu quyền Fanpage nâng cao chưa qua App Review (chỉ Admin/Tester mới vào được). Hãy bấm "Đăng nhập cơ bản (public_profile)" hoặc dùng Tab 2 (Smart BYO Page Token).`
+          : `Facebook từ chối cấp quyền (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}). Nếu bạn không phải quản trị viên Meta App, hãy chọn "Đăng nhập cơ bản (public_profile)" hoặc chuyển sang Tab 2 (Smart BYO Page Token).`
+        : 'Thiếu Authorization Code trả về từ Facebook OAuth 2.0.';
       return sendOAuthCallbackResult({
         statusCode: 400,
         success: false,
         platform: 'facebook',
         pending,
-        message: oauthError
-          ? `Facebook từ chối cấp quyền (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}).`
-          : 'Thiếu Authorization Code trả về từ Facebook OAuth 2.0.',
+        message: fbFriendlyMsg,
       });
     }
 
@@ -1890,6 +1909,7 @@ export async function handleSocialDriveRoutes(ctx) {
         redirect_uri: redirectUri,
         state,
       });
+      const isSandboxClientKey = /^sb/i.test(effectiveClientKey);
       const authUrl = `https://www.tiktok.com/v2/auth/authorize/?${params.toString()}`;
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
@@ -1900,6 +1920,7 @@ export async function handleSocialDriveRoutes(ctx) {
           flowId,
           redirectUri,
           usingServerCredentials: isUsingServerCreds,
+          isSandboxKey: isSandboxClientKey,
           scopes: requestedScopes,
         })
       );
@@ -1943,14 +1964,19 @@ export async function handleSocialDriveRoutes(ctx) {
       pending.clientSecret === '__ENV__' ? String(process.env.TIKTOK_CLIENT_SECRET || '').trim() : String(pending.clientSecret || '').trim();
 
     if (oauthError || !code) {
+      const combinedTtErr = `${oauthError} ${errorDescription}`.toLowerCase();
+      const isNonSandboxTarget = combinedTtErr.includes('non_sandbox_target');
+      const ttFriendlyMsg = isNonSandboxTarget
+        ? 'TikTok báo lỗi non_sandbox_target: Máy chủ đang dùng TikTok Sandbox Key (sbaw...) nên TikTok chỉ cho phép tài khoản đã thêm vào danh sách Target Users (tối đa 10 nick test) đăng nhập OAuth. Để mọi người dùng đều kết nối & đăng video ngay, hãy dùng cầu nối 1-Click TikTok Studio hoặc nâng cấp TIKTOK_CLIENT_KEY sang Production Key trên Render sau khi TikTok duyệt App.'
+        : oauthError
+          ? `TikTok từ chối cấp quyền (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}).`
+          : 'Thiếu Authorization Code trả về từ TikTok OAuth 2.0.';
       return sendOAuthCallbackResult({
         statusCode: 400,
         success: false,
         platform: 'tiktok',
         pending,
-        message: oauthError
-          ? `TikTok từ chối cấp quyền (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}).`
-          : 'Thiếu Authorization Code trả về từ TikTok OAuth 2.0.',
+        message: ttFriendlyMsg,
       });
     }
 

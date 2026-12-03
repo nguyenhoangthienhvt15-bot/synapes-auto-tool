@@ -199,6 +199,8 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       redirectUri: string;
       hasPagePublishScopes?: boolean;
       hasBusinessConfigId?: boolean;
+      appReviewApproved?: boolean;
+      recommendedDefaultScopeMode?: 'standard' | 'pages';
       scopes?: string[];
     };
     tiktok: {
@@ -286,6 +288,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
               redirectUri: String(d.facebook?.redirectUri || `${originFallback}/api/oauth/facebook/callback`),
               hasPagePublishScopes: Boolean(d.facebook?.hasPagePublishScopes),
               hasBusinessConfigId: Boolean(d.facebook?.hasBusinessConfigId),
+              appReviewApproved: Boolean(d.facebook?.appReviewApproved),
+              recommendedDefaultScopeMode:
+                d.facebook?.recommendedDefaultScopeMode === 'pages' ? 'pages' : 'standard',
               scopes: Array.isArray(d.facebook?.scopes) ? d.facebook.scopes : [],
             },
             tiktok: {
@@ -474,9 +479,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setIsSubmittingLogin(false);
   };
 
+  // Mặc định dùng 'standard' (public_profile) cho mọi người dùng Facebook để tránh lỗi chặn quyền chưa App Review;
+  // chỉ tự động chọn 'pages' khi máy chủ xác nhận appReviewApproved === true hoặc người dùng tự chọn/nhập config_id.
   const effectiveFacebookScopeMode: 'standard' | 'pages' =
     facebookScopeOverride ??
-    (providersConfig?.facebook?.hasBusinessConfigId || inputMetaConfigId.trim() ? 'pages' : 'standard');
+    (providersConfig?.facebook?.appReviewApproved || inputMetaConfigId.trim() ? 'pages' : 'standard');
   const effectiveTiktokScopeMode: 'basic' | 'full' =
     tiktokScopeOverride ?? (providersConfig?.tiktok?.hasVideoPublishScopes === false ? 'basic' : 'full');
 
@@ -1555,6 +1562,53 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                       </a>
                     </div>
                   )}
+                  {isFacebook && (
+                    <div className="pl-5 pt-1 flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFacebookScopeOverride('standard');
+                          void handleStartOAuthPopup('standard');
+                        }}
+                        className="px-2.5 py-1 rounded bg-zinc-900 text-white text-[10px] font-semibold cursor-pointer hover:bg-black"
+                      >
+                        Thử lại bằng Đăng nhập cơ bản (public_profile)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginTab('manual_token');
+                          setAuthError(null);
+                        }}
+                        className="px-2.5 py-1 rounded bg-white border border-red-300 text-red-900 text-[10px] font-semibold cursor-pointer hover:bg-red-100"
+                      >
+                        Dùng Tab 2 (Smart BYO Page Token) →
+                      </button>
+                    </div>
+                  )}
+                  {isTikTok && (
+                    <div className="pl-5 pt-1 flex flex-wrap items-center gap-1.5">
+                      <a
+                        href="https://www.tiktok.com/tiktokstudio/upload?from=webapp"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-900 text-white text-[10px] font-semibold hover:bg-black"
+                      >
+                        <span>Mở TikTok Studio Upload (Mọi tài khoản)</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginTab('manual_token');
+                          setAuthError(null);
+                        }}
+                        className="px-2.5 py-1 rounded bg-white border border-red-300 text-red-900 text-[10px] font-semibold cursor-pointer hover:bg-red-100"
+                      >
+                        Dùng Tab 2 (Access Token) →
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1626,11 +1680,34 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                         </div>
                       )}
                       {isTikTok && providersConfig?.tiktok?.isSandboxKey && !providersConfig?.tiktok?.clientKeyWarning && (
-                        <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-950 text-[11px] flex items-start gap-2">
-                          <ShieldCheck className="w-3.5 h-3.5 text-blue-600 flex-shrink-0 mt-0.5" />
-                          <span>
-                            <strong>TikTok Sandbox Mode đang hoạt động:</strong> Đảm bảo tài khoản TikTok của bạn đã được thêm vào danh sách <em>Target Users</em> trong TikTok Developer Sandbox. Khi đăng video, hệ thống tự động hỗ trợ chuyển sang <strong>TikTok Inbox/Bản nháp</strong> nếu ứng dụng chưa duyệt Public.
-                          </span>
+                        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] space-y-2">
+                          <div className="flex items-start gap-2">
+                            <AlertCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0 mt-0.5" />
+                            <span>
+                              <strong>TikTok Sandbox Mode (<code className="font-mono">sbaw...</code>):</strong> TikTok chỉ cho phép tài khoản đã thêm vào danh sách <em>Target Users</em> đăng nhập OAuth (tài khoản ngoài sẽ nhận lỗi <code className="font-mono">non_sandbox_target</code> cho tới khi chuyển sang Production Key). Mọi người dùng vẫn có thể đăng video ngay qua <strong>TikTok Studio 1-Click</strong> hoặc nhập Token/Key riêng:
+                            </span>
+                          </div>
+                          <div className="pl-5 flex flex-wrap items-center gap-1.5">
+                            <a
+                              href="https://www.tiktok.com/tiktokstudio/upload?from=webapp"
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-900 text-white text-[10px] font-semibold hover:bg-black"
+                            >
+                              <span>Mở TikTok Studio 1-Click (Mọi tài khoản)</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLoginTab('manual_token');
+                                setAuthError(null);
+                              }}
+                              className="px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-950 text-[10px] font-semibold cursor-pointer hover:bg-amber-100"
+                            >
+                              Dán Token riêng (Tab 2) →
+                            </button>
+                          </div>
                         </div>
                       )}
                       {isFacebook && effectiveFacebookScopeMode === 'pages' && !providersConfig?.facebook?.hasBusinessConfigId && !inputMetaConfigId.trim() && (
@@ -1853,9 +1930,11 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                               : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
                           }`}
                         >
-                          <div className="font-semibold">Đăng nhập cơ bản</div>
+                          <div className="font-semibold">
+                            {isFacebook ? 'Đăng nhập cơ bản (Mọi tài khoản)' : 'Đăng nhập cơ bản'}
+                          </div>
                           <div className="text-[10px] opacity-80 font-mono">
-                            {isFacebook ? 'public_profile' : 'user.info.basic'}
+                            {isFacebook ? 'public_profile (không dùng config_id)' : 'user.info.basic'}
                           </div>
                         </button>
                         <button
@@ -1869,7 +1948,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                               : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
                           }`}
                         >
-                          <div className="font-semibold">Đầy đủ Đăng Video</div>
+                          <div className="font-semibold">
+                            {isFacebook ? 'Đầy đủ Đăng Video (Admin/App Review)' : 'Đầy đủ Đăng Video'}
+                          </div>
                           <div className="text-[10px] opacity-80 font-mono">
                             {isFacebook ? 'pages_show_list, pages_manage_posts' : 'user.info.basic, video.upload, video.publish'}
                           </div>
