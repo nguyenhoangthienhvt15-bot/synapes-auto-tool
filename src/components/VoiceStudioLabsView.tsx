@@ -7,7 +7,7 @@ import {
 import {
   AIProviderConfig, Project, UserAccount, VoiceProfile
 } from '../types';
-import { syncWorkspaceExtrasToActiveProfile } from '../services/userProfileService';
+import { syncWorkspaceExtrasToActiveProfile, unsealClientSecret } from '../services/userProfileService';
 import {
   ALL_VOICE_PROFILES,
   VIETNAMESE_VOICE_PROFILES,
@@ -281,6 +281,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recognitionRef = useRef<{ stop?: () => void } | null>(null);
+  const micAutoStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ownedBlobUrlsRef = useRef<Set<string>>(new Set());
 
   const trackOwnedBlobUrl = (url: string): string => {
@@ -293,6 +294,26 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
   useEffect(() => {
     const blobSet = ownedBlobUrlsRef.current;
     return () => {
+      stopVoiceAudition();
+      if (micAutoStopTimerRef.current) {
+        clearTimeout(micAutoStopTimerRef.current);
+        micAutoStopTimerRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          /* ignore recorder stop error */
+        }
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop?.();
+        } catch {
+          /* ignore speech recognition stop error */
+        }
+        recognitionRef.current = null;
+      }
       for (const u of blobSet) {
         try {
           URL.revokeObjectURL(u);
@@ -487,8 +508,10 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
             /* ignore speech stop error */
           }
         }
-        const blob = new Blob(recordedChunksRef.current, { type: 'audio/webm' });
-        const fileName = `Thu_Am_Mau_${new Date().toLocaleTimeString('vi-VN').replace(/:/g, '-')}.webm`;
+        const actualMime = recorder.mimeType || 'audio/webm';
+        const ext = actualMime.includes('mp4') ? 'm4a' : actualMime.includes('ogg') ? 'ogg' : 'webm';
+        const blob = new Blob(recordedChunksRef.current, { type: actualMime });
+        const fileName = `Thu_Am_Mau_${new Date().toLocaleTimeString('vi-VN').replace(/:/g, '-')}.${ext}`;
         stream.getTracks().forEach((t) => t.stop());
         handleInspectReferenceBlob(blob, fileName);
       };
@@ -497,11 +520,15 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
       setIsRecordingClone(true);
       setStatusMessage('Đang thu âm giọng mẫu từ Micro (tối đa 10 giây — bấm "Dừng Ghi Âm" khi đọc xong)...');
 
-      setTimeout(() => {
+      if (micAutoStopTimerRef.current) {
+        clearTimeout(micAutoStopTimerRef.current);
+      }
+      micAutoStopTimerRef.current = setTimeout(() => {
         if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
           mediaRecorderRef.current.stop();
           setIsRecordingClone(false);
         }
+        micAutoStopTimerRef.current = null;
       }, 10500);
     } catch {
       setStatusMessage('Trình duyệt chưa cấp quyền Micro hoặc thiết bị không có Micro.');
@@ -509,6 +536,10 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
   };
 
   const stopMicRecording = () => {
+    if (micAutoStopTimerRef.current) {
+      clearTimeout(micAutoStopTimerRef.current);
+      micAutoStopTimerRef.current = null;
+    }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
@@ -528,6 +559,10 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
       let generatedUrl = '';
       let finalMatchScore = 0;
       let finalOutputF0Hz = refAnalysis?.fundamentalHz || 130;
+      let byokFallbackNote = '';
+      const userScopeCode = currentUser?.code || '';
+      const resolvedOpenAiKey = unsealClientSecret(aiConfig.openai?.apiKey, userScopeCode).trim();
+      const resolvedElevenKey = unsealClientSecret(aiConfig.elevenlabs?.apiKey, userScopeCode).trim();
 
       // 1. If connected to external HTTPS Voice Plugin Server, upload actual reference audio via FormData
       if (serverStatus === 'connected' && /^https:\/\//i.test(localEndpoint) && cloneMode !== 'direct-voice-remaster') {
@@ -568,85 +603,100 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
         }
       }
 
-      // 2. If OpenAI BYOK Voice API is selected and configured
-      if (!generatedUrl && cloneEngine === 'byok-openai-audio' && aiConfig.openai?.apiKey && cloneMode !== 'direct-voice-remaster') {
-        try {
-          const base = (aiConfig.openai.endpointUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
-          const openAiVoice = (cloneGender || refAnalysis?.inferredGender) === 'Nữ' ? 'nova' : 'onyx';
-          const res = await fetch(`${base}/audio/speech`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${aiConfig.openai.apiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              model: 'tts-1-hd',
-              input: cloneTargetText,
-              voice: openAiVoice,
-              speed: Math.max(0.5, Math.min(2.0, cloneRate)),
-              response_format: 'wav',
-            }),
-          });
-          if (res.ok) {
-            const blob = await res.blob();
-            const sim = await computeBlobBiometricSimilarity(refAnalysis, blob);
-            generatedUrl = URL.createObjectURL(blob);
-            if (sim) {
-              finalMatchScore = sim.spectralMatchScore;
-              finalOutputF0Hz = sim.outputF0Hz;
-              setCloneOutputDuration(sim.durationSec);
-              setCloneOutputPeaks(sim.waveformPeaks);
-              setCloneOutputF0Hz(sim.outputF0Hz);
-              setCloneSpectralMatchScore(sim.spectralMatchScore);
-              setCloneOutputFormants(sim.outputFormantsHz);
-              setCloneOutputBark16(sim.outputBark16);
-              setCloneF0MatchScore(sim.f0MatchScore);
-              setCloneFormantMatchScore(sim.formantMatchScore);
-              setCloneCepstralMatchScore(sim.cepstralMatchScore);
+      // 2. If OpenAI BYOK Voice API is selected (gọi qua Backend Proxy /api/tts để chống CORS & bảo vệ key)
+      if (!generatedUrl && cloneEngine === 'byok-openai-audio' && cloneMode !== 'direct-voice-remaster') {
+        if (!resolvedOpenAiKey) {
+          byokFallbackNote = 'Chưa cấu hình OpenAI API Key — đã chuyển sang Studio Neural DSP.';
+        } else {
+          try {
+            const openAiVoice = (cloneGender || refAnalysis?.inferredGender) === 'Nữ' ? 'nova' : 'onyx';
+            const res = await fetch('/api/tts', {
+              method: 'POST',
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                text: cloneTargetText,
+                lang: 'vi',
+                openaiKey: resolvedOpenAiKey,
+                openaiVoice: openAiVoice,
+                speed: Math.max(0.5, Math.min(2.0, cloneRate)),
+                strictByok: true,
+              }),
+            });
+            if (res.ok) {
+              const blob = await res.blob();
+              const sim = await computeBlobBiometricSimilarity(refAnalysis, blob);
+              generatedUrl = URL.createObjectURL(blob);
+              if (sim) {
+                finalMatchScore = sim.spectralMatchScore;
+                finalOutputF0Hz = sim.outputF0Hz;
+                setCloneOutputDuration(sim.durationSec);
+                setCloneOutputPeaks(sim.waveformPeaks);
+                setCloneOutputF0Hz(sim.outputF0Hz);
+                setCloneSpectralMatchScore(sim.spectralMatchScore);
+                setCloneOutputFormants(sim.outputFormantsHz);
+                setCloneOutputBark16(sim.outputBark16);
+                setCloneF0MatchScore(sim.f0MatchScore);
+                setCloneFormantMatchScore(sim.formantMatchScore);
+                setCloneCepstralMatchScore(sim.cepstralMatchScore);
+              }
+            } else {
+              const errJson = await res.json().catch(() => ({}));
+              byokFallbackNote = `${errJson?.error || `OpenAI TTS HTTP ${res.status}`} — đã chuyển sang Studio Neural DSP.`;
             }
+          } catch (oaiErr) {
+            byokFallbackNote = `OpenAI TTS lỗi (${String(oaiErr)}) — đã chuyển sang Studio Neural DSP.`;
           }
-        } catch {
-          /* ignore external voice plugin failure and fall back */
         }
       }
 
-      // 3. If ElevenLabs BYOK is selected and configured (gọi qua Backend Proxy /api/tts để chống CORS & bảo vệ key)
-      if (!generatedUrl && cloneEngine === 'byok-eleven' && aiConfig.elevenlabs?.apiKey && cloneMode !== 'direct-voice-remaster') {
-        try {
-          const voiceId = aiConfig.elevenlabs.voiceId || '21m00Tcm4TlvDq8ikWAM';
-          const res = await fetch('/api/tts', {
-            method: 'POST',
-            credentials: 'include',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              text: cloneTargetText,
-              lang: 'vi',
-              elevenlabsKey: aiConfig.elevenlabs.apiKey,
-              elevenlabsVoiceId: voiceId,
-            }),
-          });
-          if (res.ok) {
-            const blob = await res.blob();
-            const sim = await computeBlobBiometricSimilarity(refAnalysis, blob);
-            generatedUrl = URL.createObjectURL(blob);
-            if (sim) {
-              finalMatchScore = sim.spectralMatchScore;
-              finalOutputF0Hz = sim.outputF0Hz;
-              setCloneOutputDuration(sim.durationSec);
-              setCloneOutputPeaks(sim.waveformPeaks);
-              setCloneOutputF0Hz(sim.outputF0Hz);
-              setCloneSpectralMatchScore(sim.spectralMatchScore);
-              setCloneOutputFormants(sim.outputFormantsHz);
-              setCloneOutputBark16(sim.outputBark16);
-              setCloneF0MatchScore(sim.f0MatchScore);
-              setCloneFormantMatchScore(sim.formantMatchScore);
-              setCloneCepstralMatchScore(sim.cepstralMatchScore);
+      // 3. If ElevenLabs BYOK is selected (gọi qua Backend Proxy /api/tts để chống CORS & bảo vệ key)
+      if (!generatedUrl && cloneEngine === 'byok-eleven' && cloneMode !== 'direct-voice-remaster') {
+        if (!resolvedElevenKey) {
+          byokFallbackNote = 'Chưa cấu hình ElevenLabs API Key — đã chuyển sang Studio Neural DSP.';
+        } else {
+          try {
+            const voiceId = aiConfig.elevenlabs?.voiceId || '21m00Tcm4TlvDq8ikWAM';
+            const res = await fetch('/api/tts', {
+              method: 'POST',
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                text: cloneTargetText,
+                lang: 'vi',
+                elevenlabsKey: resolvedElevenKey,
+                elevenlabsVoiceId: voiceId,
+                strictByok: true,
+              }),
+            });
+            if (res.ok) {
+              const blob = await res.blob();
+              const sim = await computeBlobBiometricSimilarity(refAnalysis, blob);
+              generatedUrl = URL.createObjectURL(blob);
+              if (sim) {
+                finalMatchScore = sim.spectralMatchScore;
+                finalOutputF0Hz = sim.outputF0Hz;
+                setCloneOutputDuration(sim.durationSec);
+                setCloneOutputPeaks(sim.waveformPeaks);
+                setCloneOutputF0Hz(sim.outputF0Hz);
+                setCloneSpectralMatchScore(sim.spectralMatchScore);
+                setCloneOutputFormants(sim.outputFormantsHz);
+                setCloneOutputBark16(sim.outputBark16);
+                setCloneF0MatchScore(sim.f0MatchScore);
+                setCloneFormantMatchScore(sim.formantMatchScore);
+                setCloneCepstralMatchScore(sim.cepstralMatchScore);
+              }
+            } else {
+              const errJson = await res.json().catch(() => ({}));
+              byokFallbackNote = `${errJson?.error || `ElevenLabs HTTP ${res.status}`} — đã chuyển sang Studio Neural DSP.`;
             }
+          } catch (elErr) {
+            byokFallbackNote = `ElevenLabs lỗi (${String(elErr)}) — đã chuyển sang Studio Neural DSP.`;
           }
-        } catch {
-          /* ignore external voice plugin failure and fall back */
         }
       }
 
@@ -718,7 +768,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
       setStatusMessage(
         cloneMode === 'direct-voice-remaster' && refAudioFile?.blob
           ? `Đã tái tạo & xử lý Master trực tiếp trên sóng âm giọng thu [${refAudioFile.name}] (${effectiveGender} • F0 ${finalOutputF0Hz}Hz)!`
-          : `Voice Clone v4.0 Formant Warping hoàn tất (${effectiveGender} • ${cloneEngine} • F0 gốc ${refAnalysis?.fundamentalHz || 130}Hz -> Clone ${finalOutputF0Hz}Hz • Độ khớp ${finalMatchScore}%)!`
+          : `${byokFallbackNote ? `⚠️ ${byokFallbackNote} ` : ''}Voice Clone v4.0 Formant Warping hoàn tất (${effectiveGender} • ${byokFallbackNote ? 'Studio Neural DSP' : cloneEngine} • F0 gốc ${refAnalysis?.fundamentalHz || 130}Hz -> Clone ${finalOutputF0Hz}Hz • Độ khớp ${finalMatchScore}%)!`
       );
     } catch (err) {
       setStatusMessage(`Lỗi tổng hợp giọng: ${String(err)}`);
@@ -809,7 +859,14 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
       });
 
       stopVoiceAudition();
-      setDesignOutputUrl(renderedWav.url);
+      trackOwnedBlobUrl(renderedWav.url);
+      setDesignOutputUrl((prev) => {
+        if (prev && prev.startsWith('blob:') && prev !== renderedWav.url) {
+          URL.revokeObjectURL(prev);
+          ownedBlobUrlsRef.current.delete(prev);
+        }
+        return renderedWav.url;
+      });
       setDesignOutputDuration(renderedWav.durationSec);
       setDesignOutputPeaks(renderedWav.waveformPeaks);
       setTimeout(() => {
@@ -834,65 +891,80 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
     setIsTranscribing(true);
     setStatusMessage('');
     try {
-      // 1. OpenAI Whisper-1 BYOK (newly added complete implementation!)
-      if (whisperEngine === 'openai-whisper' && aiConfig.openai?.apiKey) {
-        try {
-          const form = new FormData();
-          form.append('file', file);
-          form.append('model', 'whisper-1');
-          form.append('response_format', 'verbose_json');
-          const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${aiConfig.openai.apiKey}` },
-            body: form,
-          });
-          if (res.ok) {
-            const data = await res.json();
-            const segs: WhisperSegment[] = Array.isArray(data.segments)
-              ? data.segments.map((s: { start?: number; end?: number; text?: string }, idx: number) => ({
-                  id: idx + 1,
-                  startSec: Number(Number(s.start ?? idx * 4).toFixed(2)),
-                  endSec: Number(Number(s.end ?? (idx + 1) * 4).toFixed(2)),
-                  text: String(s.text || '').trim(),
-                }))
-              : [{ id: 1, startSec: 0, endSec: 5, text: String(data.text || '').trim() }];
-            setWhisperSegments(segs);
-            setStatusMessage(`Đã tách ${segs.length} phân đoạn phụ đề bằng OpenAI Whisper-1 BYOK.`);
-            return;
+      const userScopeCode = currentUser?.code || '';
+      const resolvedOpenAiKey = unsealClientSecret(aiConfig.openai?.apiKey, userScopeCode).trim();
+      const resolvedGroqKey = unsealClientSecret(aiConfig.groq?.apiKey, userScopeCode).trim();
+      let asrFallbackNote = '';
+
+      // 1. OpenAI Whisper-1 BYOK
+      if (whisperEngine === 'openai-whisper') {
+        if (!resolvedOpenAiKey) {
+          asrFallbackNote = 'Chưa gắn OpenAI API Key cho Whisper-1 — đang đo phân đoạn VAD.';
+        } else {
+          try {
+            const form = new FormData();
+            form.append('file', file);
+            form.append('model', 'whisper-1');
+            form.append('response_format', 'verbose_json');
+            const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${resolvedOpenAiKey}` },
+              body: form,
+            });
+            if (res.ok) {
+              const data = await res.json();
+              const segs: WhisperSegment[] = Array.isArray(data.segments)
+                ? data.segments.map((s: { start?: number; end?: number; text?: string }, idx: number) => ({
+                    id: idx + 1,
+                    startSec: Number(Number(s.start ?? idx * 4).toFixed(2)),
+                    endSec: Number(Number(s.end ?? (idx + 1) * 4).toFixed(2)),
+                    text: String(s.text || '').trim(),
+                  }))
+                : [{ id: 1, startSec: 0, endSec: 5, text: String(data.text || '').trim() }];
+              setWhisperSegments(segs);
+              setStatusMessage(`Đã tách ${segs.length} phân đoạn phụ đề bằng OpenAI Whisper-1 BYOK.`);
+              return;
+            }
+            asrFallbackNote = `OpenAI Whisper trả HTTP ${res.status} — đã chuyển về đo phân đoạn VAD.`;
+          } catch (err) {
+            asrFallbackNote = `OpenAI Whisper lỗi mạng/CORS (${String(err)}) — đã chuyển về đo phân đoạn VAD.`;
           }
-        } catch {
-          /* ignore OpenAI Whisper error */
         }
       }
 
       // 2. Groq Whisper Large-v3-Turbo BYOK
-      if (whisperEngine === 'groq-whisper' && aiConfig.groq?.apiKey) {
-        try {
-          const form = new FormData();
-          form.append('file', file);
-          form.append('model', 'whisper-large-v3-turbo');
-          form.append('response_format', 'verbose_json');
-          const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${aiConfig.groq.apiKey}` },
-            body: form,
-          });
-          if (res.ok) {
-            const data = await res.json();
-            const segs: WhisperSegment[] = Array.isArray(data.segments)
-              ? data.segments.map((s: { start?: number; end?: number; text?: string }, idx: number) => ({
-                  id: idx + 1,
-                  startSec: Number(Number(s.start ?? idx * 4).toFixed(2)),
-                  endSec: Number(Number(s.end ?? (idx + 1) * 4).toFixed(2)),
-                  text: String(s.text || '').trim(),
-                }))
-              : [{ id: 1, startSec: 0, endSec: 5, text: String(data.text || '').trim() }];
-            setWhisperSegments(segs);
-            setStatusMessage(`Đã tách ${segs.length} phân đoạn phụ đề bằng Groq Whisper Turbo BYOK.`);
-            return;
+      if (whisperEngine === 'groq-whisper') {
+        if (!resolvedGroqKey) {
+          asrFallbackNote = 'Chưa gắn Groq API Key cho Whisper Turbo — đang đo phân đoạn VAD.';
+        } else {
+          try {
+            const form = new FormData();
+            form.append('file', file);
+            form.append('model', 'whisper-large-v3-turbo');
+            form.append('response_format', 'verbose_json');
+            const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${resolvedGroqKey}` },
+              body: form,
+            });
+            if (res.ok) {
+              const data = await res.json();
+              const segs: WhisperSegment[] = Array.isArray(data.segments)
+                ? data.segments.map((s: { start?: number; end?: number; text?: string }, idx: number) => ({
+                    id: idx + 1,
+                    startSec: Number(Number(s.start ?? idx * 4).toFixed(2)),
+                    endSec: Number(Number(s.end ?? (idx + 1) * 4).toFixed(2)),
+                    text: String(s.text || '').trim(),
+                  }))
+                : [{ id: 1, startSec: 0, endSec: 5, text: String(data.text || '').trim() }];
+              setWhisperSegments(segs);
+              setStatusMessage(`Đã tách ${segs.length} phân đoạn phụ đề bằng Groq Whisper Turbo BYOK.`);
+              return;
+            }
+            asrFallbackNote = `Groq Whisper trả HTTP ${res.status} — đã chuyển về đo phân đoạn VAD.`;
+          } catch (err) {
+            asrFallbackNote = `Groq Whisper lỗi mạng/CORS (${String(err)}) — đã chuyển về đo phân đoạn VAD.`;
           }
-        } catch {
-          /* ignore Groq Whisper error */
         }
       }
 
@@ -929,7 +1001,7 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
         );
       } else {
         setStatusMessage(
-          `Đã đo hoạt động giọng nói (VAD) thực tế [${file.name}] (${vadResult.durationSec}s • ${vadResult.segments.length} phân đoạn). Để chuyển âm thanh thành chữ chính xác (ASR), vui lòng chọn Groq/OpenAI Whisper (BYOK) hoặc kết nối Voice Plugin HTTPS.`
+          `${asrFallbackNote ? `⚠️ ${asrFallbackNote} ` : ''}Đã đo hoạt động giọng nói (VAD) thực tế [${file.name}] (${vadResult.durationSec}s • ${vadResult.segments.length} phân đoạn). Để chuyển âm thanh thành chữ chính xác (ASR), vui lòng chọn Groq/OpenAI Whisper (BYOK) hoặc kết nối Voice Plugin HTTPS.`
         );
       }
     } catch (err) {
@@ -1171,14 +1243,11 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
                     <option value="fish-speech">Edge High-Presence + 6-Band EQ (Local DSP)</option>
                   </optgroup>
                   <optgroup label="Mô Hình Cloud BYOK Theo API Key Hệ Thống">
-                    <option value="byok-gemini-audio">
-                      Gemini 2.5 Native Audio Clone {aiConfig.gemini?.apiKey ? '(Đã có Key ✓)' : '(BYOK / Studio)'}
-                    </option>
                     <option value="byok-openai-audio">
-                      OpenAI GPT-4o Audio / TTS-1-HD {aiConfig.openai?.apiKey ? '(Đã có Key ✓)' : '(Cần OpenAI Key)'}
+                      OpenAI TTS-1-HD (Proxy /api/tts) {aiConfig.openai?.apiKey ? '(Đã có Key ✓)' : '(Cần OpenAI Key)'}
                     </option>
                     <option value="byok-eleven">
-                      ElevenLabs Multilingual v2 {aiConfig.elevenlabs?.apiKey ? '(Đã có Key ✓)' : '(Cần ElevenLabs Key)'}
+                      ElevenLabs Multilingual v2 (Proxy /api/tts) {aiConfig.elevenlabs?.apiKey ? '(Đã có Key ✓)' : '(Cần ElevenLabs Key)'}
                     </option>
                   </optgroup>
                   {pluginModels.length > 0 && (

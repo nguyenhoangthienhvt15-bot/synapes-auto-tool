@@ -684,6 +684,19 @@ let sharedAuditionAnalyser: AnalyserNode | null = null;
 let activeAuditionSource: AudioBufferSourceNode | null = null;
 let activeAuditionAbort: AbortController | null = null;
 const ttsBufferCache = new Map<string, { rawBuffer: ArrayBuffer; engine: string }>();
+const MAX_TTS_CACHE_ENTRIES = 120;
+
+function setBoundedTtsCache(key: string, value: { rawBuffer: ArrayBuffer; engine: string }) {
+  if (ttsBufferCache.has(key)) {
+    ttsBufferCache.delete(key);
+  }
+  ttsBufferCache.set(key, value);
+  while (ttsBufferCache.size > MAX_TTS_CACHE_ENTRIES) {
+    const oldestKey = ttsBufferCache.keys().next().value;
+    if (oldestKey !== undefined) ttsBufferCache.delete(oldestKey);
+    else break;
+  }
+}
 
 function getOrCreateAuditionContext(): { ctx: AudioContext; analyser: AnalyserNode } {
   const AudioCtx =
@@ -780,6 +793,7 @@ export interface SavedClonedVoiceItem {
   baseVoiceId?: string;
   fundamentalHz?: number;
   formantsHz?: [number, number, number, number];
+  referenceBiometrics?: VoiceProfile['referenceBiometrics'];
 }
 
 export function getSavedClonedVoiceProfiles(): SavedClonedVoiceItem[] {
@@ -820,6 +834,16 @@ export function resolveVoiceProfileById(voiceId?: string, language: VoiceLanguag
         rate: savedCloned.rate || 1.0,
         neuralVoiceId: isFemale ? 'vi-VN-HoaiMyNeural' : 'vi-VN-NamMinhNeural',
         dspDetuneCents: Math.round(((savedCloned.pitch || 1.0) - 1) * 900),
+        formantEq: {
+          ...(base.formantEq || {}),
+          lowShelfHz: 220,
+          lowGainDb: savedCloned.warmthDb ?? base.formantEq?.lowGainDb ?? 2.8,
+          midPeakingHz: 2100,
+          midGainDb: base.formantEq?.midGainDb ?? 3.2,
+          highShelfHz: 5200,
+          highGainDb: base.formantEq?.highGainDb ?? 2.4,
+        },
+        ...(savedCloned.referenceBiometrics ? { referenceBiometrics: savedCloned.referenceBiometrics } : {}),
       };
     }
   }
@@ -1334,7 +1358,7 @@ async function fetchAndDecodeNeuralAudio(
             throw new Error('Empty TTS audio response');
           }
           cached = { rawBuffer: arrayBuf, engine: engineHeader };
-          ttsBufferCache.set(cacheKey, cached);
+          setBoundedTtsCache(cacheKey, cached);
           break;
         } catch (err: unknown) {
           if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) throw err;
@@ -3969,7 +3993,17 @@ export async function synthesizeMultiSpeakerAudiobookToWav(
       segBuffer = processVocalTractPitchAndTempo(ctx, audioBuffer, pitchRatio, tempoDsp);
     }
 
-    targetSampleRate = segBuffer.sampleRate;
+    if (segmentBuffers.length === 0) {
+      targetSampleRate = segBuffer.sampleRate;
+    } else if (segBuffer.sampleRate !== targetSampleRate && typeof OfflineAudioContext === 'function') {
+      const targetLen = Math.max(1, Math.ceil((segBuffer.length * targetSampleRate) / segBuffer.sampleRate));
+      const resampleCtx = new OfflineAudioContext(1, targetLen, targetSampleRate);
+      const srcNode = resampleCtx.createBufferSource();
+      srcNode.buffer = segBuffer;
+      srcNode.connect(resampleCtx.destination);
+      srcNode.start(0);
+      segBuffer = await resampleCtx.startRendering();
+    }
     segmentBuffers.push({
       buffer: segBuffer,
       pauseMs: Math.max(80, Math.min(5000, line.pauseMs || 450)),

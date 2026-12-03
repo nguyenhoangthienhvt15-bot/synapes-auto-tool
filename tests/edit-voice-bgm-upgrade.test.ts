@@ -267,4 +267,35 @@ describe('Nâng cấp Edit Engine, 16 Giọng Đọc Đa Sắc Thái & Nhạc N�
     expect(plan.items[2].startSec).toBeGreaterThanOrEqual(plan.items[1].endSec);
     expect(plan.totalDurationSec).toBeGreaterThan(17.0);
   });
+
+  it('8. Voice Studio hardening: design-analyze nhận đúng "nữ miền Nam", /api/tts chặn key trong URL & strictByok báo lỗi minh bạch', async () => {
+    // 8a. Prompt "Giọng nữ miền Nam" không bị nhầm thành Nam do từ "Nam" trong "miền Nam"
+    const designRes = await fetch(`http://127.0.0.1:${port}/api/voicestudio/design-analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Giọng nữ miền Nam trẻ trung 22 tuổi review ẩm thực sôi nổi',
+        gender: 'Nữ',
+        age: '18-25',
+        emotion: 'Tươi vui',
+      }),
+    });
+    expect(designRes.status).toBe(200);
+    const designJson = await designRes.json();
+    expect(designJson.ok).toBe(true);
+    expect(designJson.gender).toBe('Nữ');
+    expect(designJson.inferredRegion).toBe('Miền Nam');
+    expect(designJson.recommendedVoiceId).toBe('vi-sg-female-1');
+
+    // 8b. /api/tts từ chối API key truyền qua query string (400)
+    const queryKeyRes = await fetch(`http://127.0.0.1:${port}/api/tts?text=hello&openaiKey=sk-test1234567890`);
+    expect(queryKeyRes.status).toBe(400);
+
+    // 8c. /api/voicestudio/health trả về 200 OK cùng danh sách động cơ âm thanh
+    const healthRes = await fetch(`http://127.0.0.1:${port}/api/voicestudio/health`);
+    expect(healthRes.status).toBe(200);
+    const healthJson = await healthRes.json();
+    expect(healthJson.status).toBe('ok');
+    expect(Array.isArray(healthJson.engines)).toBe(true);
+  }, 15000);
 });

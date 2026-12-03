@@ -572,27 +572,36 @@ async function synthesizeEdgeNeuralTts(text, voiceName, ratePct = '+0%', pitchHz
 function _fetchGoogleTtsSingleChunk(chunkText, tl) {
   return new Promise((resolve, reject) => {
     const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(chunkText)}`;
-    https
-      .get(
-        url,
-        {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          },
+    const req = https.get(
+      url,
+      {
+        timeout: 12000,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         },
-        (resp) => {
-          if (resp.statusCode !== 200) {
-            resp.resume();
-            reject(new Error(`Google TTS status ${resp.statusCode}`));
+      },
+      (resp) => {
+        if (resp.statusCode !== 200) {
+          resp.resume();
+          reject(new Error(`Google TTS status ${resp.statusCode}`));
+          return;
+        }
+        const chunks = [];
+        let totalBytes = 0;
+        resp.on('data', (c) => {
+          totalBytes += c.length;
+          if (totalBytes > 10 * 1024 * 1024) {
+            req.destroy(new Error('Google TTS response too large'));
             return;
           }
-          const chunks = [];
-          resp.on('data', (c) => chunks.push(c));
-          resp.on('end', () => resolve(Buffer.concat(chunks)));
-        }
-      )
-      .on('error', reject);
+          chunks.push(c);
+        });
+        resp.on('end', () => resolve(Buffer.concat(chunks)));
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('Google TTS timeout')));
+    req.on('error', reject);
   });
 }
 
@@ -623,18 +632,21 @@ async function fetchGoogleNeuralTtsMp3(text, lang = 'vi') {
   return Buffer.concat(audioBuffers);
 }
 
-function fetchOpenAiSpeech(apiKey, text, voice = 'onyx') {
+function fetchOpenAiSpeech(apiKey, text, voice = 'onyx', speed = 1.0) {
   return new Promise((resolve, reject) => {
+    const safeSpeed = Number.isFinite(Number(speed)) ? Math.max(0.25, Math.min(4.0, Number(speed))) : 1.0;
     const payload = JSON.stringify({
       model: 'tts-1-hd',
       input: text,
       voice,
+      speed: safeSpeed,
       response_format: 'mp3',
     });
     const req = https.request(
       'https://api.openai.com/v1/audio/speech',
       {
         method: 'POST',
+        timeout: 25000,
         headers: {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
@@ -643,14 +655,28 @@ function fetchOpenAiSpeech(apiKey, text, voice = 'onyx') {
       },
       (resp) => {
         if (resp.statusCode !== 200) {
-          resp.resume();
-          return reject(new Error(`OpenAI TTS HTTP ${resp.statusCode}`));
+          const errChunks = [];
+          resp.on('data', (c) => errChunks.push(c));
+          resp.on('end', () => {
+            const detail = Buffer.concat(errChunks).toString('utf8').slice(0, 180);
+            reject(new Error(`OpenAI TTS HTTP ${resp.statusCode}${detail ? `: ${detail}` : ''}`));
+          });
+          return;
         }
         const chunks = [];
-        resp.on('data', (c) => chunks.push(c));
+        let totalBytes = 0;
+        resp.on('data', (c) => {
+          totalBytes += c.length;
+          if (totalBytes > 25 * 1024 * 1024) {
+            req.destroy(new Error('OpenAI TTS response too large'));
+            return;
+          }
+          chunks.push(c);
+        });
         resp.on('end', () => resolve(Buffer.concat(chunks)));
       }
     );
+    req.on('timeout', () => req.destroy(new Error('OpenAI TTS timeout')));
     req.on('error', reject);
     req.write(payload);
     req.end();
@@ -674,6 +700,7 @@ function fetchElevenLabsSpeech(apiKey, text, voiceId = '21m00Tcm4TlvDq8ikWAM') {
       `https://api.elevenlabs.io/v1/text-to-speech/${cleanVoiceId}`,
       {
         method: 'POST',
+        timeout: 25000,
         headers: {
           'xi-api-key': apiKey,
           'Content-Type': 'application/json',
@@ -683,14 +710,28 @@ function fetchElevenLabsSpeech(apiKey, text, voiceId = '21m00Tcm4TlvDq8ikWAM') {
       },
       (resp) => {
         if (resp.statusCode !== 200) {
-          resp.resume();
-          return reject(new Error(`ElevenLabs TTS HTTP ${resp.statusCode}`));
+          const errChunks = [];
+          resp.on('data', (c) => errChunks.push(c));
+          resp.on('end', () => {
+            const detail = Buffer.concat(errChunks).toString('utf8').slice(0, 180);
+            reject(new Error(`ElevenLabs TTS HTTP ${resp.statusCode}${detail ? `: ${detail}` : ''}`));
+          });
+          return;
         }
         const chunks = [];
-        resp.on('data', (c) => chunks.push(c));
+        let totalBytes = 0;
+        resp.on('data', (c) => {
+          totalBytes += c.length;
+          if (totalBytes > 25 * 1024 * 1024) {
+            req.destroy(new Error('ElevenLabs TTS response too large'));
+            return;
+          }
+          chunks.push(c);
+        });
         resp.on('end', () => resolve(Buffer.concat(chunks)));
       }
     );
+    req.on('timeout', () => req.destroy(new Error('ElevenLabs TTS timeout')));
     req.on('error', reject);
     req.write(payload);
     req.end();
@@ -744,28 +785,43 @@ export async function handleVoiceStudioRoutes(ctx) {
       const pitchHz = _normalizeEdgeProsodyParam(postBody.pitch || parsedUrl.searchParams.get('pitch') || '+0Hz', 'Hz', -65, 65);
       const openaiKey = String(postBody.openaiKey || req.headers['x-openai-api-key'] || '').trim();
       const openaiVoice = String(postBody.openaiVoice || parsedUrl.searchParams.get('openaiVoice') || 'onyx').trim();
+      const openaiSpeed = Number(postBody.speed || parsedUrl.searchParams.get('speed') || 1.0);
       const elevenlabsKey = String(postBody.elevenlabsKey || req.headers['xi-api-key'] || '').trim();
       const elevenlabsVoiceId = String(postBody.elevenlabsVoiceId || parsedUrl.searchParams.get('elevenlabsVoiceId') || '21m00Tcm4TlvDq8ikWAM').trim();
+      const strictByok = Boolean(postBody.strictByok);
 
       let mp3Buffer = null;
       let engineUsed = 'edge-neural';
+      let byokWarning = '';
 
       if (elevenlabsKey.length > 10 && preferredEngine !== 'google-neural-dsp' && !CIRCUIT_BREAKERS.elevenlabs.isOpen()) {
         try {
           mp3Buffer = await fetchElevenLabsSpeech(elevenlabsKey, text, elevenlabsVoiceId);
           engineUsed = 'elevenlabs-studio';
           CIRCUIT_BREAKERS.elevenlabs.recordSuccess();
-        } catch {
+        } catch (elErr) {
           CIRCUIT_BREAKERS.elevenlabs.recordFailure();
+          byokWarning = String(elErr?.message || elErr);
+          if (strictByok) {
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: `ElevenLabs BYOK thất bại: ${byokWarning}` }));
+            return true;
+          }
           mp3Buffer = null;
         }
       }
 
       if (!mp3Buffer && openaiKey && openaiKey.startsWith('sk-') && preferredEngine !== 'google-neural-dsp') {
         try {
-          mp3Buffer = await fetchOpenAiSpeech(openaiKey, text, openaiVoice);
+          mp3Buffer = await fetchOpenAiSpeech(openaiKey, text, openaiVoice, openaiSpeed);
           engineUsed = 'openai-studio-hd';
-        } catch {
+        } catch (oaiErr) {
+          byokWarning = String(oaiErr?.message || oaiErr);
+          if (strictByok) {
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: `OpenAI TTS BYOK thất bại: ${byokWarning}` }));
+            return true;
+          }
           mp3Buffer = null;
         }
       }
@@ -788,7 +844,7 @@ export async function handleVoiceStudioRoutes(ctx) {
 
       if (!mp3Buffer) {
         engineUsed = 'google-neural-dsp';
-        mp3Buffer = await fetchGoogleNeuralTtsMp3(text, lang);
+        mp3Buffer = await fetchGoogleNeuralTtsMp3(text, langMeta.code);
       }
 
       res.writeHead(200, {
@@ -798,6 +854,7 @@ export async function handleVoiceStudioRoutes(ctx) {
         'X-TTS-Voice': voice,
         'X-TTS-Pitch': pitchHz,
         'X-TTS-Rate': ratePct,
+        ...(byokWarning ? { 'X-TTS-Fallback-Reason': byokWarning.replace(/[\r\n]+/g, ' ').slice(0, 140) } : {}),
         'Cache-Control': 'public, max-age=3600',
       });
       res.end(mp3Buffer);
@@ -861,6 +918,7 @@ export async function handleVoiceStudioRoutes(ctx) {
             targetLang
           )}&dt=t&q=${encodeURIComponent(text)}`;
           const resp = await fetch(gtxUrl, {
+            signal: AbortSignal.timeout(10000),
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36',
             },
@@ -881,7 +939,16 @@ export async function handleVoiceStudioRoutes(ctx) {
         return text;
       };
 
-      const translatedLines = await Promise.all(lines.map((line) => translateSingleLine(line)));
+      // Translate in bounded batches of 5 to avoid triggering Google GTX 429 throttling on long scripts
+      const translatedLines = new Array(lines.length);
+      const BATCH_SIZE = 5;
+      for (let i = 0; i < lines.length; i += BATCH_SIZE) {
+        const slice = lines.slice(i, i + BATCH_SIZE);
+        const batchOut = await Promise.all(slice.map((line) => translateSingleLine(line)));
+        for (let j = 0; j < batchOut.length; j++) {
+          translatedLines[i + j] = batchOut[j];
+        }
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
@@ -903,8 +970,9 @@ export async function handleVoiceStudioRoutes(ctx) {
       const body = await readJsonBody(req);
       const prompt = String(body?.prompt || '').toLowerCase();
       const genderRaw = String(body?.gender || 'Nam');
-      const hasFemaleCue = /(?:^|[\s,.;:!?()'"-])(nữ|cô|chị|em gái|female)(?=$|[\s,.;:!?()'"-])/.test(prompt);
-      const hasMaleCue = /(?:^|[\s,.;:!?()'"-])(nam|thanh niên|con trai|boy|male)(?=$|[\s,.;:!?()'"-])/.test(prompt);
+      const promptWithoutRegions = prompt.replace(/miền\s+nam|nam\s+bộ|việt\s+nam/g, ' ');
+      const hasFemaleCue = /(?:^|[\s,.;:!?()'"-])(nữ|cô|chị|em gái|female)(?=$|[\s,.;:!?()'"-])/.test(promptWithoutRegions);
+      const hasMaleCue = /(?:^|[\s,.;:!?()'"-])(nam|thanh niên|con trai|boy|male)(?=$|[\s,.;:!?()'"-])/.test(promptWithoutRegions);
       const inferredFemale = hasFemaleCue && !hasMaleCue;
       const gender = inferredFemale ? 'Nữ' : hasMaleCue ? 'Nam' : genderRaw;
       const isSouth = /miền nam|sài gòn|nam bộ|tphcm|hcm|southern/.test(prompt);

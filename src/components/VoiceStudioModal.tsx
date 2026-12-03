@@ -208,7 +208,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
           neuralVoiceId: cv.gender === 'Nữ' ? 'vi-VN-HoaiMyNeural' : 'vi-VN-NamMinhNeural',
           geminiVoiceName: cv.gender === 'Nữ' ? 'Aoede' : 'Charon',
           openaiVoiceName: cv.gender === 'Nữ' ? 'nova' : 'onyx',
+          dspDetuneCents: Math.round(((cv.pitch || 1.0) - 1) * 900),
           formantEq: { lowShelfHz: 220, lowGainDb: cv.warmthDb ?? 2.8, midPeakingHz: 2100, midGainDb: 3.0, highShelfHz: 5200, highGainDb: 2.2 },
+          ...(cv.referenceBiometrics ? { referenceBiometrics: cv.referenceBiometrics } : {}),
         }))
       : [];
 
@@ -249,10 +251,15 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
       });
       mediaStreamRef.current = stream;
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : 'audio/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+      const supportedMime =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? preferredMimes.find((m) => MediaRecorder.isTypeSupported(m)) || ''
+          : '';
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
+      const mimeType = supportedMime || recorder.mimeType || 'audio/webm';
       chunksRef.current = [];
 
       recorder.ondataavailable = (ev) => {
