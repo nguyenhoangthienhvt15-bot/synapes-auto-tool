@@ -1763,8 +1763,26 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   )}
 
                   {isFacebook && (
-                    <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200 text-blue-950 text-[11px] leading-relaxed">
-                      <strong>Quy trình kết nối riêng tư 100% trên web:</strong> Nhấn nút bên dưới để mở popup chính chủ của Facebook, tự nhập mật khẩu/2FA và tích chọn <strong>Fanpage</strong> của bạn. Hệ thống tự nhận OAuth Token + Page Access Token, mã hóa <strong>AES-256-GCM</strong> và gắn cứng vào tài khoản web <code className="font-mono font-semibold">{currentUser?.code || 'Studio'}</code>.
+                    <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200 text-blue-950 text-[11px] space-y-1.5 leading-relaxed">
+                      <div>
+                        <strong>Quy trình kết nối riêng tư 100% trên web:</strong> Nhấn nút bên dưới để mở popup chính chủ của Facebook, tự nhập mật khẩu/2FA và tích chọn <strong>Fanpage</strong> của bạn. Hệ thống tự nhận OAuth Token + Page Access Token, mã hóa <strong>AES-256-GCM</strong> và gắn cứng vào tài khoản web <code className="font-mono font-semibold">{currentUser?.code || 'Studio'}</code>.
+                      </div>
+                      {!providersConfig?.facebook?.appReviewApproved && (
+                        <div className="pt-1 border-t border-blue-200/70 flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                          <span>
+                            <strong>Tài khoản mới (Khách/Test):</strong> Cần được Admin mời làm <em>Tester</em> và bấm <strong>Chấp nhận</strong> trước khi đăng nhập (nếu chưa, Facebook sẽ báo <em>&quot;Hiện không dùng được tính năng này&quot;</em>).
+                          </span>
+                          <a
+                            href="https://developers.facebook.com/settings/developer/requests/"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-700 text-white font-semibold hover:bg-blue-800 flex-shrink-0"
+                          >
+                            <span>Chấp nhận lời mời Tester</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1805,7 +1823,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                           <div className="flex items-start gap-2">
                             <AlertCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0 mt-0.5" />
                             <span>
-                              <strong>TikTok Sandbox Mode (<code className="font-mono">sbaw...</code>):</strong> TikTok chỉ cho phép tài khoản đã thêm vào danh sách <em>Target Users</em> đăng nhập OAuth (tài khoản ngoài sẽ nhận lỗi <code className="font-mono">non_sandbox_target</code> cho tới khi chuyển sang Production Key). Mọi người dùng vẫn có thể đăng video ngay qua <strong>TikTok Studio 1-Click</strong> hoặc nhập Token/Key riêng:
+                              <strong>TikTok Sandbox Mode (<code className="font-mono">sbaw...</code>):</strong> TikTok chỉ cho phép tối đa 10 tài khoản trong danh sách <em>Target Users</em> đăng nhập OAuth (tài khoản ngoài sẽ bị TikTok báo <code className="font-mono">non_sandbox_target</code>). <strong>Mẹo không lộ mật khẩu:</strong> Admin bấm <em>Add account</em> trong TikTok Sandbox và gửi mã QR để khách tự quét bằng app TikTok trên điện thoại (đồng bộ sau 5–60 phút). Hoặc dùng <strong>TikTok Studio 1-Click</strong> ngay:
                             </span>
                           </div>
                           <div className="pl-5 flex flex-wrap items-center gap-1.5">
@@ -2046,44 +2064,56 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                         Chế độ phạm vi quyền ({isFacebook ? 'Meta Scopes' : 'TikTok Scopes'}):
                       </div>
                       {isFacebook ? (
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setFacebookScopeOverride('standard')}
-                            className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
-                              effectiveFacebookScopeMode === 'standard'
-                                ? 'bg-zinc-900 text-white border-zinc-900'
-                                : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
-                            }`}
-                          >
-                            <div className="font-semibold">Đăng nhập cơ bản (Classic)</div>
-                            <div className="text-[10px] opacity-80 font-mono">
-                              {providersConfig?.facebook?.hasBasicBusinessConfigId
-                                ? 'Business Basic config_id'
-                                : 'public_profile (không config_id)'}
+                        providersConfig?.facebook?.hasBusinessConfigId && !providersConfig?.facebook?.hasBasicBusinessConfigId ? (
+                          <div className="p-2 rounded bg-white border border-zinc-900 text-zinc-900 space-y-0.5">
+                            <div className="font-semibold flex items-center justify-between">
+                              <span>Business Login / Fanpage (Bắt buộc dùng config_id)</span>
+                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 text-white">AUTO</span>
                             </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setFacebookScopeOverride('pages')}
-                            className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
-                              effectiveFacebookScopeMode === 'pages'
-                                ? 'bg-zinc-900 text-white border-zinc-900'
-                                : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
-                            }`}
-                          >
-                            <div className="font-semibold">
-                              {providersConfig?.facebook?.hasBusinessConfigId
-                                ? 'Business Login / Fanpage (config_id)'
-                                : 'Đầy đủ Đăng Video (Admin/App Review)'}
+                            <div className="text-[10px] text-zinc-600 font-mono">
+                              META_LOGIN_CONFIG_ID + Pages (Meta cấm gọi public_profile đơn lẻ trên App Business)
                             </div>
-                            <div className="text-[10px] opacity-80 font-mono">
-                              {providersConfig?.facebook?.hasBusinessConfigId
-                                ? 'META_LOGIN_CONFIG_ID + Pages'
-                                : 'pages_show_list, pages_manage_posts'}
-                            </div>
-                          </button>
-                        </div>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setFacebookScopeOverride('standard')}
+                              className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
+                                effectiveFacebookScopeMode === 'standard'
+                                  ? 'bg-zinc-900 text-white border-zinc-900'
+                                  : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                              }`}
+                            >
+                              <div className="font-semibold">Đăng nhập cơ bản (Classic)</div>
+                              <div className="text-[10px] opacity-80 font-mono">
+                                {providersConfig?.facebook?.hasBasicBusinessConfigId
+                                  ? 'Business Basic config_id'
+                                  : 'public_profile (không config_id)'}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFacebookScopeOverride('pages')}
+                              className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
+                                effectiveFacebookScopeMode === 'pages'
+                                  ? 'bg-zinc-900 text-white border-zinc-900'
+                                  : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                              }`}
+                            >
+                              <div className="font-semibold">
+                                {providersConfig?.facebook?.hasBusinessConfigId
+                                  ? 'Business Login / Fanpage (config_id)'
+                                  : 'Đầy đủ Đăng Video (Admin/App Review)'}
+                              </div>
+                              <div className="text-[10px] opacity-80 font-mono">
+                                {providersConfig?.facebook?.hasBusinessConfigId
+                                  ? 'META_LOGIN_CONFIG_ID + Pages'
+                                  : 'pages_show_list, pages_manage_posts'}
+                              </div>
+                            </button>
+                          </div>
+                        )
                       ) : (
                         <div className="grid grid-cols-3 gap-1.5">
                           <button

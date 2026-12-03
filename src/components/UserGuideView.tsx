@@ -398,13 +398,13 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
         {
           number: 2,
           title: 'Kết nối TikTok bằng @username công khai & Popup chính chủ OAuth 2.0',
-          description: 'Khách hàng chỉ cần nhập @username công khai trên giao diện web rồi bấm "Đăng nhập bằng TikTok (OAuth 2.0)" để tự nhập mật khẩu/2FA trực tiếp trên popup chính chủ TikTok. Hệ thống tự động nhận OAuth Token + Refresh Token, mã hóa AES-256-GCM và gắn cứng vào tài khoản web của riêng khách (cô lập tuyệt đối giữa Admin, Khách hàng và Tài khoản Test).',
+          description: 'Khách hàng chỉ cần nhập @username công khai trên giao diện web rồi bấm "Đăng nhập bằng TikTok (OAuth 2.0)" để tự nhập mật khẩu/2FA trực tiếp trên popup chính chủ TikTok. Lưu ý mở khóa lỗi non_sandbox_target: Với TikTok Sandbox (tối đa 10 Target Users — đủ cho Admin, Khách hàng và Tài khoản Test), Admin bấm Add account trong Sandbox Settings và gửi mã QR để khách tự quét trên app TikTok (không cần chia sẻ mật khẩu), chờ đồng bộ rồi đăng nhập OAuth 1-Click trên web.',
           note: 'TikTok Sandbox: Video đăng qua API sẽ vào mục Riêng tư (Private / Only Me) hoặc Hộp thư nháp (Inbox/Drafts) trên app TikTok của khách để họ bấm chuyển sang Công khai (đây là quy định bắt buộc của TikTok Sandbox cho đến khi App được duyệt Production).',
         },
         {
           number: 3,
           title: 'Kết nối Facebook OAuth 2.0 & Tự chọn Fanpage xuất bản',
-          description: 'Bấm "Đăng nhập bằng Facebook (OAuth 2.0)", tự nhập mật khẩu/2FA trực tiếp trên popup chính chủ Facebook và tích chọn Fanpage của bạn. Sau khi kết nối, bạn có thể chuyển đổi nhanh giữa các Fanpage đã đồng bộ ngay trên thẻ kênh.',
+          description: 'Nếu App Meta chưa qua Business Verification / App Review, Admin mời tài khoản Khách (và Tài khoản Test) vào App Roles → Tester, sau đó khách bấm Chấp nhận tại developers.facebook.com/settings/developer/requests/ (hoặc Cài đặt → Ứng dụng và trang web → Yêu cầu) để mở khóa lỗi "Hiện không dùng được tính năng này". Tiếp theo khách bấm "Đăng nhập bằng Facebook (OAuth 2.0)" (chế độ Business config_id), tự nhập mật khẩu/2FA và tích chọn Fanpage của mình.',
           note: 'Facebook: Khách cần là Quản trị viên (Admin) của Fanpage muốn đăng bài. Ngoài ra nếu App Meta đang ở chế độ Development, bài đăng qua API chỉ hiển thị với người có vai trò trong App; để bài hiện công khai với mọi người, App Meta cần bật chế độ Live (hoặc khách dùng nút Đăng nhanh Facebook Reels / Meta Business Suite đã có sẵn trên thẻ kênh).',
         },
         {
