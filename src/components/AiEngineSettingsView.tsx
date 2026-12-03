@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AIProviderConfig, AIProviderId, Byok3DEngineProvider, VideoAiEngineProvider, UserAccount } from '../types';
 import {
   Cpu, Key, CheckCircle2, Sparkles, RefreshCw,
@@ -335,25 +335,31 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
     }
   };
 
+  const activeProviderKey = keys[activeProvider] || '';
+  const handleDiscoverModelsRef = useRef(handleDiscoverModels);
+  useEffect(() => {
+    handleDiscoverModelsRef.current = handleDiscoverModels;
+  });
+
   // Tự động quét models khi nạp hoặc thay đổi API key
   useEffect(() => {
-    const currentKey = keys[activeProvider]?.trim();
+    const currentKey = activeProviderKey.trim();
     if (!currentKey) return;
 
     if (currentKey.length >= 15) {
       const timer = setTimeout(() => {
-        handleDiscoverModels(activeProvider, currentKey, true);
+        handleDiscoverModelsRef.current(activeProvider, currentKey, true);
       }, 700);
       return () => clearTimeout(timer);
     }
-  }, [keys[activeProvider], activeProvider]);
+  }, [activeProviderKey, activeProvider]);
 
   // Nạp lại cache nếu chuyển tab provider (khử trùng lặp và reset về mặc định nếu ô Key trống)
   useEffect(() => {
     let cancelled = false;
     const rafId = requestAnimationFrame(() => {
       if (cancelled) return;
-      const currentKey = keys[activeProvider]?.trim();
+      const currentKey = activeProviderKey.trim();
       const meta = PROVIDERS.find((p) => p.id === activeProvider);
       if (currentKey && currentKey.length > 5) {
         const cached = getCachedDiscoveredModels(activeProvider, currentKey);
@@ -382,7 +388,7 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
       cancelled = true;
       cancelAnimationFrame(rafId);
     };
-  }, [activeProvider, keys[activeProvider]]);
+  }, [activeProvider, activeProviderKey]);
 
   const currentMeta = PROVIDERS.find((p) => p.id === activeProvider) || PROVIDERS[0];
   const isDefaultSelected = (config.activeProvider || config.mode) === activeProvider;

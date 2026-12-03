@@ -94,11 +94,25 @@ export const VideoAiSceneStudioPanel: React.FC<VideoAiSceneStudioPanelProps> = (
     !pluginUrlClean.includes('your-comfyui-worker.trycloudflare.com') &&
     (!isCommercialKeyRequiredHost || pluginTokenClean.length >= 6);
 
+  const resolvePluginEndpointProvider = (url: string): VideoAiEngineConfig['provider'] => {
+    const low = url.toLowerCase();
+    if (low.includes('klingai.com')) return 'kling-official';
+    if (low.includes('runwayml.com')) return 'runway';
+    if (low.includes('fal.run') || low.includes('fal.ai')) return 'fal-ai';
+    if (low.includes('bigmodel.cn')) return 'zhipu-cogvideox';
+    if (low.includes('wavespeed.ai')) return 'wavespeed';
+    if (low.includes('siliconflow.com')) return 'siliconflow';
+    if (low.includes('generativelanguage.googleapis.com')) return 'google-veo';
+    if (low.includes('trycloudflare.com')) return 'comfyui-kaggle-gpu';
+    return 'custom-plugin-url';
+  };
+
   const videoEngine: VideoAiEngineConfig =
     !hasSavedVideoAiCred && hasConfiguredCustomPluginUrl
       ? {
-          provider: 'custom-plugin-url',
+          provider: resolvePluginEndpointProvider(pluginUrlClean),
           apiKey: String(aiConfig?.plugin?.apiToken || '').trim(),
+          workerUrl: resolvePluginEndpointProvider(pluginUrlClean) === 'comfyui-kaggle-gpu' ? pluginUrlClean : '',
           endpointUrl: pluginUrlClean,
           inputMapping: aiConfig?.plugin?.inputMapping || '',
           outputMapping: aiConfig?.plugin?.outputMapping || '',

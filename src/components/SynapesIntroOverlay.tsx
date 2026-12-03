@@ -443,6 +443,10 @@ export const SynapesIntroOverlay: React.FC<SynapesIntroOverlayProps> = ({
       }
     }, 200);
   };
+  const triggerSkipRef = useRef(triggerSkip);
+  useEffect(() => {
+    triggerSkipRef.current = triggerSkip;
+  });
 
   useEffect(() => {
     const shell = shellRef.current;
@@ -1401,7 +1405,7 @@ export const SynapesIntroOverlay: React.FC<SynapesIntroOverlayProps> = ({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        triggerSkip();
+        triggerSkipRef.current();
       }
     };
 

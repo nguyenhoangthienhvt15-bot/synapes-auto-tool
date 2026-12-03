@@ -92,8 +92,15 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
 
   const activeManifest = buildResponse?.manifest || builtAssets[0] || null;
 
+  const onAssetBuiltRef = useRef(onAssetBuilt);
   useEffect(() => {
-    if (!activeManifest || activeManifest.approvalStatus !== 'reconstructing') {
+    onAssetBuiltRef.current = onAssetBuilt;
+  });
+  const activeManifestJobId = activeManifest?.jobId;
+  const activeManifestStatus = activeManifest?.approvalStatus;
+
+  useEffect(() => {
+    if (!activeManifestJobId || activeManifestStatus !== 'reconstructing') {
       return;
     }
     let cancelled = false;
@@ -102,10 +109,10 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
       if (cancelled || ticks >= 24) return;
       ticks += 1;
       try {
-        const res = await fetchAsset3DJobStatus(activeManifest.jobId, inline3DApiKey);
+        const res = await fetchAsset3DJobStatus(activeManifestJobId, inline3DApiKey);
         if (!cancelled && res.success && res.manifest) {
           setBuildResponse((prev) => (prev ? { ...prev, manifest: res.manifest } : prev));
-          onAssetBuilt(res.manifest);
+          onAssetBuiltRef.current(res.manifest);
         }
       } catch {
         // ignore transient polling error
@@ -116,7 +123,7 @@ export const MultiView3DBuilderSection: React.FC<MultiView3DBuilderSectionProps>
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeManifest?.jobId, activeManifest?.approvalStatus, inline3DApiKey]);
+  }, [activeManifestJobId, activeManifestStatus, inline3DApiKey]);
 
   const handleTestWorkerHealth = async () => {
     if (!/^https:\/\//i.test(effectiveWorkerUrl)) {

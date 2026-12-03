@@ -434,24 +434,32 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     }
   };
 
+  const aiConfigRef = useRef(aiConfig);
+  const handleScanPluginModelsRef = useRef(handleScanPluginModels);
+  useEffect(() => {
+    aiConfigRef.current = aiConfig;
+    handleScanPluginModelsRef.current = handleScanPluginModels;
+  });
+
   useEffect(() => {
     let cancelled = false;
     const rafId = requestAnimationFrame(() => {
       if (cancelled) return;
+      const cfg = aiConfigRef.current;
       if (isPluginConnected) {
-        const cached = aiConfig.plugin?.availableModels;
+        const cached = cfg.plugin?.availableModels;
         if (cached && cached.length > 0) {
           setPluginModelsList(cached);
           setSelectedPluginModel(
-            aiConfig.plugin?.model && cached.some((m) => m.id === aiConfig.plugin?.model)
-              ? aiConfig.plugin.model
+            cfg.plugin?.model && cached.some((m) => m.id === cfg.plugin?.model)
+              ? cfg.plugin.model
               : cached[0].id
           );
         } else {
-          handleScanPluginModels();
+          handleScanPluginModelsRef.current();
         }
       } else {
-        setPluginModelsList(getProviderModels('plugin', aiConfig));
+        setPluginModelsList(getProviderModels('plugin', cfg));
       }
     });
     return () => {

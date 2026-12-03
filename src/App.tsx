@@ -234,13 +234,19 @@ export function App() {
     }
   };
 
+  const currentUserRef = useRef(currentUser);
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+
   // Nạp nhanh hồ sơ từ bộ nhớ cục bộ ngay lập tức (0ms), trì hoãn đồng bộ máy chủ tới sau hiệu ứng mở đầu
   useEffect(() => {
     let cancelled = false;
     const rafId = requestAnimationFrame(() => {
       if (cancelled) return;
-      if (currentUser && currentUser.isLoggedIn && currentUser.code) {
-        const profile = getUserProfile(currentUser.code, currentUser.name, currentUser.email);
+      const user = currentUserRef.current;
+      if (user && user.isLoggedIn && user.code) {
+        const profile = getUserProfile(user.code, user.name, user.email);
         setAiConfig(profile.aiConfig);
         setSelectedAiProvider(profile.aiConfig.activeProvider || profile.aiConfig.mode || 'gemini');
         setProjects(profile.projects);
@@ -266,14 +272,15 @@ export function App() {
   // Đồng bộ hồ sơ từ máy chủ + trạng thái OAuth/Drive thực tế chỉ sau khi intro kết thúc
   useEffect(() => {
     if (introOverlayState.visible) return;
-    if (!currentUser || !currentUser.isLoggedIn || !currentUser.code) return;
+    const user = currentUserRef.current;
+    if (!user || !user.isLoggedIn || !user.code) return;
     let isCancelled = false;
-    const activeCode = currentUser.code;
+    const activeCode = user.code;
 
     void Promise.all([
       restoreUserProfileFromServer(activeCode),
       fetchLiveChannelsAndDriveForUser(activeCode, getDisconnectedChannels()),
-      hydrateFullAccountProfileFromLocalVault(activeCode, currentUser.name, currentUser.email),
+      hydrateFullAccountProfileFromLocalVault(activeCode, user.name, user.email),
     ]).then(([res, liveSocial, localIdb]) => {
       if (isCancelled) return;
       const synced = res.success && res.profile ? res.profile : null;
@@ -391,6 +398,11 @@ export function App() {
     }
   }, [introOverlayState.visible]);
 
+  const handleSyncSheetRef = useRef(handleSyncSheet);
+  useEffect(() => {
+    handleSyncSheetRef.current = handleSyncSheet;
+  });
+
   // Tự động đồng bộ Google Sheet sau khi hiệu ứng mở đầu hoàn tất (tránh cạnh tranh luồng chính lúc boot)
   useEffect(() => {
     if (introOverlayState.visible || hasSyncedSheetOnBootRef.current) return;
@@ -401,10 +413,10 @@ export function App() {
       cancelIdleCallback?: (id: number) => void;
     };
     if (typeof win.requestIdleCallback === 'function') {
-      const idleId = win.requestIdleCallback(() => handleSyncSheet(true), { timeout: 1200 });
+      const idleId = win.requestIdleCallback(() => handleSyncSheetRef.current(true), { timeout: 1200 });
       return () => win.cancelIdleCallback?.(idleId);
     }
-    const timer = window.setTimeout(() => handleSyncSheet(true), 200);
+    const timer = window.setTimeout(() => handleSyncSheetRef.current(true), 200);
     return () => window.clearTimeout(timer);
   }, [introOverlayState.visible]);
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Project,
   StoryboardScene,
@@ -110,7 +110,10 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   onOpenShortcutsModal,
   onOpenStitcherStudio,
 }) => {
-  const scenes = project.storyboard && project.storyboard.length > 0 ? project.storyboard : [];
+  const scenes = useMemo(
+    () => (project.storyboard && project.storyboard.length > 0 ? project.storyboard : []),
+    [project.storyboard]
+  );
   const totalDuration = scenes.reduce((acc, s) => Math.max(acc, s.endSec || 0), 0) || project.duration || 48;
 
   const effectiveDomain = classifyTopicDomainClient(
@@ -490,7 +493,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     if (scenes[1]) {
       synthRef.current?.preloadSingleSceneVoiceover(scenes[1]);
     }
-  }, [project.id, masterAudioUrl]);
+  }, [project.id, masterAudioUrl, scenes]);
 
   // Determine current scene from currentTime
   const getCurrentSceneIndex = useCallback(
@@ -728,7 +731,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         }
       });
     };
-  }, [project.id, scenes, aspectRatio, regenVersion, effectiveDomain]);
+  }, [project.id, scenes, aspectRatio, regenVersion, effectiveDomain, effectiveGenre, project.lockWikimediaSearch]);
 
   // Giải phóng toàn bộ WebGLRenderer / GLSL context khi rời trình phát để chống rò rỉ VRAM
   useEffect(() => {
@@ -959,6 +962,13 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     synthRef.current?.setBgmDucking(project.musicTrack?.duckingEnabled !== false);
   }, [project.musicTrack?.volume, project.musicTrack?.duckingEnabled]);
 
+  const bgmVolumeRef = useRef(project.musicTrack?.volume);
+  const bgmDuckingRef = useRef(project.musicTrack?.duckingEnabled);
+  useEffect(() => {
+    bgmVolumeRef.current = project.musicTrack?.volume;
+    bgmDuckingRef.current = project.musicTrack?.duckingEnabled;
+  }, [project.musicTrack?.volume, project.musicTrack?.duckingEnabled]);
+
   // Phát / Tạm dừng Nhạc Nền Tải Lên (MP3/WAV/OGG/M4A) đồng bộ với trình phát
   useEffect(() => {
     if (isExportingVideo) return;
@@ -968,9 +978,9 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     }
     synthRef.current?.startBgmTrack({
       url: project.musicTrack.customBgmUrl,
-      volume: project.musicTrack.volume,
+      volume: bgmVolumeRef.current,
       loop: project.musicTrack.loop !== false,
-      duckingEnabled: project.musicTrack.duckingEnabled !== false,
+      duckingEnabled: bgmDuckingRef.current !== false,
       fadeInSec: project.musicTrack.fadeInSec ?? 0.35,
       offsetSec: currentTimeRef.current,
       playbackRate: playbackSpeed,

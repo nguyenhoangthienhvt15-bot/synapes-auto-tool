@@ -143,12 +143,17 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
     }
   };
 
+  const buildFullProjectScriptRef = useRef(buildFullProjectScript);
+  useEffect(() => {
+    buildFullProjectScriptRef.current = buildFullProjectScript;
+  });
+
   useEffect(() => {
     let cancelled = false;
     const rafId = requestAnimationFrame(() => {
       if (cancelled) return;
       if (isOpen) {
-        setFullScriptText(buildFullProjectScript());
+        setFullScriptText(buildFullProjectScriptRef.current());
         setMicDataUrl(existingMasterAudioUrl || '');
         setMicLabel(existingMasterAudioUrl ? 'Bản thu Master đang gắn cho toàn video' : '');
         setMicError(null);

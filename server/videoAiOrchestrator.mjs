@@ -100,7 +100,7 @@ export const VIDEO_AI_PROVIDER_CATALOG = [
     vendor: 'Kuaishou Technology API (BYOK)',
     freeAllowance: 'Trả phí Resource Package (ký JWT HS256 tự động)',
     requiresCard: true,
-    defaultModel: 'kling-v1-6',
+    defaultModel: 'kling-v2-6',
     supportsI2v: true,
     supportsT2v: true,
     consoleUrl: 'https://app.klingai.com/global/dev/api-key',
@@ -510,7 +510,11 @@ export async function submitVideoAiJobServer(options) {
   const apiKey = String(rawApiKey || '').trim();
   const workerToken = String(rawWorkerToken || '').trim();
   const normalizedProvider = String(rawProvider || (workerUrl ? 'comfyui-kaggle-gpu' : '')).trim().toLowerCase();
-  const provider = normalizedProvider || (workerUrl ? 'comfyui-kaggle-gpu' : 'async-queue');
+  const resolvedFromEndpoint =
+    normalizedProvider === 'custom-plugin-url' && endpointUrl
+      ? resolveNormalizedVideoProvider('', endpointUrl)
+      : normalizedProvider;
+  const provider = resolvedFromEndpoint || (workerUrl ? 'comfyui-kaggle-gpu' : 'async-queue');
 
   if (workerUrl) {
     if (typeof resolveAndValidateSafeUrl === 'function') {
@@ -1425,12 +1429,36 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
   }
 
   const authInfo = record._internalAuth;
-  if (!authInfo || !authInfo.pollUrl || (record.status !== 'processing' && record.status !== 'rate_limited')) {
+  if (!authInfo || !authInfo.pollUrl) {
+    if (record.status === 'processing' && MANAGED_API_PROVIDERS.has(String(record.provider || '').toLowerCase())) {
+      record.status = 'failed';
+      record.error =
+        'Phiên theo dõi render bị gián đoạn do máy chủ vừa khởi động lại. Vui lòng gửi lại lệnh render cho phân cảnh này.';
+      record.updatedAt = new Date().toISOString();
+    }
+    return record;
+  }
+  if (record.status !== 'processing' && record.status !== 'rate_limited') {
     return record;
   }
 
   const provider = authInfo.provider || record.provider;
   const apiKey = String(authInfo.apiKey || '').trim();
+  const isFatalPollStatus = (status) =>
+    status === 400 || status === 401 || status === 402 || status === 403 || status === 404 || status === 422;
+  const failFastPollResponse = async (pRes, label) => {
+    const rawTxt = await pRes.text().catch(() => '');
+    let errJson;
+    try {
+      errJson = JSON.parse(rawTxt);
+    } catch {
+      errJson = null;
+    }
+    record.status = 'failed';
+    record.error = `${label} từ chối kiểm tra tiến độ (${extractUpstreamErrorMessage(errJson, rawTxt, pRes.status)}).`;
+    record.updatedAt = new Date().toISOString();
+    return record;
+  };
 
   try {
     await assertSafePollUrl(authInfo.pollUrl, resolveAndValidateSafeUrl);
@@ -1449,7 +1477,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         record.updatedAt = new Date().toISOString();
         return record;
       }
-      if (!pRes.ok) return record;
+      if (!pRes.ok) {
+        if (isFatalPollStatus(pRes.status)) return await failFastPollResponse(pRes, 'Custom Plugin URL');
+        return record;
+      }
       const json = await pRes.json().catch(() => null);
       const rawState = String(json?.status || json?.task_status || json?.state || '').toLowerCase();
       const extractedUrl = extractCommonVideoUrl(json, authInfo.outputMapping);
@@ -1476,7 +1507,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         record.updatedAt = new Date().toISOString();
         return record;
       }
-      if (!pRes.ok) return record;
+      if (!pRes.ok) {
+        if (isFatalPollStatus(pRes.status)) return await failFastPollResponse(pRes, 'Zhipu CogVideoX');
+        return record;
+      }
       const json = await pRes.json().catch(() => null);
       const taskStatus = String(json?.task_status || '').toUpperCase();
       if (taskStatus === 'SUCCESS') {
@@ -1502,7 +1536,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
         timeoutMs: 12000,
       });
-      if (!pRes.ok) return record;
+      if (!pRes.ok) {
+        if (isFatalPollStatus(pRes.status)) return await failFastPollResponse(pRes, 'WaveSpeedAI');
+        return record;
+      }
       const json = await pRes.json().catch(() => null);
       const wsStatus = String(json?.data?.status || json?.status || '').toLowerCase();
       if (wsStatus === 'completed' || wsStatus === 'succeeded') {
@@ -1532,7 +1569,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         body: JSON.stringify({ requestId: authInfo.upstreamId || record.upstreamId }),
         timeoutMs: 12000,
       });
-      if (!pRes.ok) return record;
+      if (!pRes.ok) {
+        if (isFatalPollStatus(pRes.status)) return await failFastPollResponse(pRes, 'SiliconFlow');
+        return record;
+      }
       const json = await pRes.json().catch(() => null);
       const sfStatus = String(json?.status || '').toLowerCase();
       if (sfStatus === 'succeed' || sfStatus === 'succeeded' || sfStatus === 'completed') {
@@ -1558,7 +1598,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         headers: { Authorization: `Key ${apiKey}`, Accept: 'application/json' },
         timeoutMs: 12000,
       });
-      if (!sRes.ok) return record;
+      if (!sRes.ok) {
+        if (isFatalPollStatus(sRes.status)) return await failFastPollResponse(sRes, 'fal.ai');
+        return record;
+      }
       const sJson = await sRes.json().catch(() => null);
       const falStatus = String(sJson?.status || '').toUpperCase();
       if (falStatus === 'COMPLETED') {
@@ -1594,7 +1637,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         headers: { 'x-goog-api-key': apiKey, Accept: 'application/json' },
         timeoutMs: 15000,
       });
-      if (!pRes.ok) return record;
+      if (!pRes.ok) {
+        if (isFatalPollStatus(pRes.status)) return await failFastPollResponse(pRes, 'Google Veo');
+        return record;
+      }
       const json = await pRes.json().catch(() => null);
       if (json?.done === true) {
         if (json?.error) {
@@ -1631,7 +1677,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         },
         timeoutMs: 12000,
       });
-      if (!pRes.ok) return record;
+      if (!pRes.ok) {
+        if (isFatalPollStatus(pRes.status)) return await failFastPollResponse(pRes, 'RunwayML');
+        return record;
+      }
       const json = await pRes.json().catch(() => null);
       const rwStatus = String(json?.status || '').toUpperCase();
       if (rwStatus === 'SUCCEEDED') {
@@ -1661,7 +1710,10 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
         },
         timeoutMs: 12000,
       });
-      if (!pRes.ok) return record;
+      if (!pRes.ok) {
+        if (isFatalPollStatus(pRes.status)) return await failFastPollResponse(pRes, 'Kling Official');
+        return record;
+      }
       const json = await pRes.json().catch(() => null);
       const kStatus = String(json?.data?.task_status || '').toLowerCase();
       if (kStatus === 'succeed' || kStatus === 'succeeded') {

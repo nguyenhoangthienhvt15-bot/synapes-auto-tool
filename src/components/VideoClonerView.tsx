@@ -290,12 +290,17 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
     }
   };
 
+  const speakSceneTextRef = useRef(speakSceneText);
+  useEffect(() => {
+    speakSceneTextRef.current = speakSceneText;
+  });
+
   // Bộ điều khiển Preview Player tự động chuyển cảnh
   useEffect(() => {
     if (isPlayingPreview && clonedProject && clonedProject.newStoryboard.length > 0) {
       const currentScene = clonedProject.newStoryboard[currentSceneIdx];
       if (currentScene) {
-        speakSceneText(currentScene.spokenText);
+        speakSceneTextRef.current(currentScene.spokenText);
       }
 
       playTimerRef.current = setTimeout(() => {

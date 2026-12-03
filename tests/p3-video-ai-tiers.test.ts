@@ -701,4 +701,53 @@ describe('P3 — 3-Tier Real Video AI Architecture & Regression Guard Suite', ()
 
     jobsMap?.delete(jobId);
   });
+
+  it('9. Auto-routes custom-plugin-url for Kling host to JWT HS256, fails fast on 401 poll & handles post-restart lost auth', async () => {
+    const klingAutoFetch = vi
+      .fn()
+      .mockResolvedValueOnce(makeJsonResponse(200, { data: { task_id: 'kling_auto_1' } }))
+      .mockResolvedValueOnce(makeJsonResponse(401, { message: 'Invalid JWT token' }));
+
+    const submit = await submitVideoAiJobServer({
+      provider: 'custom-plugin-url',
+      endpointUrl: 'https://api.klingai.com/v1/videos/text2video',
+      prompt: 'Cinematic sunrise over Saigon river',
+      apiKey: 'ak_test_123456:sk_test_654321',
+      requireKey: true,
+      ownerUserCode: userACode,
+      resolveAndValidateSafeUrl: allowSafeUrl,
+      safeOutboundFetch: klingAutoFetch,
+    });
+
+    expect(submit.ok).toBe(true);
+    expect(submit.jobRecord?.provider).toBe('kling-official');
+    const authHdr = String((klingAutoFetch.mock.calls[0]?.[1] as { headers?: Record<string, string> })?.headers?.Authorization || '');
+    expect(authHdr.startsWith('Bearer ')).toBe(true);
+    expect(authHdr.split('.').length).toBe(3);
+
+    // Fail-fast on HTTP 401 during poll instead of hanging for 5 minutes
+    await pollVideoAiJobServer({
+      record: submit.jobRecord!,
+      resolveAndValidateSafeUrl: allowSafeUrl,
+      safeOutboundFetch: klingAutoFetch,
+    });
+    expect(submit.jobRecord?.status).toBe('failed');
+    expect(String(submit.jobRecord?.error || '')).toContain('HTTP 401');
+
+    // Post-restart job without _internalAuth fails gracefully instead of infinite processing
+    const orphanedJob: Record<string, unknown> = {
+      jobId: 'job_orphaned_restart',
+      ownerUserCode: userACode,
+      status: 'processing',
+      provider: 'kling-official',
+      videoUrl: '',
+    };
+    await pollVideoAiJobServer({
+      record: orphanedJob,
+      resolveAndValidateSafeUrl: allowSafeUrl,
+      safeOutboundFetch: klingAutoFetch,
+    });
+    expect(orphanedJob.status).toBe('failed');
+    expect(String(orphanedJob.error || '')).toContain('khởi động lại');
+  });
 });
