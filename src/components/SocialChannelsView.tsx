@@ -199,6 +199,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       redirectUri: string;
       hasPagePublishScopes?: boolean;
       hasBusinessConfigId?: boolean;
+      hasBasicBusinessConfigId?: boolean;
       appReviewApproved?: boolean;
       recommendedDefaultScopeMode?: 'standard' | 'pages';
       scopes?: string[];
@@ -207,6 +208,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       serverConfigured: boolean;
       redirectUri: string;
       hasVideoPublishScopes?: boolean;
+      hasExplicitScopes?: boolean;
       clientKeyLength?: number;
       isSandboxKey?: boolean;
       clientKeyWarning?: string;
@@ -214,7 +216,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     };
   } | null>(null);
   const [facebookScopeOverride, setFacebookScopeOverride] = useState<'standard' | 'pages' | null>(null);
-  const [tiktokScopeOverride, setTiktokScopeOverride] = useState<'basic' | 'full' | null>(null);
+  const [tiktokScopeOverride, setTiktokScopeOverride] = useState<'basic' | 'upload' | 'full' | null>(null);
   const [showDevOverridePanel, setShowDevOverridePanel] = useState(false);
   const [inputMetaConfigId, setInputMetaConfigId] = useState('');
   const [blockedAuthUrl, setBlockedAuthUrl] = useState<string | null>(null);
@@ -241,6 +243,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const onUpdateChannelsRef = useRef(onUpdateChannels);
   const onUpdateDriveRef = useRef(onUpdateDrive);
   const oauthPollTimerRef = useRef<number | null>(null);
+  const oauthFocusCleanupRef = useRef<(() => void) | null>(null);
   const handledFlowIdsRef = useRef<Set<string>>(new Set());
   const activeOAuthFlowRef = useRef<{ flowId: string; platform: string } | null>(null);
 
@@ -262,61 +265,88 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       window.clearInterval(oauthPollTimerRef.current);
       oauthPollTimerRef.current = null;
     }
+    if (oauthFocusCleanupRef.current) {
+      oauthFocusCleanupRef.current();
+      oauthFocusCleanupRef.current = null;
+    }
     activeOAuthFlowRef.current = null;
   }, []);
 
   useEffect(() => () => stopOAuthPoll(), [stopOAuthPoll]);
 
+  const fetchProvidersConfigData = useCallback(async () => {
+    const originFallback = typeof window !== 'undefined' ? window.location.origin : '';
+    try {
+      const r = await fetch('/api/oauth/providers/config-status');
+      const d = r.ok ? await r.json().catch(() => null) : null;
+      if (d?.success && d.google) {
+        const gCfg = {
+          serverConfigured: Boolean(d.google.serverConfigured),
+          redirectUri: String(d.google.redirectUri || `${originFallback}/api/oauth/google/callback`),
+        };
+        const nextProviders = {
+          google: gCfg,
+          facebook: {
+            serverConfigured: Boolean(d.facebook?.serverConfigured),
+            redirectUri: String(d.facebook?.redirectUri || `${originFallback}/api/oauth/facebook/callback`),
+            hasPagePublishScopes: Boolean(d.facebook?.hasPagePublishScopes),
+            hasBusinessConfigId: Boolean(d.facebook?.hasBusinessConfigId),
+            hasBasicBusinessConfigId: Boolean(d.facebook?.hasBasicBusinessConfigId),
+            appReviewApproved: Boolean(d.facebook?.appReviewApproved),
+            recommendedDefaultScopeMode: (
+              d.facebook?.recommendedDefaultScopeMode === 'pages' ? 'pages' : 'standard'
+            ) as 'standard' | 'pages',
+            scopes: Array.isArray(d.facebook?.scopes) ? d.facebook.scopes : [],
+          },
+          tiktok: {
+            serverConfigured: Boolean(d.tiktok?.serverConfigured),
+            redirectUri: String(d.tiktok?.redirectUri || `${originFallback}/api/oauth/tiktok/callback`),
+            hasVideoPublishScopes: Boolean(d.tiktok?.hasVideoPublishScopes ?? true),
+            hasExplicitScopes: Boolean(d.tiktok?.hasExplicitScopes),
+            clientKeyLength: Number(d.tiktok?.clientKeyLength || 0),
+            isSandboxKey: Boolean(d.tiktok?.isSandboxKey),
+            clientKeyWarning: String(d.tiktok?.clientKeyWarning || ''),
+            scopes: Array.isArray(d.tiktok?.scopes) ? d.tiktok.scopes : [],
+          },
+        };
+        return { gCfg, nextProviders };
+      }
+      const gr = await fetch('/api/oauth/google/config-status');
+      const gd = gr.ok ? await gr.json().catch(() => null) : null;
+      if (gd?.success) {
+        return {
+          gCfg: {
+            serverConfigured: Boolean(gd.serverConfigured),
+            redirectUri: String(gd.redirectUri || `${originFallback}/api/oauth/google/callback`),
+          },
+          nextProviders: null,
+        };
+      }
+    } catch {
+      // ignore transient config probe failure
+    }
+    return null;
+  }, []);
+
+  const loadProvidersConfig = useCallback(async () => {
+    const res = await fetchProvidersConfigData();
+    if (!res) return null;
+    setOauthConfig(res.gCfg);
+    if (res.nextProviders) {
+      setProvidersConfig(res.nextProviders);
+      return res.nextProviders;
+    }
+    return null;
+  }, [fetchProvidersConfigData]);
+
   // Tải cấu hình OAuth 2.0 đa nền tảng & đồng bộ trạng thái kênh xác thực thực trên máy chủ (atomic)
   useEffect(() => {
     let cancelled = false;
-    const originFallback = typeof window !== 'undefined' ? window.location.origin : '';
-    fetch('/api/oauth/providers/config-status')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (cancelled) return;
-        if (d?.success && d.google) {
-          const gCfg = {
-            serverConfigured: Boolean(d.google.serverConfigured),
-            redirectUri: String(d.google.redirectUri || `${originFallback}/api/oauth/google/callback`),
-          };
-          setOauthConfig(gCfg);
-          setProvidersConfig({
-            google: gCfg,
-            facebook: {
-              serverConfigured: Boolean(d.facebook?.serverConfigured),
-              redirectUri: String(d.facebook?.redirectUri || `${originFallback}/api/oauth/facebook/callback`),
-              hasPagePublishScopes: Boolean(d.facebook?.hasPagePublishScopes),
-              hasBusinessConfigId: Boolean(d.facebook?.hasBusinessConfigId),
-              appReviewApproved: Boolean(d.facebook?.appReviewApproved),
-              recommendedDefaultScopeMode:
-                d.facebook?.recommendedDefaultScopeMode === 'pages' ? 'pages' : 'standard',
-              scopes: Array.isArray(d.facebook?.scopes) ? d.facebook.scopes : [],
-            },
-            tiktok: {
-              serverConfigured: Boolean(d.tiktok?.serverConfigured),
-              redirectUri: String(d.tiktok?.redirectUri || `${originFallback}/api/oauth/tiktok/callback`),
-              hasVideoPublishScopes: Boolean(d.tiktok?.hasVideoPublishScopes ?? true),
-              clientKeyLength: Number(d.tiktok?.clientKeyLength || 0),
-              isSandboxKey: Boolean(d.tiktok?.isSandboxKey),
-              clientKeyWarning: String(d.tiktok?.clientKeyWarning || ''),
-              scopes: Array.isArray(d.tiktok?.scopes) ? d.tiktok.scopes : [],
-            },
-          });
-          return;
-        }
-        return fetch('/api/oauth/google/config-status')
-          .then((r) => (r.ok ? r.json() : null))
-          .then((gd) => {
-            if (!cancelled && gd?.success) {
-              setOauthConfig({
-                serverConfigured: Boolean(gd.serverConfigured),
-                redirectUri: String(gd.redirectUri || `${originFallback}/api/oauth/google/callback`),
-              });
-            }
-          });
-      })
-      .catch(() => {});
+    void fetchProvidersConfigData().then((res) => {
+      if (cancelled || !res) return;
+      setOauthConfig(res.gCfg);
+      if (res.nextProviders) setProvidersConfig(res.nextProviders);
+    });
 
     if (!currentUser?.isLoggedIn || !currentUser?.code) {
       return () => {
@@ -342,7 +372,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [currentUser?.isLoggedIn, currentUser?.code, setChannels]);
+  }, [currentUser?.isLoggedIn, currentUser?.code, setChannels, fetchProvidersConfigData]);
 
   const applyOAuthOutcome = useCallback(
     (msg: {
@@ -477,24 +507,39 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setInputRefreshToken('');
     setAuthError(null);
     setIsSubmittingLogin(false);
+    if (!providersConfig) {
+      void loadProvidersConfig();
+    }
   };
 
-  // Mặc định dùng 'standard' (public_profile) cho mọi người dùng Facebook để tránh lỗi chặn quyền chưa App Review;
-  // chỉ tự động chọn 'pages' khi máy chủ xác nhận appReviewApproved === true hoặc người dùng tự chọn/nhập config_id.
+  // Khi máy chủ có META_LOGIN_CONFIG_ID (Facebook Login for Business) hoặc đã qua App Review,
+  // mặc định chọn 'pages' (dùng config_id) để không bị Meta từ chối thiếu config_id;
+  // ngược lại mặc định dùng 'standard' (public_profile).
   const effectiveFacebookScopeMode: 'standard' | 'pages' =
     facebookScopeOverride ??
-    (providersConfig?.facebook?.appReviewApproved || inputMetaConfigId.trim() ? 'pages' : 'standard');
-  const effectiveTiktokScopeMode: 'basic' | 'full' =
-    tiktokScopeOverride ?? (providersConfig?.tiktok?.hasVideoPublishScopes === false ? 'basic' : 'full');
+    (providersConfig?.facebook?.recommendedDefaultScopeMode ||
+      (providersConfig?.facebook?.appReviewApproved ||
+      providersConfig?.facebook?.hasBusinessConfigId ||
+      inputMetaConfigId.trim()
+        ? 'pages'
+        : 'standard'));
+  const effectiveTiktokScopeMode: 'basic' | 'upload' | 'full' =
+    tiktokScopeOverride ??
+    (providersConfig?.tiktok?.hasVideoPublishScopes === false
+      ? providersConfig?.tiktok?.scopes?.includes('video.upload')
+        ? 'upload'
+        : 'basic'
+      : 'full');
 
-  const handleStartOAuthPopup = async (overrideScopeMode?: string) => {
+  const handleStartOAuthPopup = async (overrideScopeMode?: string, overrideRerequest = false) => {
     if (!loginModalPlatform || isSubmittingLogin) return;
     const plat = loginModalPlatform;
     const isGoogle = plat === 'youtube' || plat === 'drive';
     const providerKey = isGoogle ? 'google' : plat;
+    const latestProviders = providersConfig ?? (await loadProvidersConfig());
     const serverReady = isGoogle
-      ? Boolean(providersConfig?.google?.serverConfigured ?? oauthConfig?.serverConfigured)
-      : Boolean(providersConfig?.[providerKey]?.serverConfigured);
+      ? Boolean(latestProviders?.google?.serverConfigured ?? oauthConfig?.serverConfigured)
+      : Boolean(latestProviders?.[providerKey]?.serverConfigured);
 
     const rawClientIdClean = inputOAuthClientId.trim();
     const rawClientSecretClean = inputOAuthClientSecret.trim();
@@ -557,7 +602,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         ? overrideScopeMode
         : effectiveFacebookScopeMode;
     const ttScopeToSend =
-      plat === 'tiktok' && (overrideScopeMode === 'basic' || overrideScopeMode === 'full')
+      plat === 'tiktok' && (overrideScopeMode === 'basic' || overrideScopeMode === 'upload' || overrideScopeMode === 'full')
         ? overrideScopeMode
         : effectiveTiktokScopeMode;
 
@@ -576,6 +621,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
             appSecret: clientSecretClean,
             configId: inputMetaConfigId.trim(),
             scopeMode: fbScopeToSend,
+            ...(overrideRerequest ? { rerequest: true } : {}),
           }
         : {
             userCode: currentUser?.code || '',
@@ -610,19 +656,18 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       }
 
       let activePopup: Window | null = popup;
+      let popupWasBlocked = false;
       if (activePopup && !activePopup.closed) {
         activePopup.location.href = data.authUrl;
         activePopup.focus();
       } else {
         activePopup = window.open(data.authUrl, `synapes_${providerKey}_oauth`, 'width=560,height=720');
         if (!activePopup) {
-          setIsSubmittingLogin(false);
-          setOauthStatusHint(null);
+          popupWasBlocked = true;
           setBlockedAuthUrl(String(data.authUrl));
           setAuthError(
-            'Trình duyệt đã chặn cửa sổ popup OAuth. Vui lòng bấm liên kết "Mở trang đăng nhập ngay" bên dưới hoặc cho phép popup.'
+            'Trình duyệt đã chặn cửa sổ popup OAuth. Vui lòng bấm liên kết "Mở trang đăng nhập ngay" bên dưới — hệ thống vẫn đang tự động lắng nghe kết quả.'
           );
-          return;
         }
       }
 
@@ -630,30 +675,35 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
       const startedAt = Date.now();
       const flowId = String(data.flowId || '').trim();
       activeOAuthFlowRef.current = { flowId, platform: plat };
-      setOauthStatusHint(
-        `Đang chờ bạn xác nhận đăng nhập trên ${providerKey === 'facebook' ? 'Facebook' : providerKey === 'tiktok' ? 'TikTok' : 'Google'}...`
-      );
+      if (popupWasBlocked) {
+        setIsSubmittingLogin(false);
+        setOauthStatusHint(null);
+      } else {
+        setOauthStatusHint(
+          `Đang chờ bạn xác nhận đăng nhập trên ${providerKey === 'facebook' ? 'Facebook' : providerKey === 'tiktok' ? 'TikTok' : 'Google'}...`
+        );
+      }
       const activeCodeForSync = currentUser?.code || '';
       const prevChan = channelsRef.current.find((c) => c.platform === plat);
       const prevStatus = prevChan?.status || 'disconnected';
       const prevTokenHint = prevChan?.tokenExpiry || '';
       let pollInFlight = false;
 
-      // KHÔNG hủy polling khi activePopup.closed === true vì COOP (same-origin) của Facebook/TikTok
-      // làm browser tách browsing context và báo popup.closed === true ngay khi vừa mở trang đăng nhập!
-      oauthPollTimerRef.current = window.setInterval(() => {
+      const pollOnce = () => {
         if (Date.now() - startedAt > 180000) {
           stopOAuthPoll();
           setIsSubmittingLogin(false);
           setOauthStatusHint(null);
-          setAuthError('Hết thời gian chờ xác thực OAuth (3 phút). Vui lòng bấm thử lại.');
+          if (!popupWasBlocked) {
+            setAuthError('Hết thời gian chờ xác thực OAuth (3 phút). Vui lòng bấm thử lại.');
+          }
           return;
         }
 
         try {
-          if (activePopup && activePopup.closed) {
+          if (activePopup && activePopup.closed && !popupWasBlocked) {
             setOauthStatusHint(
-              'Đang đồng bộ kết quả từ cổng đăng nhập... Nếu bạn đã hủy cửa sổ đăng nhập, bấm "Hủy chờ" để thử lại.'
+              'Cửa sổ đăng nhập đang mở hoặc đang đồng bộ kết quả... Hoàn tất xác nhận bên cửa sổ kia, hoặc bấm "Hủy chờ" để thử lại.'
             );
           }
         } catch {
@@ -723,7 +773,22 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
           .finally(() => {
             pollInFlight = false;
           });
-      }, 1500);
+      };
+
+      // KHÔNG hủy polling khi activePopup.closed === true vì COOP (same-origin) của Facebook/TikTok
+      // làm browser tách browsing context và báo popup.closed === true ngay khi vừa mở trang đăng nhập!
+      oauthPollTimerRef.current = window.setInterval(pollOnce, 1500);
+      const onReturnFocus = () => {
+        if (document.visibilityState !== 'hidden') {
+          pollOnce();
+        }
+      };
+      window.addEventListener('focus', onReturnFocus);
+      document.addEventListener('visibilitychange', onReturnFocus);
+      oauthFocusCleanupRef.current = () => {
+        window.removeEventListener('focus', onReturnFocus);
+        document.removeEventListener('visibilitychange', onReturnFocus);
+      };
     } catch (err) {
       if (popup && !popup.closed) popup.close();
       setIsSubmittingLogin(false);
@@ -1529,26 +1594,6 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                     <AlertCircle className="w-3.5 h-3.5 text-red-600 flex-shrink-0 mt-0.5" />
                     <span>{authError}</span>
                   </div>
-                  {(isFacebook || isTikTok) &&
-                    /scope|permission|invalid_scope|10008|pages_|video\./i.test(authError) && (
-                      <div className="pl-5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (isFacebook) {
-                              setFacebookScopeOverride('standard');
-                              void handleStartOAuthPopup('standard');
-                            } else {
-                              setTiktokScopeOverride('basic');
-                              void handleStartOAuthPopup('basic');
-                            }
-                          }}
-                          className="px-2.5 py-1 rounded bg-red-700 text-white text-[10px] font-semibold hover:bg-red-800 cursor-pointer"
-                        >
-                          Thử lại với chế độ Đăng nhập cơ bản ({isFacebook ? 'public_profile' : 'user.info.basic'})
-                        </button>
-                      </div>
-                    )}
                   {blockedAuthUrl && (
                     <div className="pl-5">
                       <a
@@ -1568,12 +1613,24 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                         type="button"
                         onClick={() => {
                           setFacebookScopeOverride('standard');
-                          void handleStartOAuthPopup('standard');
+                          void handleStartOAuthPopup('standard', true);
                         }}
                         className="px-2.5 py-1 rounded bg-zinc-900 text-white text-[10px] font-semibold cursor-pointer hover:bg-black"
                       >
-                        Thử lại bằng Đăng nhập cơ bản (public_profile)
+                        Thử Đăng nhập cơ bản (public_profile)
                       </button>
+                      {(providersConfig?.facebook?.hasBusinessConfigId || inputMetaConfigId.trim()) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFacebookScopeOverride('pages');
+                            void handleStartOAuthPopup('pages', true);
+                          }}
+                          className="px-2.5 py-1 rounded bg-blue-700 text-white text-[10px] font-semibold cursor-pointer hover:bg-blue-800"
+                        >
+                          Thử với Business config_id
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -1588,6 +1645,26 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   )}
                   {isTikTok && (
                     <div className="pl-5 pt-1 flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTiktokScopeOverride('basic');
+                          void handleStartOAuthPopup('basic');
+                        }}
+                        className="px-2.5 py-1 rounded bg-red-700 text-white text-[10px] font-semibold cursor-pointer hover:bg-red-800"
+                      >
+                        Thử Cơ bản (user.info.basic)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTiktokScopeOverride('upload');
+                          void handleStartOAuthPopup('upload');
+                        }}
+                        className="px-2.5 py-1 rounded bg-zinc-800 text-white text-[10px] font-semibold cursor-pointer hover:bg-black"
+                      >
+                        Thử Tải Nháp (video.upload)
+                      </button>
                       <a
                         href="https://www.tiktok.com/tiktokstudio/upload?from=webapp"
                         target="_blank"
@@ -1845,6 +1922,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                           </label>
                           <input
                             type="text"
+                            name="oauth_fallback_client_id"
+                            autoComplete="off"
+                            data-lpignore="true"
                             data-testid="google-oauth-client-id"
                             placeholder={
                               isGooglePlatform
@@ -1868,6 +1948,9 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                           </label>
                           <input
                             type="password"
+                            name="oauth_fallback_client_secret"
+                            autoComplete="new-password"
+                            data-lpignore="true"
                             data-testid="google-oauth-client-secret"
                             placeholder={isGooglePlatform ? 'GOCSPX-...' : 'Nhập Secret từ Developer Portal'}
                             value={inputOAuthClientSecret}
@@ -1918,44 +2001,85 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                       <div className="font-semibold text-zinc-800">
                         Chế độ phạm vi quyền ({isFacebook ? 'Meta Scopes' : 'TikTok Scopes'}):
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            isFacebook ? setFacebookScopeOverride('standard') : setTiktokScopeOverride('basic')
-                          }
-                          className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
-                            (isFacebook ? effectiveFacebookScopeMode === 'standard' : effectiveTiktokScopeMode === 'basic')
-                              ? 'bg-zinc-900 text-white border-zinc-900'
-                              : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
-                          }`}
-                        >
-                          <div className="font-semibold">
-                            {isFacebook ? 'Đăng nhập cơ bản (Mọi tài khoản)' : 'Đăng nhập cơ bản'}
-                          </div>
-                          <div className="text-[10px] opacity-80 font-mono">
-                            {isFacebook ? 'public_profile (không dùng config_id)' : 'user.info.basic'}
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            isFacebook ? setFacebookScopeOverride('pages') : setTiktokScopeOverride('full')
-                          }
-                          className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
-                            (isFacebook ? effectiveFacebookScopeMode === 'pages' : effectiveTiktokScopeMode === 'full')
-                              ? 'bg-zinc-900 text-white border-zinc-900'
-                              : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
-                          }`}
-                        >
-                          <div className="font-semibold">
-                            {isFacebook ? 'Đầy đủ Đăng Video (Admin/App Review)' : 'Đầy đủ Đăng Video'}
-                          </div>
-                          <div className="text-[10px] opacity-80 font-mono">
-                            {isFacebook ? 'pages_show_list, pages_manage_posts' : 'user.info.basic, video.upload, video.publish'}
-                          </div>
-                        </button>
-                      </div>
+                      {isFacebook ? (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setFacebookScopeOverride('standard')}
+                            className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
+                              effectiveFacebookScopeMode === 'standard'
+                                ? 'bg-zinc-900 text-white border-zinc-900'
+                                : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <div className="font-semibold">Đăng nhập cơ bản (Classic)</div>
+                            <div className="text-[10px] opacity-80 font-mono">
+                              {providersConfig?.facebook?.hasBasicBusinessConfigId
+                                ? 'Business Basic config_id'
+                                : 'public_profile (không config_id)'}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFacebookScopeOverride('pages')}
+                            className={`px-2.5 py-1.5 rounded border text-left transition cursor-pointer ${
+                              effectiveFacebookScopeMode === 'pages'
+                                ? 'bg-zinc-900 text-white border-zinc-900'
+                                : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <div className="font-semibold">
+                              {providersConfig?.facebook?.hasBusinessConfigId
+                                ? 'Business Login / Fanpage (config_id)'
+                                : 'Đầy đủ Đăng Video (Admin/App Review)'}
+                            </div>
+                            <div className="text-[10px] opacity-80 font-mono">
+                              {providersConfig?.facebook?.hasBusinessConfigId
+                                ? 'META_LOGIN_CONFIG_ID + Pages'
+                                : 'pages_show_list, pages_manage_posts'}
+                            </div>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-3 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setTiktokScopeOverride('basic')}
+                            className={`px-2 py-1.5 rounded border text-left transition cursor-pointer ${
+                              effectiveTiktokScopeMode === 'basic'
+                                ? 'bg-zinc-900 text-white border-zinc-900'
+                                : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <div className="font-semibold">Cơ bản</div>
+                            <div className="text-[10px] opacity-80 font-mono truncate">user.info.basic</div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTiktokScopeOverride('upload')}
+                            className={`px-2 py-1.5 rounded border text-left transition cursor-pointer ${
+                              effectiveTiktokScopeMode === 'upload'
+                                ? 'bg-zinc-900 text-white border-zinc-900'
+                                : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <div className="font-semibold">Tải Nháp</div>
+                            <div className="text-[10px] opacity-80 font-mono truncate">video.upload</div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTiktokScopeOverride('full')}
+                            className={`px-2 py-1.5 rounded border text-left transition cursor-pointer ${
+                              effectiveTiktokScopeMode === 'full'
+                                ? 'bg-zinc-900 text-white border-zinc-900'
+                                : 'bg-white text-zinc-700 border-black/10 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <div className="font-semibold">Đầy đủ</div>
+                            <div className="text-[10px] opacity-80 font-mono truncate">video.publish</div>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 

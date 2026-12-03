@@ -33,8 +33,10 @@ const FACEBOOK_OAUTH_SCOPES = process.env.META_OAUTH_SCOPES
       .filter(Boolean)
   : FACEBOOK_STANDARD_SCOPES;
 const TIKTOK_BASIC_SCOPES = ['user.info.basic'];
+const TIKTOK_UPLOAD_SCOPES = ['user.info.basic', 'video.upload'];
 const TIKTOK_FULL_PUBLISH_SCOPES = ['user.info.basic', 'video.upload', 'video.publish'];
-const TIKTOK_OAUTH_SCOPES = process.env.TIKTOK_OAUTH_SCOPES
+const TIKTOK_HAS_EXPLICIT_SCOPES = Boolean(String(process.env.TIKTOK_OAUTH_SCOPES || '').trim());
+const TIKTOK_OAUTH_SCOPES = TIKTOK_HAS_EXPLICIT_SCOPES
   ? String(process.env.TIKTOK_OAUTH_SCOPES)
       .split(/[,\s]+/)
       .map((s) => s.trim())
@@ -140,6 +142,13 @@ function extractMetaErrorMessage(json, httpStatus = 400) {
   ).trim();
   const codePart = errObj?.code ? ` [code ${errObj.code}${errObj.error_subcode ? `/${errObj.error_subcode}` : ''}]` : '';
   return `${msg}${codePart}`;
+}
+
+function buildMetaAppSecretProof(accessToken, appSecret) {
+  const tok = String(accessToken || '').trim();
+  const sec = String(appSecret || '').trim();
+  if (!tok || !sec) return '';
+  return crypto.createHmac('sha256', sec).update(tok).digest('hex');
 }
 
 function createPkcePair() {
@@ -255,13 +264,13 @@ function renderOAuthCallbackHtml({
   };
 }
 
-async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube') {
+async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube', fetchFn = fetch) {
   const pf = String(platform || 'youtube').toLowerCase();
   let tokenInfo;
   try {
-    const infoRes = await fetch(
+    const infoRes = await fetchFn(
       `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
-      { signal: AbortSignal.timeout(12000) }
+      { timeoutMs: 12000, signal: AbortSignal.timeout(12000) }
     );
     if (!infoRes.ok) {
       return {
@@ -316,10 +325,11 @@ async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube')
     };
 
     try {
-      const ytRes = await fetch(
+      const ytRes = await fetchFn(
         'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true',
         {
           headers: { Authorization: `Bearer ${accessToken}` },
+          timeoutMs: 7000,
           signal: AbortSignal.timeout(7000),
         }
       );
@@ -363,8 +373,9 @@ async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube')
 
     if (!profile.channelName || !email) {
       try {
-        const uiRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+        const uiRes = await fetchFn('https://www.googleapis.com/oauth2/v2/userinfo', {
           headers: { Authorization: `Bearer ${accessToken}` },
+          timeoutMs: 5000,
           signal: AbortSignal.timeout(5000),
         });
         if (uiRes.ok) {
@@ -413,8 +424,9 @@ async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube')
       warning: '',
     };
     try {
-      const uiRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+      const uiRes = await fetchFn('https://www.googleapis.com/oauth2/v2/userinfo', {
         headers: { Authorization: `Bearer ${accessToken}` },
+        timeoutMs: 5000,
         signal: AbortSignal.timeout(5000),
       });
       if (uiRes.ok) {
@@ -446,7 +458,7 @@ async function fetchGoogleTokenInfoAndProfile(accessToken, platform = 'youtube')
   };
 }
 
-async function refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSecret }) {
+async function refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSecret, fetchFn = fetch }) {
   if (!refreshToken || !clientId) {
     return { ok: false, error: 'Thiếu refresh_token hoặc client_id để gia hạn OAuth Token.' };
   }
@@ -459,10 +471,11 @@ async function refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSec
     if (clientSecret) {
       params.set('client_secret', clientSecret);
     }
-    const resp = await fetch('https://oauth2.googleapis.com/token', {
+    const resp = await fetchFn('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: params.toString(),
+      timeoutMs: 7000,
       signal: AbortSignal.timeout(7000),
     });
     const data = await resp.json().catch(() => ({}));
@@ -483,7 +496,7 @@ async function refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSec
   }
 }
 
-async function exchangeFacebookLongLivedToken({ accessToken, appId, appSecret }) {
+async function exchangeFacebookLongLivedToken({ accessToken, appId, appSecret, fetchFn = fetch }) {
   if (!accessToken || !appId || !appSecret) {
     return { ok: false, error: 'Missing META_APP_ID / META_APP_SECRET for long-lived token exchange.' };
   }
@@ -494,8 +507,9 @@ async function exchangeFacebookLongLivedToken({ accessToken, appId, appSecret })
       client_secret: appSecret,
       fb_exchange_token: accessToken,
     });
-    const resp = await fetch(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`, {
+    const resp = await fetchFn(`https://graph.facebook.com/v21.0/oauth/access_token?${qs.toString()}`, {
       method: 'GET',
+      timeoutMs: 10000,
       signal: AbortSignal.timeout(10000),
     });
     const data = await resp.json().catch(() => ({}));
@@ -512,7 +526,7 @@ async function exchangeFacebookLongLivedToken({ accessToken, appId, appSecret })
   }
 }
 
-async function refreshTikTokOAuthAccessToken({ refreshToken, clientKey, clientSecret }) {
+async function refreshTikTokOAuthAccessToken({ refreshToken, clientKey, clientSecret, fetchFn = fetch }) {
   if (!refreshToken || !clientKey || !clientSecret) {
     return { ok: false, error: 'Missing TikTok refresh_token or TIKTOK_CLIENT_KEY/SECRET.' };
   }
@@ -523,7 +537,7 @@ async function refreshTikTokOAuthAccessToken({ refreshToken, clientKey, clientSe
       grant_type: 'refresh_token',
       refresh_token: refreshToken,
     });
-    const resp = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+    const resp = await fetchFn('https://open.tiktokapis.com/v2/oauth/token/', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -531,6 +545,7 @@ async function refreshTikTokOAuthAccessToken({ refreshToken, clientKey, clientSe
         Accept: 'application/json',
       },
       body: params.toString(),
+      timeoutMs: 10000,
       signal: AbortSignal.timeout(10000),
     });
     const rawJson = await resp.json().catch(() => ({}));
@@ -597,24 +612,30 @@ export async function handleSocialDriveRoutes(ctx) {
     .update(`synapes_oauth_state_v2:${AUTH_TOKEN_SECRET}`)
     .digest();
 
+  const OAUTH_PENDING_STATES_FILE = path.join(effectiveDataDir, 'oauth_pending_states.json');
+
   const sealOAuthState = (payloadObj) => {
     const nonce = crypto.randomBytes(16).toString('hex');
     const exp = Date.now() + GOOGLE_OAUTH_STATE_TTL_MS;
-    const compactFull = { ...payloadObj, nonce, flowId: nonce, exp };
-    // Compact binary AES-256-GCM payload (~200-340 chars) to avoid URL/state length truncation on TikTok & Meta gateways
+    const compactFull = { ...payloadObj, nonce, flowId: nonce, exp, createdAt: Date.now() };
+    const pf = String(compactFull.platform || '').toLowerCase();
+    const cbSegment = pf === 'youtube' || pf === 'drive' ? 'google' : pf;
+    let derivedOrigin = String(compactFull.origin || '').trim();
+    if (!derivedOrigin && compactFull.redirectUri) {
+      try {
+        derivedOrigin = new URL(String(compactFull.redirectUri)).origin;
+      } catch {
+        derivedOrigin = '';
+      }
+    }
+    const isStandardRedirect =
+      Boolean(derivedOrigin) &&
+      String(compactFull.redirectUri || '') === `${derivedOrigin}/api/oauth/${cbSegment}/callback`;
+    // Keep URL state compact (<= 256 chars) while storing full credentials/codeVerifier safely server-side
     const wireObj = {
       u: compactFull.userCode,
       p: compactFull.platform,
-      r: compactFull.redirectUri,
-      ...(compactFull.origin && !String(compactFull.redirectUri || '').startsWith(`${compactFull.origin}/`)
-        ? { o: compactFull.origin }
-        : {}),
-      ...(compactFull.codeVerifier ? { cv: compactFull.codeVerifier } : {}),
-      ...(compactFull.clientId && compactFull.clientId !== '__ENV__' ? { ci: compactFull.clientId } : {}),
-      ...(compactFull.clientSecret && compactFull.clientSecret !== '__ENV__' ? { cs: compactFull.clientSecret } : {}),
-      ...(compactFull.appId && compactFull.appId !== '__ENV__' ? { ai: compactFull.appId } : {}),
-      ...(compactFull.appSecret && compactFull.appSecret !== '__ENV__' ? { as: compactFull.appSecret } : {}),
-      ...(compactFull.clientKey && compactFull.clientKey !== '__ENV__' ? { ck: compactFull.clientKey } : {}),
+      ...(isStandardRedirect ? { o: derivedOrigin } : { r: compactFull.redirectUri }),
       n: nonce,
       e: Math.floor(exp / 1000),
     };
@@ -623,7 +644,23 @@ export async function handleSocialDriveRoutes(ctx) {
     const ct = Buffer.concat([cipher.update(JSON.stringify(wireObj), 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
     const stateToken = `st1.${Buffer.concat([iv, tag, ct]).toString('base64url')}`;
-    googleOAuthPendingStates.set(nonce, { ...compactFull, createdAt: Date.now() });
+    googleOAuthPendingStates.set(nonce, compactFull);
+    try {
+      const now = Date.now();
+      const reg = readJsonRegistry(OAUTH_PENDING_STATES_FILE, {});
+      const pruned = {};
+      for (const [k, v] of Object.entries(reg)) {
+        if (v && now <= Number(v.exp || 0)) pruned[k] = v;
+      }
+      pruned[nonce] = encryptSecretAes256Gcm(JSON.stringify(compactFull));
+      const keys = Object.keys(pruned);
+      if (keys.length > 200) {
+        for (const oldK of keys.slice(0, keys.length - 200)) delete pruned[oldK];
+      }
+      writeJsonAtomic(OAUTH_PENDING_STATES_FILE, pruned, 0);
+    } catch {
+      // non-fatal disk pending cache
+    }
     oauthFlowResults.set(nonce, {
       status: 'pending',
       userCode: compactFull.userCode,
@@ -663,6 +700,8 @@ export async function handleSocialDriveRoutes(ctx) {
         const decStr = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
         const wire = JSON.parse(decStr);
         if (!wire || typeof wire !== 'object') return null;
+        const pf = String(wire.p || '');
+        const cbSegment = pf === 'youtube' || pf === 'drive' ? 'google' : pf;
         let derivedOrigin = String(wire.o || '');
         if (!derivedOrigin && wire.r) {
           try {
@@ -671,27 +710,14 @@ export async function handleSocialDriveRoutes(ctx) {
             derivedOrigin = '';
           }
         }
-        const pf = String(wire.p || '');
+        const resolvedRedirectUri =
+          String(wire.r || '').trim() ||
+          (derivedOrigin ? `${derivedOrigin}/api/oauth/${cbSegment}/callback` : '');
         parsed = {
           userCode: wire.u,
           platform: pf,
-          redirectUri: wire.r,
+          redirectUri: resolvedRedirectUri,
           origin: derivedOrigin,
-          ...(wire.cv ? { codeVerifier: wire.cv } : {}),
-          ...(pf === 'youtube' || pf === 'drive'
-            ? {
-                clientId: wire.ci || '__ENV__',
-                clientSecret: wire.cs || '__ENV__',
-              }
-            : pf === 'facebook'
-              ? {
-                  appId: wire.ai || '__ENV__',
-                  appSecret: wire.as || '__ENV__',
-                }
-              : {
-                  clientKey: wire.ck || '__ENV__',
-                  clientSecret: wire.cs || '__ENV__',
-                }),
           nonce: wire.n,
           flowId: wire.n,
           exp: Number(wire.e || 0) * 1000,
@@ -703,12 +729,81 @@ export async function handleSocialDriveRoutes(ctx) {
       const nonce = String(parsed.nonce || '');
       if (!nonce || usedOAuthStateNonces.has(nonce)) return null;
       if (expectedPlatform && parsed.platform !== expectedPlatform) return null;
+
+      let storedPending = googleOAuthPendingStates.get(nonce) || null;
+      if (!storedPending) {
+        try {
+          const reg = readJsonRegistry(OAUTH_PENDING_STATES_FILE, {});
+          if (typeof reg?.[nonce] === 'string') {
+            const dec = decryptSecretAes256Gcm(reg[nonce]);
+            if (dec) storedPending = JSON.parse(dec);
+          }
+        } catch {
+          // ignore disk read fallback failure
+        }
+      }
+      const hydrated = storedPending
+        ? { ...parsed, ...storedPending, flowId: storedPending.flowId || parsed.flowId || nonce }
+        : {
+            ...parsed,
+            ...(parsed.platform === 'youtube' || parsed.platform === 'drive'
+              ? { clientId: '__ENV__', clientSecret: '__ENV__' }
+              : parsed.platform === 'facebook'
+                ? { appId: '__ENV__', appSecret: '__ENV__' }
+                : { clientKey: '__ENV__', clientSecret: '__ENV__' }),
+            flowId: parsed.flowId || nonce,
+          };
+
       usedOAuthStateNonces.set(nonce, exp);
       googleOAuthPendingStates.delete(nonce);
-      return { ...parsed, flowId: parsed.flowId || nonce };
+      return hydrated;
     } catch {
       return null;
     }
+  };
+
+  const OAUTH_FLOW_RESULTS_FILE = path.join(effectiveDataDir, 'oauth_flow_results.json');
+
+  const persistOAuthFlowEntry = (flowId, entry) => {
+    if (!flowId || !entry) return;
+    oauthFlowResults.set(flowId, entry);
+    try {
+      const now = Date.now();
+      const reg = readJsonRegistry(OAUTH_FLOW_RESULTS_FILE, {});
+      const pruned = {};
+      for (const [k, v] of Object.entries(reg)) {
+        if (v && now - Number(v.createdAt || 0) <= GOOGLE_OAUTH_STATE_TTL_MS) {
+          pruned[k] = v;
+        }
+      }
+      pruned[flowId] = entry;
+      const keys = Object.keys(pruned);
+      if (keys.length > 200) {
+        for (const oldK of keys.slice(0, keys.length - 200)) {
+          delete pruned[oldK];
+        }
+      }
+      writeJsonAtomic(OAUTH_FLOW_RESULTS_FILE, pruned, 0);
+    } catch {
+      // non-fatal disk cache fallback
+    }
+  };
+
+  const readOAuthFlowEntry = (flowId) => {
+    if (!flowId) return null;
+    const mem = oauthFlowResults.get(flowId);
+    if (mem) return mem;
+    try {
+      const reg = readJsonRegistry(OAUTH_FLOW_RESULTS_FILE, {});
+      const diskEntry = reg?.[flowId];
+      if (diskEntry && Date.now() - Number(diskEntry.createdAt || 0) <= GOOGLE_OAUTH_STATE_TTL_MS) {
+        oauthFlowResults.set(flowId, diskEntry);
+        return diskEntry;
+      }
+    } catch {
+      // ignore disk read failure
+    }
+    return null;
   };
 
   const sendOAuthCallbackResult = ({
@@ -721,7 +816,7 @@ export async function handleSocialDriveRoutes(ctx) {
   }) => {
     const flowId = String(pending?.flowId || pending?.nonce || '');
     if (flowId && pending?.userCode) {
-      oauthFlowResults.set(flowId, {
+      persistOAuthFlowEntry(flowId, {
         status: success ? 'success' : 'error',
         userCode: String(pending.userCode).toUpperCase(),
         platform: String(platform || pending.platform || '').toLowerCase(),
@@ -763,7 +858,7 @@ export async function handleSocialDriveRoutes(ctx) {
 
     let accessToken = decryptSecretAes256Gcm(rec.encryptedOAuthToken);
     let check = accessToken
-      ? await fetchGoogleTokenInfoAndProfile(accessToken, platform)
+      ? await fetchGoogleTokenInfoAndProfile(accessToken, platform, safeOutboundFetch)
       : { valid: false, statusCode: 401, reason: 'Không giải mã được OAuth Access Token.' };
 
     if (!check.valid && rec.encryptedRefreshToken) {
@@ -773,14 +868,19 @@ export async function handleSocialDriveRoutes(ctx) {
         process.env.GOOGLE_CLIENT_SECRET ||
           (rec.encryptedClientSecret ? decryptSecretAes256Gcm(rec.encryptedClientSecret) : '')
       ).trim();
-      const refreshed = await refreshGoogleOAuthAccessToken({ refreshToken, clientId, clientSecret });
+      const refreshed = await refreshGoogleOAuthAccessToken({
+        refreshToken,
+        clientId,
+        clientSecret,
+        fetchFn: safeOutboundFetch,
+      });
       if (refreshed.ok && refreshed.access_token) {
         accessToken = refreshed.access_token;
         rec.encryptedOAuthToken = encryptSecretAes256Gcm(accessToken);
         rec.maskedToken =
           accessToken.length > 10 ? `${accessToken.slice(0, 6)}...${accessToken.slice(-4)}` : '****';
         rec.tokenLength = accessToken.length;
-        check = await fetchGoogleTokenInfoAndProfile(accessToken, platform);
+        check = await fetchGoogleTokenInfoAndProfile(accessToken, platform, safeOutboundFetch);
         if (check.valid) {
           if (channelsReg[userCode]?.[platform]) {
             channelsReg[userCode][platform] = { ...channelsReg[userCode][platform], ...rec };
@@ -914,7 +1014,7 @@ export async function handleSocialDriveRoutes(ctx) {
           reason: 'Token Google/YouTube/Drive không đúng định dạng OAuth 2.0 (phải bắt đầu bằng ya29.a0...).',
         };
       }
-      const verified = await fetchGoogleTokenInfoAndProfile(token, pf === 'drive' ? 'drive' : 'youtube');
+      const verified = await fetchGoogleTokenInfoAndProfile(token, pf === 'drive' ? 'drive' : 'youtube', safeOutboundFetch);
       if (!verified.valid) {
         return {
           valid: false,
@@ -935,12 +1035,13 @@ export async function handleSocialDriveRoutes(ctx) {
     }
 
     if (pf === 'facebook') {
-      if (!/^EAA[A-Za-z0-9|_.-]{25,}$/.test(token)) {
-        return { valid: false, statusCode: 401, reason: 'Token Facebook/Meta Graph API phải bắt đầu bằng tiền tố EAA hợp lệ.' };
+      if (!/^EA[A-Za-z0-9|_.:+/=-]{20,}$/.test(token)) {
+        return { valid: false, statusCode: 401, reason: 'Token Facebook/Meta Graph API phải bắt đầu bằng tiền tố EA/EAA hợp lệ.' };
       }
       try {
-        const fbRes = await fetch(`https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(token)}`, {
-          signal: AbortSignal.timeout(10000),
+        const fbRes = await safeOutboundFetch(`https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(token)}`, {
+          method: 'GET',
+          timeoutMs: 10000,
         });
         const fbJson = await fbRes.json().catch(() => ({}));
         if (!fbRes.ok || !fbJson?.id) {
@@ -966,17 +1067,17 @@ export async function handleSocialDriveRoutes(ctx) {
     }
 
     if (pf === 'tiktok') {
-      if (!/^(?:act|clt)\.[A-Za-z0-9\-_.~+/=]{16,}$/.test(token)) {
+      if (!/^(?:act|clt)\.[A-Za-z0-9\-_.~+/=:%]{16,}$/.test(token)) {
         return { valid: false, statusCode: 401, reason: 'Token TikTok Open API phải bắt đầu bằng act. hoặc clt. hợp lệ.' };
       }
       try {
-        const ttRes = await fetch('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url', {
+        const ttRes = await safeOutboundFetch('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url', {
           method: 'GET',
           headers: {
             Authorization: `Bearer ${token}`,
             Accept: 'application/json',
           },
-          signal: AbortSignal.timeout(10000),
+          timeoutMs: 10000,
         });
         const ttJson = await ttRes.json().catch(() => ({}));
         const ttErrCode = String(ttJson?.error?.code || '').trim();
@@ -1128,11 +1229,14 @@ export async function handleSocialDriveRoutes(ctx) {
 
     const pending = unsealOAuthState(state);
     if (!pending || (pending.platform !== 'youtube' && pending.platform !== 'drive')) {
+      const errDetail = oauthError
+        ? ` (${oauthError}${errorDescription ? `: ${errorDescription}` : ''})`
+        : '';
       return sendOAuthCallbackResult({
         statusCode: 400,
         success: false,
         platform: 'youtube',
-        message: 'Phiên xác thực OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch). Vui lòng thử lại từ SYNAPES Studio.',
+        message: `Phiên xác thực OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch)${errDetail}. Vui lòng thử lại từ SYNAPES Studio.`,
       });
     }
 
@@ -1191,7 +1295,7 @@ export async function handleSocialDriveRoutes(ctx) {
         });
       }
 
-      const verified = await fetchGoogleTokenInfoAndProfile(tokenJson.access_token, pending.platform);
+      const verified = await fetchGoogleTokenInfoAndProfile(tokenJson.access_token, pending.platform, safeOutboundFetch);
       if (!verified.valid) {
         return sendOAuthCallbackResult({
           statusCode: verified.statusCode || 403,
@@ -1312,7 +1416,7 @@ export async function handleSocialDriveRoutes(ctx) {
       res.end(JSON.stringify({ success: false, error: 'Thiếu flowId.' }));
       return true;
     }
-    const entry = oauthFlowResults.get(flowId);
+    const entry = readOAuthFlowEntry(flowId);
     if (!entry) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ success: true, status: 'unknown', flowId }));
@@ -1362,6 +1466,12 @@ export async function handleSocialDriveRoutes(ctx) {
 
     const metaAppReviewApproved =
       process.env.META_APP_REVIEW_APPROVED === '1' || process.env.META_APP_REVIEW_APPROVED === 'true';
+    const metaConfigId = String(process.env.META_LOGIN_CONFIG_ID || '').trim();
+    const metaBasicConfigId = String(
+      process.env.META_LOGIN_CONFIG_ID_BASIC || process.env.META_LOGIN_CONFIG_ID_STANDARD || ''
+    ).trim();
+    const fbRecommendedMode =
+      metaAppReviewApproved || Boolean(metaConfigId) ? 'pages' : 'standard';
 
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(
@@ -1377,13 +1487,14 @@ export async function handleSocialDriveRoutes(ctx) {
         facebook: {
           serverConfigured: Boolean(metaAppId && metaAppSecret),
           hasAppId: Boolean(metaAppId),
-          hasBusinessConfigId: Boolean(String(process.env.META_LOGIN_CONFIG_ID || '').trim()),
+          hasBusinessConfigId: Boolean(metaConfigId),
+          hasBasicBusinessConfigId: Boolean(metaBasicConfigId),
           appReviewApproved: metaAppReviewApproved,
-          recommendedDefaultScopeMode: metaAppReviewApproved ? 'pages' : 'standard',
+          recommendedDefaultScopeMode: fbRecommendedMode,
           redirectUri: metaRedirectUri,
           scopes: FACEBOOK_OAUTH_SCOPES,
           hasPagePublishScopes:
-            Boolean(String(process.env.META_LOGIN_CONFIG_ID || '').trim()) ||
+            Boolean(metaConfigId) ||
             (FACEBOOK_OAUTH_SCOPES.includes('pages_manage_posts') &&
               FACEBOOK_OAUTH_SCOPES.includes('pages_show_list')),
           standardScopes: FACEBOOK_STANDARD_SCOPES,
@@ -1394,6 +1505,7 @@ export async function handleSocialDriveRoutes(ctx) {
           hasClientKey: Boolean(tiktokClientKey),
           clientKeyLength: tiktokClientKey.length,
           isSandboxKey: tiktokIsSandboxKey,
+          hasExplicitScopes: TIKTOK_HAS_EXPLICIT_SCOPES,
           clientKeyWarning: tiktokClientKeyWarning,
           sandboxRestrictionNote: tiktokIsSandboxKey
             ? 'Máy chủ đang dùng TikTok Sandbox Key (sbaw...): chỉ tài khoản đã thêm vào Target Users mới đăng nhập OAuth được (tài khoản khác bị TikTok báo non_sandbox_target). Mọi tài khoản có thể dùng cầu nối 1-Click TikTok Studio hoặc nâng cấp TIKTOK_CLIENT_KEY sang Production Key trên Render.'
@@ -1404,6 +1516,7 @@ export async function handleSocialDriveRoutes(ctx) {
             TIKTOK_OAUTH_SCOPES.includes('video.upload') &&
             TIKTOK_OAUTH_SCOPES.includes('video.publish'),
           basicScopes: TIKTOK_BASIC_SCOPES,
+          recommendedUploadScopes: TIKTOK_UPLOAD_SCOPES,
           recommendedPublishScopes: TIKTOK_FULL_PUBLISH_SCOPES,
         },
         diagnostics: {
@@ -1474,20 +1587,28 @@ export async function handleSocialDriveRoutes(ctx) {
       });
 
       const explicitBodyConfigId = String(body.configId || '').trim();
-      const metaConfigId = explicitBodyConfigId || String(process.env.META_LOGIN_CONFIG_ID || '').trim();
-      const useBusinessConfig = Boolean(explicitBodyConfigId) || (Boolean(metaConfigId) && scopeMode !== 'standard');
+      const metaPagesConfigId = String(process.env.META_LOGIN_CONFIG_ID || '').trim();
+      const metaBasicConfigId = String(
+        process.env.META_LOGIN_CONFIG_ID_BASIC || process.env.META_LOGIN_CONFIG_ID_STANDARD || ''
+      ).trim();
+      const metaConfigId =
+        explicitBodyConfigId ||
+        (scopeMode === 'standard' ? metaBasicConfigId : metaPagesConfigId);
+      const useBusinessConfig =
+        Boolean(explicitBodyConfigId) ||
+        (scopeMode === 'standard' ? Boolean(metaBasicConfigId) : Boolean(metaPagesConfigId));
       const params = new URLSearchParams({
         client_id: effectiveAppId,
         redirect_uri: redirectUri,
         state,
         response_type: 'code',
-        return_scopes: 'true',
       });
       if (useBusinessConfig) {
         params.set('config_id', metaConfigId);
         params.set('override_default_response_type', 'true');
       } else {
         params.set('scope', requestedScopes.join(','));
+        params.set('return_scopes', 'true');
       }
       if (body.rerequest === true) {
         params.set('auth_type', 'rerequest');
@@ -1502,6 +1623,7 @@ export async function handleSocialDriveRoutes(ctx) {
           flowId,
           redirectUri,
           usingServerCredentials: isUsingServerCreds,
+          usingBusinessConfig: useBusinessConfig,
           scopes: requestedScopes,
         })
       );
@@ -1528,11 +1650,14 @@ export async function handleSocialDriveRoutes(ctx) {
 
     const pending = unsealOAuthState(state, 'facebook');
     if (!pending) {
+      const errDetail = oauthError
+        ? ` (${oauthError}${errorDescription ? `: ${errorDescription}` : ''})`
+        : '';
       return sendOAuthCallbackResult({
         statusCode: 400,
         success: false,
         platform: 'facebook',
-        message: 'Phiên xác thực Facebook OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch). Vui lòng thử lại từ SYNAPES Studio.',
+        message: `Phiên xác thực Facebook OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch)${errDetail}. Vui lòng thử lại từ SYNAPES Studio.`,
       });
     }
 
@@ -1603,16 +1728,24 @@ export async function handleSocialDriveRoutes(ctx) {
         accessToken: userAccessToken,
         appId: resolvedFbAppId,
         appSecret: resolvedFbAppSecret,
+        fetchFn: safeOutboundFetch,
       });
       if (longLived.ok && longLived.access_token) {
         userAccessToken = longLived.access_token;
         expiresIn = longLived.expires_in;
       }
 
+      const appSecretProof = buildMetaAppSecretProof(userAccessToken, resolvedFbAppSecret);
+      const appendMetaProof = (qsObj) => {
+        if (appSecretProof) qsObj.set('appsecret_proof', appSecretProof);
+        return qsObj;
+      };
+
       let actualGrantedScopes = [];
       try {
+        const permQs = appendMetaProof(new URLSearchParams({ access_token: userAccessToken }));
         const permRes = await safeOutboundFetch(
-          `https://graph.facebook.com/v21.0/me/permissions?access_token=${encodeURIComponent(userAccessToken)}`,
+          `https://graph.facebook.com/v21.0/me/permissions?${permQs.toString()}`,
           { method: 'GET', timeoutMs: 8000 }
         );
         const permJson = await permRes.json().catch(() => ({}));
@@ -1638,10 +1771,12 @@ export async function handleSocialDriveRoutes(ctx) {
 
       try {
         const fetchManagedPages = async (fieldsExpr) => {
-          const pagesQs = new URLSearchParams({
-            fields: fieldsExpr,
-            access_token: userAccessToken,
-          });
+          const pagesQs = appendMetaProof(
+            new URLSearchParams({
+              fields: fieldsExpr,
+              access_token: userAccessToken,
+            })
+          );
           const resp = await safeOutboundFetch(
             `https://graph.facebook.com/v21.0/me/accounts?${pagesQs.toString()}`,
             { method: 'GET', timeoutMs: 12000 }
@@ -1689,15 +1824,38 @@ export async function handleSocialDriveRoutes(ctx) {
       }
 
       if (!pageId) {
-        const meQs = new URLSearchParams({
-          fields: 'id,name,picture.type(large)',
-          access_token: userAccessToken,
-        });
-        const meRes = await safeOutboundFetch(
-          `https://graph.facebook.com/v21.0/me?${meQs.toString()}`,
-          { method: 'GET', timeoutMs: 12000 }
-        );
-        const meJson = await meRes.json().catch(() => ({}));
+        const fetchMeProfile = async (fieldsExpr) => {
+          const meQs = appendMetaProof(
+            new URLSearchParams({
+              ...(fieldsExpr ? { fields: fieldsExpr } : {}),
+              access_token: userAccessToken,
+            })
+          );
+          const resp = await safeOutboundFetch(
+            `https://graph.facebook.com/v21.0/me?${meQs.toString()}`,
+            { method: 'GET', timeoutMs: 12000 }
+          );
+          const json = await resp.json().catch(() => ({}));
+          return { resp, json };
+        };
+
+        let { resp: meRes, json: meJson } = await fetchMeProfile('id,name,category,fan_count,picture.type(large)');
+        if (!meRes.ok || !meJson?.id) {
+          const fbMin = await fetchMeProfile('id,name');
+          if (fbMin.resp.ok && fbMin.json?.id) {
+            meRes = fbMin.resp;
+            meJson = fbMin.json;
+          } else {
+            const fbBare = await fetchMeProfile('');
+            if (fbBare.resp.ok && fbBare.json?.id) {
+              meRes = fbBare.resp;
+              meJson = fbBare.json;
+            } else {
+              meRes = fbMin.resp;
+              meJson = fbMin.json;
+            }
+          }
+        }
         if (!meRes.ok || !meJson?.id) {
           const meErr = extractMetaErrorMessage(meJson, meRes.status);
           return sendOAuthCallbackResult({
@@ -1711,9 +1869,16 @@ export async function handleSocialDriveRoutes(ctx) {
         pageId = String(meJson.id);
         pageName = String(meJson.name || 'Facebook Account');
         avatarUrl = String(meJson?.picture?.data?.url || '');
-        warning = pagesLookupError
-          ? `Đã xác thực tài khoản Facebook nhưng chưa đọc được danh sách Fanpage (${pagesLookupError}). Bạn vẫn có thể dán Page Access Token trực tiếp tại Tab 2.`
-          : 'Đã xác thực tài khoản Facebook (chế độ Đăng nhập tiêu chuẩn). Để đăng video trực tiếp lên Fanpage, hãy bật quyền pages_show_list/pages_manage_posts hoặc dán Page Access Token tại Tab 2.';
+        if (meJson.category || typeof meJson.fan_count === 'number') {
+          isPageToken = true;
+          fanCount = Number(meJson.fan_count || 0);
+          encryptedManagedPageTokens[pageId] = encryptSecretAes256Gcm(userAccessToken);
+          managedPages = [{ id: pageId, name: pageName, avatarUrl, fanCount }];
+        } else {
+          warning = pagesLookupError
+            ? `Đã xác thực tài khoản Facebook nhưng chưa đọc được danh sách Fanpage (${pagesLookupError}). Bạn vẫn có thể dán Page Access Token trực tiếp tại Tab 2.`
+            : 'Đã xác thực tài khoản Facebook (chế độ Đăng nhập tiêu chuẩn). Để đăng video trực tiếp lên Fanpage, hãy bật quyền pages_show_list/pages_manage_posts hoặc dán Page Access Token tại Tab 2.';
+        }
       }
 
       const nowIso = new Date().toISOString();
@@ -1887,9 +2052,11 @@ export async function handleSocialDriveRoutes(ctx) {
       const requestedScopes =
         scopeMode === 'basic'
           ? TIKTOK_BASIC_SCOPES
-          : scopeMode === 'full'
-            ? TIKTOK_FULL_PUBLISH_SCOPES
-            : TIKTOK_OAUTH_SCOPES;
+          : scopeMode === 'upload'
+            ? TIKTOK_UPLOAD_SCOPES
+            : scopeMode === 'full'
+              ? TIKTOK_FULL_PUBLISH_SCOPES
+              : TIKTOK_OAUTH_SCOPES;
 
       pruneGoogleOAuthStates();
       const isUsingServerCreds = !hasCustomTtCreds && Boolean(envClientKey && envClientSecret);
@@ -1950,11 +2117,14 @@ export async function handleSocialDriveRoutes(ctx) {
 
     const pending = unsealOAuthState(state, 'tiktok');
     if (!pending) {
+      const errDetail = oauthError
+        ? ` (${oauthError}${errorDescription ? `: ${errorDescription}` : ''})`
+        : '';
       return sendOAuthCallbackResult({
         statusCode: 400,
         success: false,
         platform: 'tiktok',
-        message: 'Phiên xác thực TikTok OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch). Vui lòng thử lại từ SYNAPES Studio.',
+        message: `Phiên xác thực TikTok OAuth 2.0 không hợp lệ hoặc đã hết hạn (CSRF state mismatch)${errDetail}. Vui lòng thử lại từ SYNAPES Studio.`,
       });
     }
 
@@ -2008,9 +2178,16 @@ export async function handleSocialDriveRoutes(ctx) {
         body: tokenParams.toString(),
         timeoutMs: 15000,
       });
-      const rawTokenJson = await tokenRes.json().catch(() => ({}));
+      const rawTokenText = await tokenRes.text().catch(() => '');
+      let rawTokenJson = {};
+      try {
+        rawTokenJson = rawTokenText ? JSON.parse(rawTokenText) : {};
+      } catch {
+        rawTokenJson = { message: rawTokenText.slice(0, 180) || `HTTP ${tokenRes.status}` };
+      }
       const tokenJson = extractTikTokTokenPayload(rawTokenJson);
-      if (!tokenRes.ok || !tokenJson?.access_token) {
+      const tokenErrCode = String(tokenJson?.error?.code || (typeof tokenJson?.error === 'string' ? tokenJson.error : '') || '').trim();
+      if (!tokenRes.ok || (tokenErrCode && tokenErrCode !== 'ok') || !tokenJson?.access_token) {
         const reason = extractTikTokErrorMessage(rawTokenJson, tokenRes.status);
         return sendOAuthCallbackResult({
           statusCode: 400,
@@ -2212,6 +2389,7 @@ export async function handleSocialDriveRoutes(ctx) {
             accessToken: finalToken,
             appId: effFbAppId,
             appSecret: effFbAppSecret,
+            fetchFn: safeOutboundFetch,
           });
           if (exchanged.ok && exchanged.access_token) {
             finalToken = exchanged.access_token;
@@ -2633,9 +2811,9 @@ export async function handleSocialDriveRoutes(ctx) {
         let fbErrMsg = '';
         if (accessToken) {
           try {
-            const fbRes = await fetch(
+            const fbRes = await safeOutboundFetch(
               `https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(accessToken)}`,
-              { signal: AbortSignal.timeout(10000) }
+              { method: 'GET', timeoutMs: 10000 }
             );
             const fbJson = await fbRes.json().catch(() => ({}));
             if (fbRes.ok && fbJson?.id) {
@@ -2708,12 +2886,12 @@ export async function handleSocialDriveRoutes(ctx) {
         const checkTikTokToken = async (tok) => {
           if (!tok) return { ok: false, status: 401, error: 'Không giải mã được TikTok Access Token.' };
           try {
-            const ttRes = await fetch(
+            const ttRes = await safeOutboundFetch(
               'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url',
               {
                 method: 'GET',
                 headers: { Authorization: `Bearer ${tok}`, Accept: 'application/json' },
-                signal: AbortSignal.timeout(10000),
+                timeoutMs: 10000,
               }
             );
             const ttJson = await ttRes.json().catch(() => ({}));
@@ -2749,6 +2927,7 @@ export async function handleSocialDriveRoutes(ctx) {
             refreshToken: refreshTok,
             clientKey: effectiveTtClientKey,
             clientSecret: effectiveTtClientSecret,
+            fetchFn: safeOutboundFetch,
           });
           if (refreshed.ok && refreshed.access_token) {
             accessToken = refreshed.access_token;
@@ -3412,6 +3591,7 @@ export async function handleSocialDriveRoutes(ctx) {
           refreshToken: refreshTok,
           clientKey: effectivePubTtKey,
           clientSecret: effectivePubTtSecret,
+          fetchFn: safeOutboundFetch,
         });
         if (refreshed.ok && refreshed.access_token) {
           accessToken = refreshed.access_token;

@@ -682,4 +682,125 @@ describe('TikTok & Facebook OAuth Resilience + Anti-Regression Guardrails', () =
     expect(ttErrHtml).toContain('Target Users');
     expect(ttErrHtml).toContain('TikTok Studio');
   });
+
+  it('11. Keeps st1 state <= 256 chars, supports Business config_id default + /me minimal fallback, and TikTok upload scopeMode', async () => {
+    const prevConfigId = process.env.META_LOGIN_CONFIG_ID;
+    process.env.META_LOGIN_CONFIG_ID = '1122334455667788';
+    try {
+      const cfgRes = await fetch(`http://127.0.0.1:${port}/api/oauth/providers/config-status`);
+      expect(cfgRes.status).toBe(200);
+      const cfgJson = await cfgRes.json();
+      expect(cfgJson.facebook?.hasBusinessConfigId).toBe(true);
+      expect(cfgJson.facebook?.recommendedDefaultScopeMode).toBe('pages');
+
+      // Standard-origin TikTok & Facebook states omit redundant redirectUri and stay compact (< 256 chars)
+      const ttUploadStart = await fetch(`http://127.0.0.1:${port}/api/oauth/tiktok/start`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode,
+          scopeMode: 'upload',
+          clientKey: 'aw_tiktok_key_test_1',
+          clientSecret: 'tt_secret_test_123456',
+        }),
+      });
+      expect(ttUploadStart.status).toBe(200);
+      const ttUploadJson = await ttUploadStart.json();
+      expect(ttUploadJson.scopes).toEqual(['user.info.basic', 'video.upload']);
+      expect(ttUploadJson.state.length).toBeLessThanOrEqual(256);
+
+      // Missing state with provider error still surfaces provider error details cleanly
+      const missingStateErr = await fetch(
+        `http://127.0.0.1:${port}/api/oauth/tiktok/callback?error=non_sandbox_target&error_description=Tester+required`
+      );
+      expect(missingStateErr.status).toBe(400);
+      const missingStateHtml = await missingStateErr.text();
+      expect(missingStateHtml).toContain('non_sandbox_target');
+
+      // Facebook Business Login start uses config_id without mixing return_scopes
+      const fbBizStart = await fetch(`http://127.0.0.1:${port}/api/oauth/facebook/start`, {
+        method: 'POST',
+        headers: {
+          ...authHeader,
+          Origin: 'https://synapes-auto-tool-web-service.onrender.com',
+          Host: 'synapes-auto-tool-web-service.onrender.com',
+          'X-Forwarded-Proto': 'https',
+        },
+        body: JSON.stringify({
+          userCode,
+          appId: '123456789012345',
+          appSecret: 'fb_secret_test_123456',
+          scopeMode: 'pages',
+        }),
+      });
+      expect(fbBizStart.status).toBe(200);
+      const fbBizJson = await fbBizStart.json();
+      expect(fbBizJson.usingBusinessConfig).toBe(true);
+      expect(fbBizJson.authUrl).toContain('config_id=1122334455667788');
+      expect(fbBizJson.authUrl).not.toContain('return_scopes=');
+
+      // Facebook callback /me minimal-fields fallback + appsecret_proof support
+      const realFetch = globalThis.fetch.bind(globalThis);
+      const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith(`http://127.0.0.1:${port}`)) return realFetch(input, init);
+        if (url.includes('graph.facebook.com/v21.0/oauth/access_token') && url.includes('code=fb_min_me_code')) {
+          return new Response(JSON.stringify({ access_token: 'EAA_fb_min_me_token_1234567890123', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('graph.facebook.com/v21.0/oauth/access_token') && url.includes('fb_exchange_token=')) {
+          return new Response(JSON.stringify({ access_token: 'EAA_fb_min_me_long_1234567890123', expires_in: 5184000 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('graph.facebook.com/v21.0/me/permissions')) {
+          return new Response(JSON.stringify({ data: [{ permission: 'public_profile', status: 'granted' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('graph.facebook.com/v21.0/me/accounts')) {
+          return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.includes('graph.facebook.com/v21.0/me') && url.includes('picture')) {
+          return new Response(JSON.stringify({ error: { message: '(#100) picture field unavailable', code: 100 } }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('graph.facebook.com/v21.0/me')) {
+          expect(url).toContain('appsecret_proof=');
+          return new Response(JSON.stringify({ id: 'fb_user_min_99', name: 'FB Minimal User' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('{}', { status: 404 });
+      });
+
+      try {
+        const fbCb = await realFetch(
+          `http://127.0.0.1:${port}/api/oauth/facebook/callback?state=${encodeURIComponent(fbBizJson.state)}&code=fb_min_me_code`
+        );
+        expect(fbCb.status).toBe(200);
+        const flowRes = await realFetch(
+          `http://127.0.0.1:${port}/api/oauth/flow-status?flowId=${encodeURIComponent(fbBizJson.flowId)}`,
+          { headers: authHeader }
+        );
+        const flowData = await flowRes.json();
+        expect(flowData.status).toBe('success');
+        expect(flowData.channel?.channelId).toBe('fb_user_min_99');
+        expect(flowData.channel?.channelName).toBe('FB Minimal User');
+        expect(flowData.channel?.isPageToken).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      if (prevConfigId === undefined) delete process.env.META_LOGIN_CONFIG_ID;
+      else process.env.META_LOGIN_CONFIG_ID = prevConfigId;
+    }
+  });
 });

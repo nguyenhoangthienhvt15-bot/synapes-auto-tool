@@ -30,6 +30,16 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
       'Content-Type': 'application/json',
       Authorization: `Bearer ${bearer}`,
     };
+    for (const u of [testUserCode, 'TEST_SOCIAL_USER_A', 'TEST_SOCIAL_USER_B']) {
+      const hdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${issueServerAuthToken(u)}` };
+      for (const pf of ['youtube', 'facebook', 'tiktok', 'drive']) {
+        await fetch(`http://127.0.0.1:${port}/api/channels/disconnect`, {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({ userCode: u, platform: pf }),
+        }).catch(() => {});
+      }
+    }
   });
 
   afterAll(async () => {
