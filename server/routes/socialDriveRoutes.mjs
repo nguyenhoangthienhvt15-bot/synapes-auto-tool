@@ -2058,6 +2058,9 @@ export async function handleSocialDriveRoutes(ctx) {
               ? TIKTOK_FULL_PUBLISH_SCOPES
               : TIKTOK_OAUTH_SCOPES;
 
+      const rawTtUsername = String(body.tiktokUsername || '').trim().replace(/^@+/, '');
+      const normalizedTtUsername = /^[A-Za-z0-9._]{2,32}$/.test(rawTtUsername) ? `@${rawTtUsername}` : '';
+
       pruneGoogleOAuthStates();
       const isUsingServerCreds = !hasCustomTtCreds && Boolean(envClientKey && envClientSecret);
       const { stateToken: state, flowId } = sealOAuthState({
@@ -2067,6 +2070,7 @@ export async function handleSocialDriveRoutes(ctx) {
         clientSecret: isUsingServerCreds ? '__ENV__' : effectiveClientSecret,
         redirectUri,
         origin: browserOrigin,
+        ...(normalizedTtUsername ? { tiktokUsername: normalizedTtUsername } : {}),
       });
 
       const params = new URLSearchParams({
@@ -2136,8 +2140,9 @@ export async function handleSocialDriveRoutes(ctx) {
     if (oauthError || !code) {
       const combinedTtErr = `${oauthError} ${errorDescription}`.toLowerCase();
       const isNonSandboxTarget = combinedTtErr.includes('non_sandbox_target');
+      const targetUserNote = pending.tiktokUsername ? ` (${pending.tiktokUsername})` : '';
       const ttFriendlyMsg = isNonSandboxTarget
-        ? 'TikTok báo lỗi non_sandbox_target: Máy chủ đang dùng TikTok Sandbox Key (sbaw...) nên TikTok chỉ cho phép tài khoản đã thêm vào danh sách Target Users (tối đa 10 nick test) đăng nhập OAuth. Để mọi người dùng đều kết nối & đăng video ngay, hãy dùng cầu nối 1-Click TikTok Studio hoặc nâng cấp TIKTOK_CLIENT_KEY sang Production Key trên Render sau khi TikTok duyệt App.'
+        ? `TikTok báo lỗi non_sandbox_target: Tài khoản TikTok${targetUserNote} chưa nằm trong danh sách Target Users của TikTok Sandbox (tối đa 10 tài khoản test). Vui lòng gửi @username công khai cho Admin thêm vào Target Users trên TikTok Developer Portal rồi bấm đăng nhập lại, hoặc dùng nút Mở TikTok Studio 1-Click.`
         : oauthError
           ? `TikTok từ chối cấp quyền (${oauthError}${errorDescription ? `: ${errorDescription}` : ''}).`
           : 'Thiếu Authorization Code trả về từ TikTok OAuth 2.0.';
@@ -2235,10 +2240,12 @@ export async function handleSocialDriveRoutes(ctx) {
 
       const nowIso = new Date().toISOString();
       const masked = accessToken.length > 10 ? `${accessToken.slice(0, 6)}...${accessToken.slice(-4)}` : '****';
-      const resolvedName = displayName || `TikTok Creator (${openId.slice(0, 8) || 'Verified'})`;
-      const resolvedHandle = displayName
-        ? `@${displayName.replace(/\s+/g, '').toLowerCase()}`
-        : openId || '@tiktok_creator';
+      const resolvedName = displayName || pending.tiktokUsername || `TikTok Creator (${openId.slice(0, 8) || 'Verified'})`;
+      const resolvedHandle =
+        pending.tiktokUsername ||
+        (displayName
+          ? `@${displayName.replace(/\s+/g, '').toLowerCase()}`
+          : openId || '@tiktok_creator');
 
       const effectiveScopes = grantedScopes.length > 0 ? grantedScopes : TIKTOK_OAUTH_SCOPES;
       const canPublishVideo =
@@ -2374,6 +2381,7 @@ export async function handleSocialDriveRoutes(ctx) {
       let fbManagedPages = [];
       const fbEncryptedManagedPageTokens = {};
       let fbIsPageToken = false;
+      let fbConfirmedBasicUserToken = false;
       let fbResolvedChannelId = profile.channelId || '';
       let fbResolvedChannelName = channelName;
       let fbResolvedHandleOrUrl = handleOrUrl;
@@ -2467,6 +2475,8 @@ export async function handleSocialDriveRoutes(ctx) {
                   avatarUrl: fbResolvedAvatarUrl,
                 },
               ];
+            } else if (pRes.ok && Array.isArray(pJson?.data) && mePageRes.ok && mePageJson?.id) {
+              fbConfirmedBasicUserToken = true;
             }
           }
         } catch {
@@ -2495,7 +2505,9 @@ export async function handleSocialDriveRoutes(ctx) {
               managedPages: fbManagedPages,
               encryptedManagedPageTokens: fbEncryptedManagedPageTokens,
             }
-          : {}),
+          : platform === 'facebook' && fbConfirmedBasicUserToken
+            ? { isPageToken: false }
+            : {}),
         ...(longLivedExchanged ? { hasRefreshToken: true } : {}),
         maskedToken: finalMaskedToken,
         encryptedOAuthToken: encryptSecretAes256Gcm(finalToken),

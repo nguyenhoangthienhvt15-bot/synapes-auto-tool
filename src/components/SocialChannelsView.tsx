@@ -222,6 +222,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
   const [blockedAuthUrl, setBlockedAuthUrl] = useState<string | null>(null);
   const [oauthStatusHint, setOauthStatusHint] = useState<string | null>(null);
   const [inputLoginHint, setInputLoginHint] = useState('');
+  const [inputTikTokUsername, setInputTikTokUsername] = useState('');
   const [inputOAuthClientId, setInputOAuthClientId] = useState('');
   const [inputOAuthClientSecret, setInputOAuthClientSecret] = useState('');
   const [copiedKey, setCopiedKey] = useState<'redirect' | 'scopes' | null>(null);
@@ -498,6 +499,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
     setBlockedAuthUrl(null);
     setOauthStatusHint(null);
     setInputLoginHint(gmailHint);
+    setInputTikTokUsername('');
     setInputOAuthClientId('');
     setInputOAuthClientSecret('');
     setInputChannelName('');
@@ -628,6 +630,7 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
             clientKey: clientIdClean,
             clientSecret: clientSecretClean,
             scopeMode: ttScopeToSend,
+            ...(inputTikTokUsername.trim() ? { tiktokUsername: inputTikTokUsername.trim() } : {}),
           };
 
     try {
@@ -1264,6 +1267,13 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                   </div>
                 )}
 
+                {chan.platform === 'facebook' && isConnected && Array.isArray(chan.managedPages) && chan.managedPages.length === 1 && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-blue-50/60 border border-blue-200/70 text-[10px] text-blue-900 flex items-center justify-between gap-2">
+                    <span className="font-semibold truncate">Fanpage đang gắn: {chan.managedPages[0].name}</span>
+                    <span className="font-mono text-[9px] text-blue-700 flex-shrink-0">ID: {chan.managedPages[0].id}</span>
+                  </div>
+                )}
+
                 {/* Gợi ý nâng cấp Page Access Token khi Facebook chỉ đang ở chế độ Đăng nhập cơ bản */}
                 {chan.platform === 'facebook' && isConnected && chan.isPageToken === false && (
                   <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[10px] space-y-1.5">
@@ -1458,19 +1468,27 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
         )}
 
         {activeGuide === 'tiktok' && (
-          <ol className="list-decimal list-inside space-y-2 text-zinc-600 leading-relaxed text-xs">
-            <li><strong>Cách 1 (Đăng nhập 1-Click OAuth 2.0):</strong> Tạo ứng dụng tại <a href="https://developers.tiktok.com/apps/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">TikTok for Developers</a>, bật <strong>Login Kit</strong> + <strong>Content Posting API</strong> và thêm Redirect URI <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">{providersConfig?.tiktok?.redirectUri || '/api/oauth/tiktok/callback'}</code>.</li>
-            <li><strong>Cách 2 (Dán Access Token thủ công):</strong> Dán TikTok Access Token (<code className="font-mono">act.xxx...</code>) có quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">user.info.basic</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">video.upload</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">video.publish</code> (kèm Refresh Token nếu muốn tự gia hạn 24h).</li>
-            <li>Hệ thống tự động xác thực trực tuyến qua <code className="font-mono">open.tiktokapis.com/v2/user/info/</code> và mã hóa AES-256-GCM trên máy chủ.</li>
-          </ol>
+          <div className="space-y-2.5 text-zinc-600 leading-relaxed text-xs">
+            <ol className="list-decimal list-inside space-y-2">
+              <li><strong>Cách 1 (Đăng nhập 1-Click OAuth 2.0 — Không cần mật khẩu cho Admin):</strong> Nhập <code className="font-mono">@username</code> công khai trên hộp thoại kết nối rồi tự đăng nhập mật khẩu/2FA trực tiếp trên popup chính chủ TikTok. Hệ thống tự nhận <strong>Access Token + Refresh Token</strong>, mã hóa <strong>AES-256-GCM</strong> và gắn cứng vào tài khoản web của bạn.</li>
+              <li><strong>Cách 2 (Dán Access Token thủ công):</strong> Dán TikTok Access Token (<code className="font-mono">act.xxx...</code>) có quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">user.info.basic</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">video.upload</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">video.publish</code> (kèm Refresh Token nếu muốn tự gia hạn 24h).</li>
+            </ol>
+            <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px]">
+              <strong>Lưu ý TikTok Sandbox:</strong> Video đăng qua API sẽ vào mục <strong>Riêng tư (Private / Only Me)</strong> hoặc <strong>Hộp thư nháp (Inbox/Drafts)</strong> trên app TikTok của khách để họ bấm chuyển sang Công khai (đây là quy định bắt buộc của TikTok Sandbox cho đến khi App được duyệt Production).
+            </div>
+          </div>
         )}
 
         {activeGuide === 'meta' && (
-          <ol className="list-decimal list-inside space-y-2 text-zinc-600 leading-relaxed text-xs">
-            <li><strong>Cách 1 (Đăng nhập 1-Click OAuth 2.0):</strong> Tạo Business App tại <a href="https://developers.facebook.com/apps/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Meta for Developers</a>, bật <strong>Facebook Login</strong> và thêm Valid OAuth Redirect URI <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">{providersConfig?.facebook?.redirectUri || '/api/oauth/facebook/callback'}</code>.</li>
-            <li><strong>Cách 2 (Graph API Explorer):</strong> Mở <a href="https://developers.facebook.com/tools/explorer/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Graph API Explorer</a>, cấp quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_show_list</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_manage_posts</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_read_engagement</code> và chọn <strong>Page Access Token</strong> (<code className="font-mono">EAA...</code>).</li>
-            <li>Hệ thống tự động gọi <code className="font-mono">graph.facebook.com/v21.0/me/accounts</code> để đồng bộ Fanpage &amp; nâng cấp Long-Lived Token (60 ngày).</li>
-          </ol>
+          <div className="space-y-2.5 text-zinc-600 leading-relaxed text-xs">
+            <ol className="list-decimal list-inside space-y-2">
+              <li><strong>Cách 1 (Đăng nhập 1-Click OAuth 2.0 — Tự chọn Fanpage):</strong> Bấm đăng nhập Facebook, tự nhập mật khẩu/2FA trực tiếp trên popup chính chủ Meta và tích chọn Fanpage muốn liên kết. Hệ thống tự gọi <code className="font-mono">graph.facebook.com/v21.0/me/accounts</code> để đồng bộ Fanpage, nâng cấp Long-Lived Token (60 ngày) và mã hóa <strong>AES-256-GCM</strong> gắn cứng vào tài khoản web của bạn.</li>
+              <li><strong>Cách 2 (Graph API Explorer):</strong> Mở <a href="https://developers.facebook.com/tools/explorer/" target="_blank" rel="noreferrer" className="text-zinc-900 font-medium underline">Graph API Explorer</a>, cấp quyền <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_show_list</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_manage_posts</code>, <code className="px-1.5 py-0.5 rounded bg-zinc-100 font-mono text-[11px]">pages_read_engagement</code> và dán Token (<code className="font-mono">EAA...</code>).</li>
+            </ol>
+            <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px]">
+              <strong>Lưu ý Facebook:</strong> Khách cần là <strong>Quản trị viên (Admin)</strong> của Fanpage muốn đăng bài. Ngoài ra nếu App Meta đang ở chế độ <em>Development</em>, bài đăng qua API chỉ hiển thị với người có vai trò trong App; để bài hiện công khai với mọi người, App Meta cần bật chế độ <strong>Live</strong> (hoặc khách dùng nút <strong>Đăng nhanh Facebook Reels / Meta Business Suite</strong> đã có sẵn trên thẻ kênh).
+            </div>
+          </div>
         )}
 
         <div className="pt-3 border-t border-black/5 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
@@ -1721,6 +1739,32 @@ export const SocialChannelsView: React.FC<SocialChannelsViewProps> = ({
                         onChange={(e) => setInputLoginHint(e.target.value)}
                         className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 font-mono focus:outline-none focus:bg-white focus:border-zinc-900"
                       />
+                    </div>
+                  )}
+
+                  {isTikTok && (
+                    <div className="space-y-1.5">
+                      <label className="text-zinc-700 font-medium block">
+                        Tên người dùng TikTok công khai (<code className="font-mono">@username</code> — không cần mật khẩu)
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="tiktok-oauth-username-input"
+                        autoComplete="off"
+                        placeholder="@username_cua_ban (Ví dụ: @synapes_creator)"
+                        value={inputTikTokUsername}
+                        onChange={(e) => setInputTikTokUsername(e.target.value)}
+                        className="w-full bg-zinc-50 border border-black/10 rounded-lg px-3 py-1.5 text-xs text-zinc-900 font-mono focus:outline-none focus:bg-white focus:border-zinc-900"
+                      />
+                      <p className="text-[10px] text-zinc-500 leading-relaxed">
+                        Chỉ cần nhập <strong>@username công khai</strong> để hệ thống đối chiếu &amp; gắn đúng kênh vào tài khoản web của bạn (<code className="font-mono">{currentUser?.code || 'Studio'}</code>). Mật khẩu &amp; mã 2FA bạn tự nhập trực tiếp trên cửa sổ chính chủ của TikTok — SYNAPES tự nhận OAuth Token + Refresh Token, mã hóa <strong>AES-256-GCM</strong>.
+                      </p>
+                    </div>
+                  )}
+
+                  {isFacebook && (
+                    <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200 text-blue-950 text-[11px] leading-relaxed">
+                      <strong>Quy trình kết nối riêng tư 100% trên web:</strong> Nhấn nút bên dưới để mở popup chính chủ của Facebook, tự nhập mật khẩu/2FA và tích chọn <strong>Fanpage</strong> của bạn. Hệ thống tự nhận OAuth Token + Page Access Token, mã hóa <strong>AES-256-GCM</strong> và gắn cứng vào tài khoản web <code className="font-mono font-semibold">{currentUser?.code || 'Studio'}</code>.
                     </div>
                   )}
 
