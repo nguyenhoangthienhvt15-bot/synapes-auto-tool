@@ -3,6 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import dns from 'node:dns';
+import crypto from 'node:crypto';
 
 const { isolatedDataDir, origDataDir } = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -614,6 +615,58 @@ describe('Auth, Code/Password Generation & Web-Sheet Bidirectional Sync Audit', 
       expect(codeJsSrc).toContain('"syncToWebApp"');
       expect(codeJsSrc).toContain('syncAuthDirectoryWithDetails_');
       expect(codeJsSrc).toContain('CHƯA ĐỒNG BỘ ĐƯỢC TÀI KHOẢN LÊN WEBAPP');
+      expect(codeJsSrc).toContain('isRegistrationFlow');
+
+      // Legacy V1 phoneVerifyHash (unsalted SHA-256 from old Sheet sync) must work through both request_otp AND verify_otp
+      const v1Email = 'legacy_v1_otp@example.com';
+      const v1Phone = '0912345678';
+      const v1Tail = v1Phone.slice(-9);
+      const legacyPhoneHashV1 = crypto
+        .createHash('sha256')
+        .update(`SYNAPES_PHONE_V1::${v1Email}::${v1Tail}`)
+        .digest('hex')
+        .toUpperCase();
+
+      const v1SyncRes = await requestJson(
+        port,
+        'POST',
+        '/api/auth/sheet-sync',
+        {
+          source: 'legacy_v1_audit',
+          accounts: [
+            {
+              code: 'SNP_V1_LEGACY',
+              clientName: 'Legacy V1 User',
+              registeredGmail: v1Email,
+              phoneVerifyHash: legacyPhoneHashV1,
+              passwordHash: computeServerPasswordHash('SNP_V1_LEGACY', 'LegacyInit!123'),
+              accountStatus: 'approved',
+            },
+          ],
+        },
+        { 'X-Synapes-Sync-Secret': testSynSecret }
+      );
+      expect(v1SyncRes.status).toBe(200);
+
+      const v1OtpReq = await requestJson(port, 'POST', '/api/auth/forgot-password', {
+        step: 'request_otp',
+        email: v1Email,
+        phone: v1Phone,
+      });
+      expect(v1OtpReq.status).toBe(200);
+      expect(v1OtpReq.json.matched).toBe(true);
+      const v1Otp = _getPendingForgotOtpForTest(v1Email);
+      expect(v1Otp).toMatch(/^\d{6}$/);
+
+      const v1OtpVerify = await requestJson(port, 'POST', '/api/auth/forgot-password', {
+        step: 'verify_otp',
+        email: v1Email,
+        phone: v1Phone,
+        otp: v1Otp,
+        newPassword: 'UpgradedV2Password!2026',
+      });
+      expect(v1OtpVerify.status).toBe(200);
+      expect(v1OtpVerify.json.verified).toBe(true);
     } finally {
       lookupSpy.mockRestore();
       if (prevSynSecret === undefined) delete process.env.SYNAPES_SYNC_SECRET;

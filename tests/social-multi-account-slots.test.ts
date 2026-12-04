@@ -3,6 +3,20 @@ import http from 'node:http';
 import dns from 'node:dns';
 import fs from 'node:fs';
 import path from 'node:path';
+
+const { isolatedDataDir, origDataDir } = vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodeFs = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodeOs = require('node:os') as typeof import('node:os');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodePath = require('node:path') as typeof import('node:path');
+  const prev = process.env.SYNAPES_DATA_DIR;
+  const tmpDir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'synapes-3slot-oauth-'));
+  process.env.SYNAPES_DATA_DIR = tmpDir;
+  return { isolatedDataDir: tmpDir, origDataDir: prev };
+});
+
 import {
   handleStudioApiRequest,
   issueServerAuthToken,
@@ -77,6 +91,9 @@ describe('Multi-Account Social OAuth & 3-Slot Isolation (Admin + Client + Test A
     else process.env.META_APP_ID = origFbId;
     if (origFbSecret === undefined) delete process.env.META_APP_SECRET;
     else process.env.META_APP_SECRET = origFbSecret;
+    if (origDataDir === undefined) delete process.env.SYNAPES_DATA_DIR;
+    else process.env.SYNAPES_DATA_DIR = origDataDir;
+    fs.rmSync(isolatedDataDir, { recursive: true, force: true });
   });
 
   it('1. TikTok OAuth 2.0 binds public @username + encrypted Access/Refresh tokens independently for Admin, Client & Test slots', async () => {

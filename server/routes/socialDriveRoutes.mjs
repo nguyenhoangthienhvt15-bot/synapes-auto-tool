@@ -650,9 +650,14 @@ export async function handleSocialDriveRoutes(ctx) {
       const reg = readJsonRegistry(OAUTH_PENDING_STATES_FILE, {});
       const pruned = {};
       for (const [k, v] of Object.entries(reg)) {
-        if (v && now <= Number(v.exp || 0)) pruned[k] = v;
+        if (v && typeof v === 'object' && now <= Number(v.exp || 0) && typeof v.data === 'string') {
+          pruned[k] = v;
+        }
       }
-      pruned[nonce] = encryptSecretAes256Gcm(JSON.stringify(compactFull));
+      pruned[nonce] = {
+        exp: compactFull.exp,
+        data: encryptSecretAes256Gcm(JSON.stringify(compactFull)),
+      };
       const keys = Object.keys(pruned);
       if (keys.length > 200) {
         for (const oldK of keys.slice(0, keys.length - 200)) delete pruned[oldK];
@@ -734,8 +739,10 @@ export async function handleSocialDriveRoutes(ctx) {
       if (!storedPending) {
         try {
           const reg = readJsonRegistry(OAUTH_PENDING_STATES_FILE, {});
-          if (typeof reg?.[nonce] === 'string') {
-            const dec = decryptSecretAes256Gcm(reg[nonce]);
+          const entry = reg?.[nonce];
+          const encryptedState = typeof entry === 'string' ? entry : (entry && typeof entry.data === 'string' ? entry.data : '');
+          if (encryptedState) {
+            const dec = decryptSecretAes256Gcm(encryptedState);
             if (dec) storedPending = JSON.parse(dec);
           }
         } catch {
@@ -2796,11 +2803,26 @@ export async function handleSocialDriveRoutes(ctx) {
           writeJsonRegistry(CHANNELS_REGISTRY_FILE, freshRegistry);
         });
 
+        const ytScopes = Array.isArray(rec.grantedScopes) ? rec.grantedScopes : [];
+        const ytUploadSupported =
+          platform !== 'youtube' ||
+          ytScopes.length === 0 ||
+          ytScopes.some((s) => s.includes('youtube.upload') || s.endsWith('/auth/youtube') || s.includes('youtube.force-ssl'));
+        const ytHasChannel = platform !== 'youtube' ? true : rec.hasYouTubeChannel !== false;
+        const ytUploadNotice =
+          platform === 'youtube' && !ytUploadSupported
+            ? 'Tài khoản Google chưa cấp quyền tải video (youtube.upload). Vui lòng Đăng nhập lại YouTube và tích đủ quyền tải video.'
+            : platform === 'youtube' && !ytHasChannel
+              ? 'Tài khoản Google này chưa tạo Kênh YouTube. Hãy mở youtube.com → Tạo kênh trước khi đăng video.'
+              : '';
+
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(
           JSON.stringify({
             success: true,
             liveVerified: true,
+            uploadSupported: ytUploadSupported && ytHasChannel,
+            ...(ytUploadNotice ? { uploadNotice: ytUploadNotice } : {}),
             platform,
             projectId,
             expiresIn: liveCheck.expiresIn || 0,
@@ -3051,8 +3073,12 @@ export async function handleSocialDriveRoutes(ctx) {
   // --------------------------------------------------------------------------
   const resolvePublishVideoBuffer = async ({ body, userCode, defaultMime = 'video/mp4', platformLabel = 'MXH' }) => {
     const rawVideo = String(body?.videoBase64 || '').trim();
-    const base64Match = /^data:(video\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
-    let mimeType = String(body?.mimeType || (base64Match ? base64Match[1] : defaultMime)).toLowerCase();
+    const base64Match = /^data:(video\/[a-z0-9.+-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawVideo);
+    const rawMime = String(body?.mimeType || (base64Match ? base64Match[1] : defaultMime))
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    let mimeType = /^video\/[a-z0-9.+-]+$/i.test(rawMime) ? rawMime : defaultMime;
     const base64Payload = (base64Match ? base64Match[2] : rawVideo).replace(/\s+/g, '');
 
     if (base64Payload && base64Payload.length >= 128) {
@@ -3287,12 +3313,24 @@ export async function handleSocialDriveRoutes(ctx) {
 
       if (!initRes.ok) {
         const initErr = await initRes.json().catch(() => ({}));
+        const ytReason = String(initErr?.error?.errors?.[0]?.reason || '').trim();
+        const rawErrMsg = String(initErr?.error?.message || `YouTube Resumable Init HTTP ${initRes.status}`);
+        let friendlyErr = rawErrMsg;
+        if (ytReason === 'youtubeSignupRequired' || /youtubeSignupRequired/i.test(rawErrMsg)) {
+          friendlyErr =
+            'Tài khoản Google này chưa tạo Kênh YouTube (youtubeSignupRequired). Hãy truy cập https://www.youtube.com/create_channel để tạo kênh rồi đăng lại.';
+        } else if (ytReason === 'quotaExceeded' || /quota/i.test(rawErrMsg)) {
+          friendlyErr =
+            'YouTube Data API v3 trên Google Cloud Project đã hết hạn mức quota trong ngày (quotaExceeded). Vui lòng thử lại sau 0h PST hoặc tăng quota trên Google Cloud Console.';
+        } else if (initRes.status === 403 || ytReason === 'forbidden' || ytReason === 'insufficientPermissions') {
+          friendlyErr = `Tài khoản Google thiếu quyền youtube.upload hoặc chưa cấp phép tải video (${rawErrMsg}). Hãy vào Trung Tâm Kênh → Đăng nhập lại YouTube và tích đủ quyền.`;
+        }
         res.writeHead(initRes.status >= 400 ? initRes.status : 502, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(
           JSON.stringify({
             success: false,
-            code: 'YOUTUBE_UPLOAD_INIT_FAILED',
-            error: String(initErr?.error?.message || `YouTube Resumable Init HTTP ${initRes.status}`),
+            code: ytReason === 'youtubeSignupRequired' ? 'YOUTUBE_CHANNEL_REQUIRED' : 'YOUTUBE_UPLOAD_INIT_FAILED',
+            error: friendlyErr,
           })
         );
         return true;
@@ -3329,7 +3367,39 @@ export async function handleSocialDriveRoutes(ctx) {
       }
 
       const videoId = String(ytVideoData.id);
+      const uploadStatus = String(ytVideoData?.status?.uploadStatus || 'uploaded').toLowerCase();
+      const rejectionReason = String(
+        ytVideoData?.status?.rejectionReason || ytVideoData?.status?.failureReason || ''
+      ).trim();
+      if (uploadStatus === 'rejected' || uploadStatus === 'failed') {
+        res.writeHead(422, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'YOUTUBE_VIDEO_REJECTED',
+            videoId,
+            uploadStatus,
+            rejectionReason,
+            error: `YouTube từ chối video sau khi tải lên (${rejectionReason || uploadStatus}).`,
+          })
+        );
+        return true;
+      }
+
+      const requestedPrivacy = publishAtIso ? 'private' : privacyStatus;
+      const actualPrivacyStatus = String(ytVideoData?.status?.privacyStatus || requestedPrivacy).toLowerCase();
+      const lockedPrivateByUnverifiedApp =
+        !publishAtIso && requestedPrivacy === 'public' && actualPrivacyStatus === 'private';
       const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      const studioUrl = `https://studio.youtube.com/video/${encodeURIComponent(videoId)}/edit`;
+      const appLocationHint = lockedPrivateByUnverifiedApp
+        ? 'YouTube tự động khóa video ở chế độ Riêng tư (Private) vì Google Cloud OAuth App chưa qua YouTube API Audit. Video KHÔNG hiện trên trang kênh công khai — hãy mở YouTube Studio → Nội dung → Riêng tư để xem.'
+        : actualPrivacyStatus === 'private'
+          ? publishAtIso
+            ? 'Video đã lên lịch phát sóng (Riêng tư cho tới giờ hẹn). Mở YouTube Studio → Nội dung để kiểm tra.'
+            : 'Video đang ở chế độ Riêng tư (Private). Mở YouTube Studio → Nội dung để xem hoặc chuyển Công khai.'
+          : 'Video đã đăng lên YouTube (đang xử lý HD trong 1–3 phút). Bạn có thể xem trực tiếp hoặc quản lý trong YouTube Studio → Nội dung.';
+
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
@@ -3337,7 +3407,12 @@ export async function handleSocialDriveRoutes(ctx) {
           platform: 'youtube',
           videoId,
           watchUrl,
-          privacyStatus: publishAtIso ? 'private' : privacyStatus,
+          studioUrl,
+          uploadStatus,
+          privacyStatus: actualPrivacyStatus,
+          lockedPrivateByUnverifiedApp,
+          appLocationHint,
+          ...(lockedPrivateByUnverifiedApp ? { notice: appLocationHint } : {}),
           scheduledPublishAt: publishAtIso || null,
           publishedAt: new Date().toISOString(),
         })
@@ -3537,7 +3612,26 @@ export async function handleSocialDriveRoutes(ctx) {
         return true;
       }
 
-      const requestedMode = String(body.publishMode || 'direct').trim().toLowerCase() === 'inbox' ? 'inbox' : 'direct';
+      const grantedTtScopes = Array.isArray(ttRec.grantedScopes) ? ttRec.grantedScopes : [];
+      const hasTtPublishScope = grantedTtScopes.length === 0 || grantedTtScopes.includes('video.publish');
+      const hasTtUploadScope = grantedTtScopes.length === 0 || grantedTtScopes.includes('video.upload');
+      if (grantedTtScopes.length > 0 && !hasTtPublishScope && !hasTtUploadScope) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'TIKTOK_UPLOAD_SCOPE_REQUIRED',
+            error:
+              'Tài khoản TikTok chỉ mới kết nối ở chế độ cơ bản (user.info.basic), chưa cấp quyền video.upload / video.publish. Vui lòng vào Trung Tâm Kênh → Đổi tài khoản TikTok → chọn chế độ Đầy đủ Đăng Video.',
+          })
+        );
+        return true;
+      }
+
+      const requestedMode =
+        String(body.publishMode || '').trim().toLowerCase() === 'inbox' || (!hasTtPublishScope && hasTtUploadScope)
+          ? 'inbox'
+          : 'direct';
       const allowedPrivacy = new Set(['SELF_ONLY', 'PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR']);
       const rawPrivacy = String(body.privacyLevel || 'SELF_ONLY').trim().toUpperCase();
       let effectivePrivacy = allowedPrivacy.has(rawPrivacy) ? rawPrivacy : 'SELF_ONLY';
@@ -3648,7 +3742,10 @@ export async function handleSocialDriveRoutes(ctx) {
         (!initRes.ok || !uploadUrlCheck) &&
         (initErrCode === 'scope_not_authorized' ||
           initErrCode === 'unaudited_client_can_only_post_to_private_accounts' ||
-          initErrCode === 'access_denied')
+          initErrCode === 'access_denied' ||
+          initErrCode === 'privacy_level_option_mismatch' ||
+          initErrCode === 'spam_risk_too_many_posts' ||
+          initErrCode === 'spam_risk_user_banned_from_posting')
       ) {
         const inboxRes = await callTikTokInboxInit(accessToken);
         const inboxData = await inboxRes.json().catch(() => ({}));
@@ -3657,7 +3754,7 @@ export async function handleSocialDriveRoutes(ctx) {
           initData = inboxData;
           activePublishMode = 'inbox';
           fallbackNotice =
-            'Đã tự động chuyển sang luồng TikTok Inbox/Bản nháp (video.upload). Hãy mở ứng dụng TikTok → Hộp thư thông báo để hoàn tất đăng video.';
+            'Đã tự động chuyển sang luồng TikTok Inbox/Bản nháp (video.upload). Hãy mở ứng dụng TikTok trên điện thoại → Hộp thư (Inbox) → Thông báo hệ thống để hoàn tất đăng video.';
         }
       }
 
@@ -3712,6 +3809,71 @@ export async function handleSocialDriveRoutes(ctx) {
         return true;
       }
 
+      // Bước 3: Kiểm tra trạng thái xử lý bất đồng bộ trên TikTok (/v2/post/publish/status/fetch/) để không báo thành công giả khi TikTok từ chối video
+      let tiktokPublishStatus = activePublishMode === 'inbox' ? 'PROCESSING_UPLOAD' : 'PROCESSING_UPLOAD';
+      let tiktokFailReason = '';
+      let tiktokPublicPostIds = [];
+      try {
+        const stRes = await safeOutboundFetch('https://open.tiktokapis.com/v2/post/publish/status/fetch/', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          body: JSON.stringify({ publish_id: publishId }),
+          timeoutMs: 10000,
+        });
+        const stData = await stRes.json().catch(() => ({}));
+        const stErrCode = String(stData?.error?.code || '').trim().toLowerCase();
+        if (stRes.ok && (!stErrCode || stErrCode === 'ok') && stData?.data?.status) {
+          tiktokPublishStatus = String(stData.data.status).trim().toUpperCase();
+          tiktokFailReason = String(stData.data.fail_reason || '').trim();
+          if (Array.isArray(stData.data.publicaly_available_post_id)) {
+            tiktokPublicPostIds = stData.data.publicaly_available_post_id;
+          }
+        }
+      } catch {
+        // Non-fatal: giữ trạng thái PROCESSING_UPLOAD để người dùng có thể bấm Kiểm tra trạng thái sau vài giây
+      }
+
+      if (tiktokPublishStatus === 'FAILED') {
+        const failReasonMap = {
+          file_format_check_failed: 'Định dạng tệp video không được TikTok chấp nhận (hãy xuất MP4 H.264/AAC chuẩn).',
+          duration_check_failed: 'Thời lượng video không đạt chuẩn TikTok (quá ngắn hoặc vượt giới hạn).',
+          frame_rate_check_failed: 'Tốc độ khung hình (FPS) không hợp lệ với TikTok (khuyến nghị 24–60fps).',
+          picture_size_check_failed: 'Độ phân giải video không đạt chuẩn TikTok (tối thiểu 360px).',
+          unaudited_client_can_only_post_to_private_accounts:
+            'App TikTok Sandbox/chưa Audit chỉ được đăng trực tiếp lên tài khoản TikTok đang bật chế độ Riêng tư (Private Account). Hãy bật Private Account hoặc dùng chế độ Hộp thư nháp (Inbox).',
+          spam_risk_too_many_pending_share:
+            'Hộp thư nháp TikTok đang có quá nhiều video chưa duyệt (tối đa 5 video/24h). Hãy mở app TikTok duyệt/xóa bớt bản nháp cũ.',
+        };
+        const humanFail = failReasonMap[tiktokFailReason] || tiktokFailReason || 'TikTok từ chối xử lý video sau khi tải lên.';
+        res.writeHead(422, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'TIKTOK_PUBLISH_FAILED',
+            publishId,
+            publishMode: activePublishMode,
+            tiktokPublishStatus,
+            failReason: tiktokFailReason,
+            error: `TikTok đã từ chối video (FAILED): ${humanFail}`,
+          })
+        );
+        return true;
+      }
+
+      const scheduleNote = String(body.publishAt || '').trim()
+        ? 'Lưu ý: TikTok API v2 không hỗ trợ hẹn giờ tự động qua API, video đã được đẩy trực tiếp sang TikTok để bạn hoàn tất/hẹn giờ trên app.'
+        : '';
+      const combinedNotice = [fallbackNotice, scheduleNote].filter(Boolean).join(' ');
+      const appLocationHint =
+        activePublishMode === 'inbox' || tiktokPublishStatus === 'SEND_TO_USER_INBOX'
+          ? 'Mở ứng dụng TikTok trên điện thoại → Hộp thư (Inbox) → Thông báo hệ thống (System Notifications) → chạm thông báo video từ SYNAPES để đăng (lưu ý: TikTok Web/Studio không hiển thị thông báo Inbox này).'
+          : effectivePrivacy === 'SELF_ONLY'
+            ? 'Video được đăng ở chế độ Riêng tư (SELF_ONLY). Mở ứng dụng TikTok → Hồ sơ (Profile) → chọn Tab biểu tượng Ổ khóa 🔒 (Video riêng tư) để xem và chuyển sang Công khai.'
+            : 'Video đang được TikTok xử lý đăng lên Hồ sơ (Profile) trong 1–3 phút.';
+
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
@@ -3721,7 +3883,10 @@ export async function handleSocialDriveRoutes(ctx) {
           publishMode: activePublishMode,
           privacyLevel: activePublishMode === 'direct' ? effectivePrivacy : 'INBOX_DRAFT',
           status: activePublishMode === 'inbox' ? 'sent_to_tiktok_inbox' : 'uploaded_to_tiktok',
-          ...(fallbackNotice ? { notice: fallbackNotice } : {}),
+          tiktokPublishStatus,
+          publicPostIds: tiktokPublicPostIds,
+          appLocationHint,
+          ...(combinedNotice ? { notice: combinedNotice } : {}),
           handleOrUrl: ttRec.handleOrUrl || '',
           publishedAt: new Date().toISOString(),
         })

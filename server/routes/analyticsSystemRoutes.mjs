@@ -413,15 +413,41 @@ export async function handleAnalyticsSystemRoutes(ctx) {
     }
     const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const queryEmail = String(urlObj.searchParams.get('email') || '').trim().toLowerCase();
+    let effectiveEmail = queryEmail;
     if (!isAdminSync && auth) {
-      const registeredEmail = String(AUTH_DIRECTORY_MAP.get(auth.userCode)?.registeredGmail || '').trim().toLowerCase();
-      if (queryEmail && registeredEmail && queryEmail !== registeredEmail) {
+      let registeredEmail = String(AUTH_DIRECTORY_MAP.get(auth.userCode)?.registeredGmail || '').trim().toLowerCase();
+      if (!registeredEmail) {
+        try {
+          const regFile = path.join(effectiveDataDir, 'registrations.json');
+          if (fs.existsSync(regFile)) {
+            const regList = JSON.parse(fs.readFileSync(regFile, 'utf8'));
+            if (Array.isArray(regList)) {
+              for (let i = regList.length - 1; i >= 0; i--) {
+                const item = regList[i];
+                if (String(item?.assignedCode || '').trim().toUpperCase() === auth.userCode) {
+                  const candidateMail = String(item?.email || '').trim().toLowerCase();
+                  if (candidateMail) {
+                    registeredEmail = candidateMail;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore fallback registration lookup error
+        }
+      }
+      if (!registeredEmail || (queryEmail && queryEmail !== registeredEmail)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: false, code: 'FORBIDDEN_CROSS_USER', error: 'Không có quyền xem chữ ký của tài khoản khác.' }));
         return true;
       }
+      if (!effectiveEmail) {
+        effectiveEmail = registeredEmail;
+      }
     }
-    const sig = getSignatureRecord(queryEmail, effectiveDataDir);
+    const sig = getSignatureRecord(effectiveEmail, effectiveDataDir);
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',

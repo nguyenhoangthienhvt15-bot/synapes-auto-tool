@@ -278,7 +278,10 @@ export async function runByokVisionConsistencyCheckServer(byokLlm, parsedImages,
 
   try {
     if (provider === 'gemini') {
-      const model = encodeURIComponent(String(byokLlm?.model || 'gemini-2.5-flash').trim());
+      const normalizedModel = String(byokLlm?.model || 'gemini-2.5-flash')
+        .trim()
+        .replace(/^models\//i, '');
+      const model = encodeURIComponent(normalizedModel || 'gemini-2.5-flash');
       // P1-3 Security Fix: Truyền Gemini API Key qua header x-goog-api-key thay cho query string ?key=
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
       const parts = [
@@ -865,10 +868,14 @@ export async function dispatchByok3DReconstructionServer({
   }
 
   // Branch 3: Commercial BYOK APIs (Tripo3D / Meshy / Fal.ai)
+  const rawFalModel = String(modelId || 'fal-ai/trellis/multi').trim().replace(/^\/+/, '');
+  const safeFalModel = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(rawFalModel) && !rawFalModel.includes('..')
+    ? rawFalModel
+    : '';
   const commercialEndpoints = {
     'tripo3d-api': 'https://api.tripo3d.ai/v2/openapi/task',
     'meshy-api': 'https://api.meshy.ai/openapi/v1/multi-image-to-3d',
-    'fal-ai': `https://queue.fal.run/${(modelId || 'fal-ai/trellis/multi').replace(/^\/+/, '')}`,
+    'fal-ai': safeFalModel ? `https://queue.fal.run/${safeFalModel}` : '',
   };
   const upstreamUrl = commercialEndpoints[provider];
   const upstreamSafety = upstreamUrl ? await checkUrlSafety(upstreamUrl, safeUrlChecker) : { ok: false, reason: 'UNSUPPORTED' };

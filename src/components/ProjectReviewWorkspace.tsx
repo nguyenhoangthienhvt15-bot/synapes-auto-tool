@@ -27,8 +27,23 @@ import {
   Edit3, Film, ExternalLink, Smartphone, Monitor,
   Link2, Sparkles, X, Check, Camera, RefreshCw,
   Mic, Keyboard, Plus, Trash2, Download,
-  Music, Upload
+  Music, Upload, AlertCircle
 } from 'lucide-react';
+
+interface PlatformPublishResult {
+  platform: string;
+  ok: boolean;
+  mode?: string;
+  privacy?: string;
+  videoId?: string;
+  publishId?: string;
+  watchUrl?: string;
+  studioUrl?: string;
+  tiktokStatus?: string;
+  checkingStatus?: boolean;
+  message: string;
+  locationHint?: string;
+}
 
 interface ProjectReviewWorkspaceProps {
   project: Project;
@@ -75,6 +90,8 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
   const [publishProgress, setPublishProgress] = useState(0);
   const [publishStepText, setPublishStepText] = useState('');
   const [isPublishComplete, setIsPublishComplete] = useState(false);
+  const [publishOutcome, setPublishOutcome] = useState<'idle' | 'running' | 'success' | 'partial' | 'failed'>('idle');
+  const [platformPublishResults, setPlatformPublishResults] = useState<PlatformPublishResult[]>([]);
 
   // New tag input
   const [customTagInput, setCustomTagInput] = useState('');
@@ -252,6 +269,66 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
     return btoa(binary);
   };
 
+  const handleCheckTikTokPublishStatus = async (publishId: string) => {
+    if (!publishId) return;
+    setPlatformPublishResults((prev) =>
+      prev.map((r) => (r.publishId === publishId ? { ...r, checkingStatus: true } : r))
+    );
+    try {
+      const resp = await fetch('/api/channels/tiktok/publish-status', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({ publishId }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      setPlatformPublishResults((prev) =>
+        prev.map((r) => {
+          if (r.publishId !== publishId) return r;
+          if (!resp.ok || !data?.success) {
+            return {
+              ...r,
+              checkingStatus: false,
+              message: `${r.message} • Lỗi kiểm tra trạng thái: ${data?.error || `HTTP ${resp.status}`}`,
+            };
+          }
+          const st = String(data.status || 'UNKNOWN').toUpperCase();
+          const failReason = String(data.failReason || '').trim();
+          const isFailed = st === 'FAILED';
+          const statusLabel =
+            st === 'PUBLISH_COMPLETE'
+              ? 'ĐÃ ĐĂNG HOÀN TẤT (PUBLISH_COMPLETE)'
+              : st === 'SEND_TO_USER_INBOX'
+                ? 'ĐÃ GỬI VÀO HỘP THƯ TIKTOK (SEND_TO_USER_INBOX)'
+                : st === 'PROCESSING_UPLOAD' || st === 'PROCESSING_DOWNLOAD'
+                  ? `ĐANG XỬ LÝ TRÊN TIKTOK (${st})`
+                  : isFailed
+                    ? `TIKTOK TỪ CHỐI (${failReason || 'FAILED'})`
+                    : st;
+          return {
+            ...r,
+            ok: !isFailed,
+            tiktokStatus: st,
+            checkingStatus: false,
+            message: `Trạng thái TikTok mới nhất: ${statusLabel} (publishId: ${publishId})`,
+            locationHint:
+              st === 'SEND_TO_USER_INBOX'
+                ? 'Mở ứng dụng TikTok trên điện thoại → Hộp thư (Inbox) → Thông báo hệ thống → chạm thông báo video từ SYNAPES để đăng.'
+                : st === 'PUBLISH_COMPLETE'
+                  ? r.privacy === 'SELF_ONLY'
+                    ? 'Video đã xử lý xong ở chế độ Riêng tư. Mở app TikTok → Hồ sơ → Tab biểu tượng Ổ khóa 🔒 để xem và chuyển Công khai.'
+                    : 'Video đã xuất bản hoàn tất trên Hồ sơ TikTok của bạn.'
+                  : r.locationHint,
+          };
+        })
+      );
+    } catch {
+      setPlatformPublishResults((prev) =>
+        prev.map((r) => (r.publishId === publishId ? { ...r, checkingStatus: false } : r))
+      );
+    }
+  };
+
   const handleStartPublishing = async (
     isScheduled: boolean = false,
     pickedDateStr?: string,
@@ -265,8 +342,10 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
     setIsPublishingModalOpen(true);
     setIsPublishComplete(false);
-    setPublishProgress(20);
-    setPublishStepText('Đang xác thực OAuth Token kênh đích & kiểm tra tệp video thực tế...');
+    setPublishOutcome('running');
+    setPlatformPublishResults([]);
+    setPublishProgress(10);
+    setPublishStepText('Đang kiểm tra tệp video MP4/WebM & xác thực OAuth 2.0 kênh đích...');
 
     const headers = {
       'Content-Type': 'application/json',
@@ -279,6 +358,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
     const ytUploadNotes: string[] = [];
     const manualExportNotes: string[] = [];
     const verifiedPublishedUrls: Record<string, string> = {};
+    const perPlatformResults: PlatformPublishResult[] = [];
     let ytUploadSucceeded = false;
 
     const targets = Array.isArray(project.targetChannels) && project.targetChannels.length > 0
@@ -286,7 +366,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       : ['youtube'];
 
     let localVideoBlob: Blob | null = selectedYoutubeVideoFile;
-    let localVideoMime = selectedYoutubeVideoFile?.type || 'video/mp4';
+    let localVideoMime = (selectedYoutubeVideoFile?.type || 'video/mp4').split(';')[0].trim() || 'video/mp4';
     let remoteVideoUrl = '';
     let videoTooLargeNote = '';
 
@@ -321,7 +401,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
               if (b.size > 0) {
                 if (b.size <= 40 * 1024 * 1024) {
                   localVideoBlob = b;
-                  if (b.type) localVideoMime = b.type;
+                  if (b.type) localVideoMime = b.type.split(';')[0].trim() || 'video/mp4';
                   break;
                 } else {
                   videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
@@ -349,10 +429,40 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
         if (idbBlob && idbBlob.size > 0) {
           if (idbBlob.size <= 40 * 1024 * 1024) {
             localVideoBlob = idbBlob;
-            if (idbBlob.type) localVideoMime = idbBlob.type;
+            if (idbBlob.type) localVideoMime = idbBlob.type.split(';')[0].trim() || 'video/mp4';
           } else {
             videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
           }
+        }
+      }
+    }
+
+    // Tự động kết xuất video MP4 (WebCodecs H.264 + Audio) từ Trình Phát nếu dự án chưa có file MP4 sẵn
+    if (!localVideoBlob && !remoteVideoUrl && !videoTooLargeNote) {
+      const playerHook = (
+        window as unknown as {
+          __SYNAPES_PLAYER?: {
+            exportMp4ForPublish?: (onProgress?: (pct: number, msg: string) => void) => Promise<Blob | null>;
+          };
+        }
+      ).__SYNAPES_PLAYER;
+      if (typeof playerHook?.exportMp4ForPublish === 'function') {
+        setPublishStepText('Dự án chưa có file MP4 sẵn — đang tự động kết xuất video MP4 (H.264 + Audio) để tải lên MXH...');
+        try {
+          const autoBlob = await playerHook.exportMp4ForPublish((pct, msg) => {
+            setPublishProgress(10 + Math.round((pct / 100) * 25));
+            setPublishStepText(`Tự động kết xuất MP4 (${pct}%): ${msg}`);
+          });
+          if (autoBlob && autoBlob.size > 0) {
+            if (autoBlob.size <= 40 * 1024 * 1024) {
+              localVideoBlob = autoBlob;
+              localVideoMime = 'video/mp4';
+            } else {
+              videoTooLargeNote = 'Tệp MP4 tự xuất >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải xuống và đăng qua YouTube/TikTok Studio.';
+            }
+          }
+        } catch {
+          // Fallback: tiếp tục báo thiếu file MP4 minh bạch bên dưới
         }
       }
     }
@@ -363,7 +473,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
         const buf = await localVideoBlob.arrayBuffer();
         preparedVideoPayload = {
           videoBase64: arrayBufferToBase64(buf),
-          mimeType: localVideoMime,
+          mimeType: localVideoMime.split(';')[0].trim() || 'video/mp4',
         };
       } else {
         videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
@@ -371,7 +481,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
     } else if (remoteVideoUrl) {
       preparedVideoPayload = {
         videoUrl: remoteVideoUrl,
-        mimeType: localVideoMime,
+        mimeType: localVideoMime.split(';')[0].trim() || 'video/mp4',
       };
     }
 
@@ -383,7 +493,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
     for (let i = 0; i < targets.length; i++) {
       const pf = targets[i];
-      setPublishProgress(25 + Math.round(((i + 1) / targets.length) * 40));
+      setPublishProgress(35 + Math.round(((i + 1) / targets.length) * 40));
       try {
         const resp = await fetch('/api/channels/verify-publish', {
           method: 'POST',
@@ -397,12 +507,22 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
         const data = await resp.json().catch(() => ({}));
         if (resp.ok && data?.success) {
           verifiedChannels.push(pf);
+          if (data.uploadSupported === false) {
+            const scopeErr = String(data.uploadNotice || `Tài khoản ${pf.toUpperCase()} chưa cấp đủ quyền tải video lên API.`);
+            failedChannels.push(`${pf.toUpperCase()} (${scopeErr})`);
+            perPlatformResults.push({
+              platform: pf,
+              ok: false,
+              message: scopeErr,
+            });
+            continue;
+          }
           if (pf === 'facebook' || pf === 'tiktok') {
             if (preparedVideoPayload) {
               setPublishStepText(
                 pf === 'facebook'
                   ? 'Đang tải video lên Meta Graph API v21.0 (Facebook)...'
-                  : 'Đang tải video lên TikTok Content Posting API v2...'
+                  : 'Đang tải video lên TikTok Content Posting API v2 & kiểm tra trạng thái...'
               );
               const pubEndpoint = pf === 'facebook' ? '/api/channels/publish-facebook' : '/api/channels/publish-tiktok';
               const pubResp = await fetch(pubEndpoint, {
@@ -420,23 +540,49 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
               if (pubResp.ok && pubData?.success) {
                 ytUploadSucceeded = true;
                 uploadedPlatforms.push(pf.toUpperCase());
-                const urlOut = String(pubData.postUrl || data.handleOrUrl || '');
+                const urlOut = String(pubData.postUrl || '');
                 if (urlOut) verifiedPublishedUrls[pf] = urlOut;
-                ytUploadNotes.push(
+                const msg =
                   pf === 'facebook'
                     ? `Facebook đã tải video lên thành công (${urlOut || pubData.videoId})`
                     : pubData.status === 'sent_to_tiktok_inbox'
                       ? `TikTok đã nhận video vào Hộp thư/Bản nháp (publishId: ${pubData.publishId})${pubData.notice ? ` — ${pubData.notice}` : ''}`
-                      : `TikTok đã nhận video (publishId: ${pubData.publishId})${pubData.notice ? ` — ${pubData.notice}` : ''}`
-                );
+                      : `TikTok đã nhận video (${pubData.tiktokPublishStatus || 'PROCESSING_UPLOAD'}, publishId: ${pubData.publishId})${pubData.notice ? ` — ${pubData.notice}` : ''}`;
+                ytUploadNotes.push(msg);
+                perPlatformResults.push({
+                  platform: pf,
+                  ok: true,
+                  mode: pubData.publishMode,
+                  privacy: pubData.privacyLevel,
+                  videoId: pubData.videoId,
+                  publishId: pubData.publishId,
+                  watchUrl: urlOut || undefined,
+                  tiktokStatus: pubData.tiktokPublishStatus,
+                  message: msg,
+                  locationHint: pubData.appLocationHint,
+                });
               } else {
-                failedChannels.push(`${pf.toUpperCase()} Upload (${pubData?.error || 'Lỗi API đăng video'})`);
+                const errMsg = String(pubData?.error || 'Lỗi API đăng video');
+                failedChannels.push(`${pf.toUpperCase()} Upload (${errMsg})`);
+                perPlatformResults.push({
+                  platform: pf,
+                  ok: false,
+                  publishId: pubData?.publishId,
+                  tiktokStatus: pubData?.tiktokPublishStatus,
+                  message: errMsg,
+                });
               }
             } else {
-              if (data.handleOrUrl) verifiedPublishedUrls[pf] = data.handleOrUrl;
-              manualExportNotes.push(
-                `${pf.toUpperCase()}: ${videoTooLargeNote || 'Chưa có tệp MP4/WebM để tải trực tiếp qua API'}`
-              );
+              const noVidMsg =
+                videoTooLargeNote ||
+                'Chưa có tệp video MP4/WebM (trình duyệt không hỗ trợ tự xuất WebCodecs MP4). Hãy bấm "Chọn Video MP4/WebM" để tải lên.';
+              manualExportNotes.push(`${pf.toUpperCase()}: ${noVidMsg}`);
+              failedChannels.push(`${pf.toUpperCase()} (Thiếu tệp video MP4)`);
+              perPlatformResults.push({
+                platform: pf,
+                ok: false,
+                message: noVidMsg,
+              });
             }
           } else if (pf === 'youtube') {
             if (preparedVideoPayload) {
@@ -459,32 +605,86 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                 ytUploadSucceeded = true;
                 uploadedPlatforms.push('YOUTUBE');
                 const watchUrl = String(pubData.watchUrl || `https://www.youtube.com/watch?v=${pubData.videoId}`);
+                const studioUrl = String(pubData.studioUrl || `https://studio.youtube.com/video/${pubData.videoId}/edit`);
                 verifiedPublishedUrls.youtube = watchUrl;
-                ytUploadNotes.push(
+                const msg =
                   isScheduled && pubData.scheduledPublishAt
                     ? `YouTube đã nhận video & hẹn giờ phát hành (${watchUrl})`
-                    : `YouTube đã tải lên thành công (${watchUrl})`
-                );
+                    : pubData.lockedPrivateByUnverifiedApp
+                      ? `YouTube đã nhận video ở chế độ Riêng tư (Private — Unverified App Lock)`
+                      : `YouTube đã tải lên thành công (${pubData.privacyStatus || 'public'})`;
+                ytUploadNotes.push(msg);
+                perPlatformResults.push({
+                  platform: 'youtube',
+                  ok: true,
+                  privacy: pubData.privacyStatus,
+                  videoId: pubData.videoId,
+                  watchUrl,
+                  studioUrl,
+                  message: msg,
+                  locationHint: pubData.appLocationHint,
+                });
               } else {
-                failedChannels.push(`YOUTUBE Upload (${pubData?.error || 'Lỗi YouTube API'})`);
+                const errMsg = String(pubData?.error || 'Lỗi YouTube API');
+                failedChannels.push(`YOUTUBE Upload (${errMsg})`);
+                perPlatformResults.push({
+                  platform: 'youtube',
+                  ok: false,
+                  message: errMsg,
+                });
               }
             } else {
-              if (data.handleOrUrl) verifiedPublishedUrls.youtube = data.handleOrUrl;
-              ytUploadNotes.push(
+              const noVidMsg =
                 videoTooLargeNote ||
-                  'Chưa có tệp MP4/WebM (hãy xuất WebCodecs MP4, render clip, hoặc chọn file video) để tự động tải lên YouTube API.'
-              );
+                'Chưa có tệp MP4/WebM (trình duyệt không hỗ trợ tự xuất WebCodecs MP4). Hãy chọn file MP4/WebM để tải lên YouTube API.';
+              ytUploadNotes.push(noVidMsg);
+              failedChannels.push('YOUTUBE (Thiếu tệp video MP4)');
+              perPlatformResults.push({
+                platform: 'youtube',
+                ok: false,
+                message: noVidMsg,
+              });
             }
           }
         } else {
-          failedChannels.push(`${pf.toUpperCase()} (${data?.error || 'Chưa xác thực OAuth'})`);
+          const authErr = String(data?.error || 'Chưa xác thực OAuth');
+          failedChannels.push(`${pf.toUpperCase()} (${authErr})`);
+          perPlatformResults.push({
+            platform: pf,
+            ok: false,
+            message: authErr,
+          });
         }
       } catch {
-        failedChannels.push(`${pf.toUpperCase()} (Lỗi kết nối kiểm định OAuth)`);
+        const netErr = 'Lỗi kết nối kiểm định OAuth với máy chủ';
+        failedChannels.push(`${pf.toUpperCase()} (${netErr})`);
+        perPlatformResults.push({
+          platform: pf,
+          ok: false,
+          message: netErr,
+        });
       }
     }
 
-    setPublishProgress(80);
+    if (isScheduled && publishAtIso && ytUploadSucceeded) {
+      try {
+        await fetch('/api/schedule/jobs', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({
+            projectId: project.id,
+            title: project.metadata?.title || project.title,
+            platforms: targets,
+            scheduledAtIso: publishAtIso,
+          }),
+        });
+      } catch {
+        // non-fatal schedule queue sync
+      }
+    }
+
+    setPublishProgress(85);
     let realArchiveUrl = project.driveBackupUrl || '';
     try {
       const syncResp = await fetch('/api/drive/sync-project', {
@@ -501,8 +701,18 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       // keep existing realArchiveUrl without fabricating Google Drive URLs
     }
 
+    setPlatformPublishResults(perPlatformResults);
     setPublishProgress(100);
     setIsPublishComplete(true);
+
+    const anyOk = uploadedPlatforms.length > 0;
+    const anyFailed = failedChannels.length > 0;
+    const finalOutcome: 'success' | 'partial' | 'failed' = anyOk
+      ? anyFailed
+        ? 'partial'
+        : 'success'
+      : 'failed';
+    setPublishOutcome(finalOutcome);
 
     if (verifiedChannels.length === 0) {
       setPublishStepText(
@@ -510,8 +720,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       );
       const internallyApproved: Project = {
         ...project,
-        status: isScheduled ? 'scheduled' : 'pending_approval',
-        scheduledTime: isScheduled ? scheduledLabel : undefined,
+        status: 'pending_approval',
         driveBackupUrl: realArchiveUrl || project.driveBackupUrl || undefined,
       };
       onUpdateProject(internallyApproved);
@@ -520,39 +729,51 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
     const detailNotes = [...ytUploadNotes, ...manualExportNotes, ...(failedChannels.length > 0 ? [`Lỗi: ${failedChannels.join(', ')}`] : [])];
     if (isScheduled) {
-      setPublishStepText(
-        `Đã lưu lịch phát sóng lúc ${tStr} ngày ${formattedDate} [${verifiedChannels.join(', ')}]. ${detailNotes.join(' · ')}`
-      );
-      onUpdateProject({
-        ...project,
-        status: 'scheduled',
-        scheduledTime: scheduledLabel,
-        driveBackupUrl: realArchiveUrl || undefined,
-        publishedUrls: verifiedPublishedUrls,
-      });
+      if (ytUploadSucceeded) {
+        setPublishStepText(
+          `Đã gửi video & lưu lịch phát sóng lúc ${tStr} ngày ${formattedDate} [${uploadedPlatforms.join(', ')}].`
+        );
+        onUpdateProject({
+          ...project,
+          status: 'scheduled',
+          scheduledTime: scheduledLabel,
+          driveBackupUrl: realArchiveUrl || undefined,
+          publishedUrls: Object.keys(verifiedPublishedUrls).length > 0 ? verifiedPublishedUrls : project.publishedUrls,
+        });
+      } else {
+        setPublishStepText(
+          `Chưa gửi được video lên MXH để hẹn giờ (${detailNotes.join(' · ')}). Vui lòng kiểm tra lỗi từng kênh bên dưới.`
+        );
+        onUpdateProject({
+          ...project,
+          status: 'pending_approval',
+          driveBackupUrl: realArchiveUrl || undefined,
+        });
+      }
       return;
     }
 
     if (ytUploadSucceeded) {
-      const targetNames = uploadedPlatforms.length > 0 ? uploadedPlatforms.join(', ') : 'MXH';
+      const targetNames = uploadedPlatforms.join(', ');
       setPublishStepText(
-        `Đã tải video thành công lên ${targetNames}! ${detailNotes.join(' · ')}`
+        anyFailed
+          ? `Đã tải video lên ${targetNames}, nhưng một số kênh gặp lỗi. Xem chi tiết từng nền tảng bên dưới.`
+          : `Đã tải video thật lên ${targetNames} thành công! Xem hướng dẫn vị trí video trong từng app bên dưới.`
       );
       onUpdateProject({
         ...project,
         status: 'published',
         driveBackupUrl: realArchiveUrl || undefined,
-        publishedUrls: verifiedPublishedUrls,
+        publishedUrls: Object.keys(verifiedPublishedUrls).length > 0 ? verifiedPublishedUrls : project.publishedUrls,
       });
     } else {
       setPublishStepText(
-        `Chưa đánh dấu ĐÃ ĐĂNG do chưa có video MP4 tải thành công lên YouTube/MXH. ${detailNotes.join(' · ')}`
+        `Chưa đánh dấu ĐÃ ĐĂNG vì chưa có kênh nào nhận được video MP4. ${detailNotes.join(' · ')}`
       );
       onUpdateProject({
         ...project,
         status: 'pending_approval',
         driveBackupUrl: realArchiveUrl || undefined,
-        publishedUrls: verifiedPublishedUrls,
       });
     }
   };
@@ -775,6 +996,35 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                 )}
                 {' '}Vui lòng kiểm tra kỹ video trên trình phát HD bên dưới trước khi phê duyệt.
               </p>
+              <div className="mt-2 flex items-center gap-1.5 flex-wrap">
+                <span className="text-[10px] font-mono font-semibold text-zinc-500">Kênh nhận video:</span>
+                {(['youtube', 'tiktok', 'facebook'] as const).map((chan) => {
+                  const isActive = project.targetChannels.includes(chan);
+                  return (
+                    <button
+                      key={chan}
+                      type="button"
+                      onClick={() => {
+                        const next = isActive
+                          ? project.targetChannels.length > 1
+                            ? project.targetChannels.filter((c) => c !== chan)
+                            : project.targetChannels
+                          : [...project.targetChannels, chan];
+                        onUpdateProject({ ...project, targetChannels: next });
+                      }}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition cursor-pointer ${
+                        isActive
+                          ? 'bg-zinc-900 text-white border-zinc-900'
+                          : 'bg-white text-zinc-500 border-zinc-300 hover:border-zinc-500'
+                      }`}
+                      title={`Bật/tắt xuất bản lên ${chan.toUpperCase()}`}
+                    >
+                      {isActive ? '✓ ' : '+ '}
+                      {chan === 'youtube' ? 'YouTube' : chan === 'tiktok' ? 'TikTok' : 'Facebook'}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -1671,7 +1921,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       {/* MODAL TIẾN TRÌNH XUẤT BẢN */}
       {isPublishingModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 select-none">
-          <div className="studio-card p-6 max-w-md w-full shadow-2xl space-y-4 relative">
+          <div className="studio-card p-6 max-w-lg w-full shadow-2xl space-y-4 relative max-h-[90vh] overflow-y-auto">
             <button
               onClick={() => setIsPublishingModalOpen(false)}
               className="absolute top-4 right-4 p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 transition cursor-pointer"
@@ -1681,23 +1931,124 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
             </button>
 
             <div className="text-center">
-              <div className="w-10 h-10 mx-auto rounded-full bg-zinc-100 flex items-center justify-center text-zinc-900 mb-3 border border-black/[0.06]">
-                <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+              <div
+                className={`w-10 h-10 mx-auto rounded-full flex items-center justify-center mb-3 border ${
+                  !isPublishComplete
+                    ? 'bg-zinc-100 text-zinc-900 border-black/[0.06]'
+                    : publishOutcome === 'success'
+                      ? 'bg-emerald-50 text-emerald-600 border-emerald-200'
+                      : publishOutcome === 'partial'
+                        ? 'bg-amber-50 text-amber-600 border-amber-200'
+                        : 'bg-rose-50 text-rose-600 border-rose-200'
+                }`}
+              >
+                {!isPublishComplete || publishOutcome === 'success' ? (
+                  <CheckCircle2 className={`w-5 h-5 ${publishOutcome === 'success' ? 'text-emerald-600' : 'text-zinc-500 animate-pulse'}`} />
+                ) : (
+                  <AlertCircle className={`w-5 h-5 ${publishOutcome === 'partial' ? 'text-amber-600' : 'text-rose-600'}`} />
+                )}
               </div>
               <h3 className="text-sm font-bold text-zinc-900">
-                {isPublishComplete
-                  ? (publishStepText.startsWith('Chưa thể') ? 'Đã Lưu Archive Máy Chủ (Chờ OAuth)' : 'Xuất Bản Thành Công')
-                  : 'Đang Xác Thực OAuth & Đồng Bộ...'}
+                {!isPublishComplete
+                  ? 'Đang Xuất Video & Gửi Lên Kênh MXH...'
+                  : publishOutcome === 'success'
+                    ? 'Xuất Bản Lên MXH Thành Công'
+                    : publishOutcome === 'partial'
+                      ? 'Xuất Bản Hoàn Tất Một Phần'
+                      : 'Chưa Tải Được Video Lên MXH'}
               </h3>
-              <p className="text-zinc-500 text-xs mt-1 font-mono">{publishStepText}</p>
+              <p className="text-zinc-600 text-xs mt-1 leading-relaxed">{publishStepText}</p>
             </div>
 
             <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
               <div
-                className="bg-zinc-900 h-full rounded-full transition-all duration-300"
+                className={`h-full rounded-full transition-all duration-300 ${
+                  !isPublishComplete
+                    ? 'bg-zinc-900'
+                    : publishOutcome === 'success'
+                      ? 'bg-emerald-600'
+                      : publishOutcome === 'partial'
+                        ? 'bg-amber-500'
+                        : 'bg-rose-600'
+                }`}
                 style={{ width: `${publishProgress}%` }}
               ></div>
             </div>
+
+            {isPublishComplete && platformPublishResults.length > 0 && (
+              <div className="space-y-2 text-left">
+                {platformPublishResults.map((item) => (
+                  <div
+                    key={`${item.platform}-${item.publishId || item.videoId || 'res'}`}
+                    className={`p-3 rounded-xl border text-xs space-y-1.5 ${
+                      item.ok
+                        ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
+                        : 'bg-rose-50/70 border-rose-200 text-rose-950'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold uppercase tracking-wide">{item.platform}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                          item.ok
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-rose-100 text-rose-800'
+                        }`}
+                      >
+                        {item.ok
+                          ? item.mode === 'inbox'
+                            ? 'ĐÃ GỬI HỘP THƯ TIKTOK'
+                            : item.privacy === 'private' || item.privacy === 'SELF_ONLY'
+                              ? 'ĐÃ TẢI (RIÊNG TƯ)'
+                              : 'ĐÃ TẢI LÊN'
+                          : 'THẤT BẠI'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-snug">{item.message}</p>
+                    {item.locationHint && (
+                      <div className="p-2 rounded-lg bg-white/80 border border-black/[0.06] text-[11px] text-zinc-700 leading-snug">
+                        <strong>Vị trí tìm thấy trên app:</strong> {item.locationHint}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2 flex-wrap pt-1">
+                      {item.studioUrl && (
+                        <a
+                          href={item.studioUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-2.5 py-1 rounded-lg bg-zinc-900 text-white text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-black"
+                        >
+                          <span>Mở YouTube Studio</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {item.watchUrl && (
+                        <a
+                          href={item.watchUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-2.5 py-1 rounded-lg bg-white border border-black/10 text-zinc-800 text-[11px] font-medium inline-flex items-center gap-1 hover:bg-zinc-100"
+                        >
+                          <span>Xem Video</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {item.platform === 'tiktok' && item.publishId && (
+                        <button
+                          type="button"
+                          disabled={item.checkingStatus}
+                          onClick={() => void handleCheckTikTokPublishStatus(item.publishId!)}
+                          className="px-2.5 py-1 rounded-lg bg-zinc-900 text-white text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-black cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${item.checkingStatus ? 'animate-spin' : ''}`} />
+                          <span>{item.checkingStatus ? 'Đang kiểm tra...' : 'Kiểm tra trạng thái TikTok'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {!isPublishComplete && (
               <div className="pt-2 flex justify-end">
@@ -1713,6 +2064,19 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
 
             {isPublishComplete && (
               <div className="pt-3 border-t border-black/[0.06] flex flex-col gap-2">
+                {publishOutcome !== 'success' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPublishingModalOpen(false);
+                      youtubeUploadInputRef.current?.click();
+                    }}
+                    className="btn-secondary w-full text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-zinc-600" />
+                    <span>Chọn File Video MP4/WebM Từ Máy Để Đăng Lại</span>
+                  </button>
+                )}
                 <div className="flex items-center justify-center gap-2 flex-wrap">
                   <button
                     type="button"
@@ -1722,7 +2086,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
                     }}
                     className="btn-secondary text-xs flex items-center gap-1 cursor-pointer"
                   >
-                    <span>Kênh Đã Xuất Bản</span>
+                    <span>Trung Tâm Kênh</span>
                     <ExternalLink className="w-3 h-3 text-zinc-500" />
                   </button>
                   <button

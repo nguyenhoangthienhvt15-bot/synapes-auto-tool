@@ -301,7 +301,12 @@ export function _splitTextSafeForGoogleTts(text = '', maxLen = 175) {
   return chunks;
 }
 
-function _buildEdgeSsmlMessages(reqId, text, voiceName, ratePct, pitchHz) {
+export function _sanitizeEdgeVoiceName(rawVoice, fallbackVoice = 'vi-VN-NamMinhNeural') {
+  const clean = String(rawVoice || '').trim();
+  return /^[A-Za-z0-9_-]{3,80}$/.test(clean) ? clean : fallbackVoice;
+}
+
+export function _buildEdgeSsmlMessages(reqId, text, voiceName, ratePct, pitchHz) {
   const ts = _formatEdgeTimestamp();
   const safeRate = _normalizeEdgeProsodyParam(ratePct, '%', -50, 80);
   const safePitch = _normalizeEdgeProsodyParam(pitchHz, 'Hz', -65, 65);
@@ -321,10 +326,12 @@ function _buildEdgeSsmlMessages(reqId, text, voiceName, ratePct, pitchHz) {
     });
   const naturalText = _normalizeVietnameseProsodyText(text);
   const escapedText = naturalText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const langCode = _resolveTtsLanguageMeta('vi', voiceName).xmlLang;
+  const safeVoiceName = _sanitizeEdgeVoiceName(voiceName, 'vi-VN-NamMinhNeural');
+  const rawLangCode = _resolveTtsLanguageMeta('vi', safeVoiceName).xmlLang;
+  const safeLangCode = /^[A-Za-z0-9-]{2,16}$/.test(String(rawLangCode || '')) ? rawLangCode : 'vi-VN';
   const ssml =
-    `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${langCode}'>` +
-    `<voice name='${voiceName}'>` +
+    `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${safeLangCode}'>` +
+    `<voice name='${safeVoiceName}'>` +
     `<prosody pitch='${safePitch}' rate='${safeRate}' volume='+0%'>${escapedText}</prosody>` +
     `</voice></speak>`;
   const ssmlMsg =
@@ -777,7 +784,7 @@ export async function handleVoiceStudioRoutes(ctx) {
       const postBody = req.method === 'POST' ? ((await readJsonBody(req, 512 * 1024)) || {}) : {};
       const text = String(postBody.text || parsedUrl.searchParams.get('text') || 'Xin chào').trim().slice(0, 5000);
       const lang = String(postBody.lang || parsedUrl.searchParams.get('lang') || 'vi');
-      const reqVoice = String(postBody.voice || parsedUrl.searchParams.get('voice') || '');
+      const reqVoice = _sanitizeEdgeVoiceName(postBody.voice || parsedUrl.searchParams.get('voice') || '', '');
       const preferredEngine = String(postBody.preferredEngine || parsedUrl.searchParams.get('preferredEngine') || '').trim();
       const langMeta = _resolveTtsLanguageMeta(lang, reqVoice);
       const voice = reqVoice || langMeta.defaultVoice;

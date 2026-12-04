@@ -1239,6 +1239,10 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     return () => cancelAnimationFrame(animId);
   }, []);
 
+  const exportMp4ForPublishRef = useRef<
+    ((onProgress?: (pct: number, msg: string) => void) => Promise<Blob | null>) | null
+  >(null);
+
   // Expose deterministic control hook for automated verification & timeline scrubbing
   useEffect(() => {
     (window as unknown as { __SYNAPES_PLAYER?: Record<string, unknown> }).__SYNAPES_PLAYER = {
@@ -1253,6 +1257,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         isMutedRef.current = muted;
         setIsMuted(muted);
       },
+      exportMp4ForPublish: (onProgress?: (pct: number, msg: string) => void) =>
+        exportMp4ForPublishRef.current ? exportMp4ForPublishRef.current(onProgress) : Promise.resolve(null),
       getState: () => {
         const scIdx = getCurrentSceneIndex(currentTimeRef.current);
         const curSc = scenesRef.current?.[scIdx];
@@ -5411,15 +5417,22 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     }
   };
 
-  const handleExportWebCodecsMp4 = async () => {
+  const exportWebCodecsMp4Core = async (options?: {
+    skipDownload?: boolean;
+    forceFullProject?: boolean;
+    showPlayerModal?: boolean;
+    onProgress?: (pct: number, msg: string) => void;
+  }): Promise<Blob | null> => {
     const canvas = canvasRef.current;
-    if (!canvas || isExportingVideo) return;
+    if (!canvas || isExportingVideoRef.current) return null;
     if (!isWebCodecsExportSupported()) {
-      alert('Trình duyệt hiện tại chưa bật WebCodecs VideoEncoder. Vui lòng chọn "Bắt Đầu Xuất Video" (WebM) hoặc dùng Chrome/Edge bản mới.');
-      return;
+      if (!options?.skipDownload) {
+        alert('Trình duyệt hiện tại chưa bật WebCodecs VideoEncoder. Vui lòng chọn "Bắt Đầu Xuất Video" (WebM) hoặc dùng Chrome/Edge bản mới.');
+      }
+      return null;
     }
     const prevSpeed = playbackSpeedRef.current;
-    const prevPlaying = isPlaying;
+    const prevPlaying = isPlayingRef.current;
     let isCancelled = false;
     exportCancelRef.current = () => {
       isCancelled = true;
@@ -5427,16 +5440,20 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     try {
       isExportingVideoRef.current = true;
       setIsExportingVideo(true);
-      setShowExportModal(true);
+      if (options?.showPlayerModal !== false) {
+        setShowExportModal(true);
+      }
       setIsPlaying(false);
       setExportProgress(2);
-      setExportStatusText('Đang trộn Audio Stereo (Giọng đọc + BGM) cho MP4 WebCodecs...');
+      const initMsg = 'Đang trộn Audio Stereo (Giọng đọc + BGM) cho MP4 WebCodecs...';
+      setExportStatusText(initMsg);
+      options?.onProgress?.(2, initMsg);
 
-      const startOffsetSec = exportScope === 'current' ? currentScene.startSec : 0;
-      const exportDurSec =
-        exportScope === 'current'
-          ? Math.max(2, currentScene.endSec - currentScene.startSec)
-          : Math.max(2, totalDuration);
+      const useFull = options?.forceFullProject === true || exportScope !== 'current';
+      const startOffsetSec = useFull ? 0 : currentScene.startSec;
+      const exportDurSec = useFull
+        ? Math.max(2, totalDuration)
+        : Math.max(2, currentScene.endSec - currentScene.startSec);
 
       const mixedAudioBuffer = await buildOfflineExportAudioBuffer(startOffsetSec, exportDurSec);
       if (isCancelled) throw new Error('Đã hủy kết xuất MP4.');
@@ -5505,6 +5522,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           if (!isCancelled) {
             setExportProgress(pct);
             setExportStatusText(msg);
+            options?.onProgress?.(pct, msg);
           }
         },
       });
@@ -5513,7 +5531,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       if (result.blob) {
         const activeUser = getActiveSession();
         if (activeUser?.code && project?.id) {
-          void saveProjectVideoBlobToIdb(activeUser.code, project.id, result.blob);
+          await saveProjectVideoBlobToIdb(activeUser.code, project.id, result.blob).catch(() => {});
         }
         const url = URL.createObjectURL(result.blob);
         (window as unknown as { __SYNAPES_LAST_EXPORT?: Record<string, unknown> }).__SYNAPES_LAST_EXPORT = {
@@ -5526,18 +5544,24 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         };
         onUpdateProject?.({ ...project, videoUrl: url });
 
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = safeFilename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+        if (!options?.skipDownload) {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = safeFilename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        }
       }
       setExportProgress(100);
       setExportStatusText(`Xuất MP4 thành công (${sizeMbText} MB)!`);
-      setTimeout(() => setShowExportModal(false), 300);
+      if (options?.showPlayerModal !== false) {
+        setTimeout(() => setShowExportModal(false), 300);
+      }
+      return result.blob || null;
     } catch (err) {
       setExportStatusText('Lỗi xuất MP4 WebCodecs: ' + String((err as Error)?.message || err));
+      return null;
     } finally {
       playbackSpeedRef.current = prevSpeed;
       isExportingVideoRef.current = false;
@@ -5545,6 +5569,20 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       setIsExportingVideo(false);
       if (prevPlaying) setIsPlaying(true);
     }
+  };
+
+  useEffect(() => {
+    exportMp4ForPublishRef.current = (onProgress?: (pct: number, msg: string) => void) =>
+      exportWebCodecsMp4Core({
+        skipDownload: true,
+        forceFullProject: true,
+        showPlayerModal: false,
+        onProgress,
+      });
+  });
+
+  const handleExportWebCodecsMp4 = async () => {
+    await exportWebCodecsMp4Core({ skipDownload: false, showPlayerModal: true });
   };
 
   const handleToggleFullscreen = () => {

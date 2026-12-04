@@ -99,8 +99,11 @@ export function isPrivateOrReservedIp(ip) {
     if ((words[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
     if ((words[0] & 0xff00) === 0xff00) return true; // Multicast ff00::/8
 
-    // IPv4-mapped ::ffff:a.b.c.d (0:0:0:0:0:ffff:w6:w7) & IPv4-compatible ::a.b.c.d
-    if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && (words[5] === 0xffff || words[5] === 0)) {
+    // IPv4-mapped ::ffff:a.b.c.d (0:0:0:0:0:ffff:w6:w7), IPv4-compatible ::a.b.c.d, & SIIT ::ffff:0:a.b.c.d
+    if (
+      (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && (words[5] === 0xffff || words[5] === 0)) ||
+      (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0xffff && words[5] === 0)
+    ) {
       const embeddedV4 = `${words[6] >> 8}.${words[6] & 0xff}.${words[7] >> 8}.${words[7] & 0xff}`;
       return isPrivateOrReservedIp(embeddedV4);
     }
@@ -148,6 +151,7 @@ export function isSafeExternalUrlSyntax(rawUrl, options = {}) {
     if (hostname.startsWith('[') && hostname.endsWith(']')) {
       hostname = hostname.slice(1, -1);
     }
+    hostname = hostname.replace(/\.+$/, '');
     if (!hostname || BLOCKED_HOST_NAMES.has(hostname)) return false;
     if (
       hostname.endsWith('.internal') ||
@@ -177,6 +181,7 @@ async function resolveAndPinHost(rawUrl, options = {}) {
   if (hostname.startsWith('[') && hostname.endsWith(']')) {
     hostname = hostname.slice(1, -1);
   }
+  hostname = hostname.replace(/\.+$/, '');
 
   if (net.isIP(hostname)) {
     if (isPrivateOrReservedIp(hostname)) {
@@ -235,7 +240,15 @@ function sendPinnedHttpRequest(urlObj, pinnedAddress, family, { method, headers,
 
     let bodyBuf = null;
     if (body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD') {
-      bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+      if (Buffer.isBuffer(body)) {
+        bodyBuf = body;
+      } else if (ArrayBuffer.isView(body)) {
+        bodyBuf = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+      } else if (body instanceof ArrayBuffer) {
+        bodyBuf = Buffer.from(body);
+      } else {
+        bodyBuf = Buffer.from(String(body), 'utf8');
+      }
       if (!reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
         reqHeaders['Content-Length'] = String(bodyBuf.length);
       }

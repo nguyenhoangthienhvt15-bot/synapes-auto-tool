@@ -2895,8 +2895,11 @@ function processWebhookPayload(payload) {
     }
 
     // Luôn ưu tiên lưu chữ ký tay (nếu gói POST mang base64) trước khi lọc requestId trùng từ GET JSONP
+    // Nhưng chỉ cho phép ghi trước khi xác thực nếu là luồng đăng ký mới chưa có chữ ký hoặc có SYNAPES_SYNC_SECRET hợp lệ
+    var preAction = String(payload.action || "").toLowerCase().trim();
+    var isRegistrationFlow = preAction === "register" || (!preAction && payload.email && (payload.fullName || payload.name));
     var sigCandidate = payload.signatureImage || payload.buyerSignature || "";
-    if (payload.email && sigCandidate) {
+    if (payload.email && sigCandidate && (isValidGasSyncSecret(payload) || (isRegistrationFlow && !getBuyerSignature(payload.email)))) {
       saveBuyerSignature(payload.email, sigCandidate);
     }
 
@@ -3066,10 +3069,12 @@ function handleUserRegistrationWebhook(ss, payload) {
   // Tách chữ ký tay nhúng [SIG_DATA:...] từ Form Bridge (nếu có) trước khi ghi cột Ghi chú lên Sheet
   extractEmbeddedSignatureAndCleanNotesGas(payload);
 
-  // Lưu trữ chữ ký tay khách hàng (nếu có) theo địa chỉ email
+  // Lưu trữ chữ ký tay khách hàng (nếu có) theo địa chỉ email — không cho ghi đè chữ ký tài khoản đã duyệt nếu thiếu SYNAPES_SYNC_SECRET
   var sigCandidate = (payload && (payload.signatureImage || payload.buyerSignature)) || "";
   if (payload && payload.email && sigCandidate) {
-    saveBuyerSignature(payload.email, sigCandidate);
+    if (!getBuyerSignature(payload.email) || isValidGasSyncSecret(payload)) {
+      saveBuyerSignature(payload.email, sigCandidate);
+    }
   }
 
   var sheet = getUsersSheet(ss, true);

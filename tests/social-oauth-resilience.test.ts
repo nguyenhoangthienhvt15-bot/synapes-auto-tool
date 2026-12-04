@@ -2,6 +2,20 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+
+const { isolatedDataDir, origDataDir } = vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodeFs = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodeOs = require('node:os') as typeof import('node:os');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodePath = require('node:path') as typeof import('node:path');
+  const prev = process.env.SYNAPES_DATA_DIR;
+  const tmpDir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'synapes-oauth-resilience-'));
+  process.env.SYNAPES_DATA_DIR = tmpDir;
+  return { isolatedDataDir: tmpDir, origDataDir: prev };
+});
+
 import {
   handleStudioApiRequest,
   issueServerAuthToken,
@@ -43,6 +57,9 @@ describe('TikTok & Facebook OAuth Resilience + Anti-Regression Guardrails', () =
       }).catch(() => {});
     }
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (origDataDir === undefined) delete process.env.SYNAPES_DATA_DIR;
+    else process.env.SYNAPES_DATA_DIR = origDataDir;
+    fs.rmSync(isolatedDataDir, { recursive: true, force: true });
   });
 
   it('1. Compact OAuth state stays under 400 chars for TikTok & Facebook and survives stateless sealing', async () => {
@@ -802,5 +819,43 @@ describe('TikTok & Facebook OAuth Resilience + Anti-Regression Guardrails', () =
       if (prevConfigId === undefined) delete process.env.META_LOGIN_CONFIG_ID;
       else process.env.META_LOGIN_CONFIG_ID = prevConfigId;
     }
+  });
+
+  it('9. Concurrent sealOAuthState calls preserve prior pending nonces on disk instead of wiping them', async () => {
+    const startA = await fetch(`http://127.0.0.1:${port}/api/oauth/google/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        platform: 'youtube',
+        userCode,
+        clientId: 'client-a.apps.googleusercontent.com',
+        clientSecret: 'secret-a-123456',
+      }),
+    });
+    const jsonA = await startA.json();
+    expect(startA.status).toBe(200);
+
+    const startB = await fetch(`http://127.0.0.1:${port}/api/oauth/google/start`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({
+        platform: 'youtube',
+        userCode,
+        clientId: 'client-b.apps.googleusercontent.com',
+        clientSecret: 'secret-b-123456',
+      }),
+    });
+    const jsonB = await startB.json();
+    expect(startB.status).toBe(200);
+
+    const pendingFile = path.join(isolatedDataDir, 'oauth_pending_states.json');
+    expect(fs.existsSync(pendingFile)).toBe(true);
+    const pendingMap = JSON.parse(fs.readFileSync(pendingFile, 'utf8')) as Record<string, { exp?: number; data?: string }>;
+    const entries = Object.values(pendingMap);
+    expect(entries.length).toBeGreaterThanOrEqual(2);
+    expect(pendingMap[jsonA.flowId]).toBeTruthy();
+    expect(pendingMap[jsonB.flowId]).toBeTruthy();
+    expect(typeof pendingMap[jsonA.flowId]?.exp).toBe('number');
+    expect(typeof pendingMap[jsonA.flowId]?.data).toBe('string');
   });
 });

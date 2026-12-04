@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { sealClientSecret, unsealClientSecret } from '../src/services/userProfileService';
+import { isValidWebhookUrl } from '../src/services/googleSheetService';
+import { isSafeExternalUrlSyntax, isPrivateOrReservedIp } from '../server/safeHttpClient.mjs';
+import { _buildEdgeSsmlMessages, _sanitizeEdgeVoiceName } from '../server/routes/voiceStudioRoutes.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -357,5 +360,90 @@ describe('Session 2 Comprehensive Security Hardening Suite', () => {
     expect(socialSrc).toContain('exchangeFacebookLongLivedToken');
     expect(socialSrc).toContain('refreshTikTokOAuthAccessToken');
     expect(socialSrc).toContain("status: 'reauth_needed'");
+  });
+
+  it('9. Closes IDOR on /api/registration-signature, SSML injection, trailing-dot/SIIT SSRF, webhook URL bypass & change-password brute-force', async () => {
+    // 1. /api/registration-signature rejects cross-user even when requester lacks registeredGmail
+    _seedTestAuthAccount({
+      code: 'SEC2_NO_MAIL',
+      clientName: 'No Mail User',
+      registeredGmail: '',
+      phone: '0901234567',
+      password: 'NoMailPass!2026',
+      planTier: 'personal',
+    });
+    const noMailToken = issueServerAuthToken('SEC2_NO_MAIL');
+    const idorAttempt = await callApi(
+      port,
+      'GET',
+      '/api/registration-signature?email=sec2a@example.com',
+      undefined,
+      { Authorization: `Bearer ${noMailToken}` }
+    );
+    expect(idorAttempt.status).toBe(403);
+    expect(idorAttempt.json?.code).toBe('FORBIDDEN_CROSS_USER');
+
+    // 2. Trailing-dot localhost and SIIT IPv6 addresses are blocked by SSRF guard
+    expect(isSafeExternalUrlSyntax('https://localhost./secret')).toBe(false);
+    expect(isSafeExternalUrlSyntax('http://metadata.google.internal./computeMetadata')).toBe(false);
+    expect(isPrivateOrReservedIp('::ffff:0:127.0.0.1')).toBe(true);
+    expect(isPrivateOrReservedIp('::ffff:0:169.254.169.254')).toBe(true);
+
+    // 3. Edge TTS SSML sanitizes injected XML/attributes in voiceName
+    const maliciousVoice = "vi-VN-NamMinhNeural'><break/><voice name='evil";
+    expect(_sanitizeEdgeVoiceName(maliciousVoice)).toBe('vi-VN-NamMinhNeural');
+    const { ssmlMsg } = _buildEdgeSsmlMessages('req1', 'Xin chào', maliciousVoice, '+0%', '+0Hz');
+    expect(ssmlMsg).toContain("<voice name='vi-VN-NamMinhNeural'>");
+    expect(ssmlMsg).not.toContain('evil');
+
+    // 4. Google Sheet/Form webhook validator blocks evil-domain substring spoofing
+    expect(isValidWebhookUrl('https://evil.com/?script.google.com/macros/s/AKfycbTest/exec')).toBe(false);
+    expect(isValidWebhookUrl('javascript:docs.google.com/forms/1')).toBe(false);
+    expect(isValidWebhookUrl('http://script.google.com/macros/s/AKfycbTest/exec')).toBe(false);
+    expect(isValidWebhookUrl('https://script.google.com/macros/s/AKfycbValidExec/exec')).toBe(true);
+    expect(isValidWebhookUrl('https://docs.google.com/forms/d/1XzfZQN4hBgTRpwxyk_PTh6H_0IlIQoC3FCEfCZ3xoQ8/formResponse')).toBe(true);
+
+    // 5. /api/auth/change-password throttles repeated invalid currentPassword attempts
+    _seedTestAuthAccount({
+      code: 'SEC2_CP_BRUTE',
+      clientName: 'CP Brute User',
+      registeredGmail: 'cpbrute@example.com',
+      phone: '0909887766',
+      password: 'ValidCurrent!2026',
+      planTier: 'personal',
+    });
+    const prevTrust = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = '1';
+    try {
+      for (let i = 0; i < 10; i++) {
+        const res = await callApi(
+          port,
+          'POST',
+          '/api/auth/change-password',
+          {
+            code: 'SEC2_CP_BRUTE',
+            currentPassword: `WrongCurr_${i}`,
+            newPassword: 'AnotherValid!2026',
+          },
+          { 'X-Forwarded-For': `198.51.100.${120 + i}` }
+        );
+        expect(res.status).toBe(401);
+      }
+      const lockedRes = await callApi(
+        port,
+        'POST',
+        '/api/auth/change-password',
+        {
+          code: 'SEC2_CP_BRUTE',
+          currentPassword: 'ValidCurrent!2026',
+          newPassword: 'AnotherValid!2026',
+        },
+        { 'X-Forwarded-For': '198.51.100.199' }
+      );
+      expect(lockedRes.status).toBe(429);
+    } finally {
+      if (prevTrust === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = prevTrust;
+    }
   });
 });

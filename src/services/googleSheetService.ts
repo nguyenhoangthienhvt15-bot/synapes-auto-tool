@@ -131,10 +131,20 @@ export function isValidWebhookUrl(url: string | null | undefined): boolean {
   for (const brokenId of BROKEN_WEBHOOK_IDS) {
     if (clean.includes(brokenId)) return false;
   }
-  return (
-    clean.includes('docs.google.com/forms/') ||
-    clean.includes('script.google.com/macros/s/')
-  );
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'docs.google.com' && /^\/forms\//i.test(parsed.pathname)) {
+      return true;
+    }
+    if (host === 'script.google.com' && /^\/macros\/s\//i.test(parsed.pathname)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -379,7 +389,7 @@ export async function callAppsScriptWebhook(payload: WebhookPayload): Promise<{
   }
 
   // CƠ CHẾ A: Gửi qua Cầu nối tự động Google Form Bridge (docs.google.com/forms/...)
-  if (webhookUrl.includes('docs.google.com/forms')) {
+  if (new URL(webhookUrl).hostname.toLowerCase() === 'docs.google.com') {
     try {
       const formActionUrl = webhookUrl.split('?')[0].replace(/\/viewform$/, '/formResponse').replace(/\/edit$/, '/formResponse');
       const formParams = new URLSearchParams();
@@ -1020,7 +1030,7 @@ export async function verifyLoginViaAppsScriptWebhook(
   };
 } | null> {
   const webhookUrl = getAppsScriptWebhookUrl();
-  if (!webhookUrl || !webhookUrl.includes('script.google.com/macros/s/')) {
+  if (!isValidWebhookUrl(webhookUrl) || new URL(webhookUrl).hostname.toLowerCase() !== 'script.google.com') {
     return null;
   }
   const codeClean = (code || '').trim().toUpperCase();

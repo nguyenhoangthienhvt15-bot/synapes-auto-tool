@@ -397,7 +397,7 @@ export async function handleAssets3dPluginRoutes(ctx) {
     const updatedManifest = await pollAsset3DJobStatusServer({
       manifest,
       assetsMap: ASSETS_3D_JOBS,
-      dataDir: path.resolve(process.cwd(), 'data'),
+      dataDir,
       resolveAndValidateSafeUrl,
       isSafeExternalUrl,
       apiKeyOverride: String(req.headers['x-byok-3d-key'] || '').trim(),

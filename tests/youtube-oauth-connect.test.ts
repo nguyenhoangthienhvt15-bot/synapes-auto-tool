@@ -1,5 +1,20 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'node:http';
+import fs from 'node:fs';
+
+const { isolatedDataDir, origDataDir } = vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodeFs = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodeOs = require('node:os') as typeof import('node:os');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nodePath = require('node:path') as typeof import('node:path');
+  const prev = process.env.SYNAPES_DATA_DIR;
+  const tmpDir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'synapes-yt-oauth-'));
+  process.env.SYNAPES_DATA_DIR = tmpDir;
+  return { isolatedDataDir: tmpDir, origDataDir: prev };
+});
+
 import {
   handleStudioApiRequest,
   issueServerAuthToken,
@@ -49,6 +64,9 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
       body: JSON.stringify({ userCode: testUserCode, platform: 'youtube' }),
     }).catch(() => {});
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (origDataDir === undefined) delete process.env.SYNAPES_DATA_DIR;
+    else process.env.SYNAPES_DATA_DIR = origDataDir;
+    fs.rmSync(isolatedDataDir, { recursive: true, force: true });
   });
 
   it('1. GET /api/oauth/google/config-status returns honest OAuth setup state & callback Redirect URI', async () => {
@@ -848,6 +866,192 @@ describe('Google OAuth 2.0 PKCE & YouTube Channel Connection Audit Suite', () =>
       expect(switchData.success).toBe(true);
       expect(switchData.channel?.channelId).toBe('pg_byo_2');
       expect(switchData.channel?.channelName).toBe('SYNAPES Smart Page 2');
+    } finally {
+      fetchSpy.mockRestore();
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it('15. YouTube & TikTok publish endpoints detect unverified private lock, strip codec MIME params, and fail honestly when TikTok async status is FAILED', async () => {
+    const dnsMod = await import('node:dns');
+    const lookupSpy = vi
+      .spyOn(dnsMod.default.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as unknown as Awaited<ReturnType<typeof dnsMod.default.promises.lookup>>);
+
+    let capturedYtPutContentType = '';
+    let capturedTtPutContentType = '';
+    let ttStatusToReturn: 'FAILED' | 'SEND_TO_USER_INBOX' = 'FAILED';
+
+    const origFetch = globalThis.fetch.bind(globalThis);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith(`http://127.0.0.1:${port}`)) {
+        return origFetch(input, init);
+      }
+      if (url.includes('oauth2.googleapis.com/tokeninfo')) {
+        return new Response(
+          JSON.stringify({
+            email: 'creator@example.com',
+            scope: 'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload',
+            expires_in: 3500,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('googleapis.com/youtube/v3/channels')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'UC_TEST_PUB_15',
+                snippet: { title: 'Test Creator YT', customUrl: '@testcreatoryt' },
+                statistics: { subscriberCount: '120', videoCount: '3', viewCount: '500' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('upload_id=unit_test_15')) {
+        const hdrs = (init?.headers || {}) as Record<string, string>;
+        capturedYtPutContentType = String(hdrs['Content-Type'] || hdrs['content-type'] || '');
+        return new Response(
+          JSON.stringify({
+            id: 'yt_vid_locked_15',
+            status: { uploadStatus: 'uploaded', privacyStatus: 'private' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('googleapis.com/upload/youtube/v3/videos')) {
+        return new Response('', {
+          status: 200,
+          headers: { location: 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=unit_test_15' },
+        });
+      }
+      if (url.includes('open.tiktokapis.com/v2/user/info')) {
+        return new Response(
+          JSON.stringify({
+            data: { user: { open_id: 'tt_open_15', display_name: 'TikTok Test 15', avatar_url: '' } },
+            error: { code: 'ok', message: '' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open.tiktokapis.com/v2/post/publish/video/init/')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              publish_id: 'tt_pub_15',
+              upload_url: 'https://open-upload.tiktokapis.com/video/?upload_id=tt_up_15',
+            },
+            error: { code: 'ok', message: '' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('open-upload.tiktokapis.com/video/?upload_id=tt_up_15')) {
+        const hdrs = (init?.headers || {}) as Record<string, string>;
+        capturedTtPutContentType = String(hdrs['Content-Type'] || hdrs['content-type'] || '');
+        return new Response('', { status: 201 });
+      }
+      if (url.includes('open.tiktokapis.com/v2/post/publish/status/fetch/')) {
+        return new Response(
+          JSON.stringify({
+            data:
+              ttStatusToReturn === 'FAILED'
+                ? { status: 'FAILED', fail_reason: 'file_format_check_failed' }
+                : { status: 'SEND_TO_USER_INBOX' },
+            error: { code: 'ok', message: '' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const fakeMp4Base64 = Buffer.alloc(2048, 0x41).toString('base64');
+
+      // 1. Connect YouTube & publish with codec-suffixed MIME -> must strip codecs and detect private lock
+      const ytConn = await fetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          platform: 'youtube',
+          oauthToken: 'ya29.a0UnitTestValidYoutubeToken1234567890',
+        }),
+      });
+      expect(ytConn.status).toBe(200);
+
+      const ytPub = await fetch(`http://127.0.0.1:${port}/api/channels/publish-youtube`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          title: 'Test YouTube Locked Private',
+          privacyStatus: 'public',
+          mimeType: 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+          videoBase64: fakeMp4Base64,
+        }),
+      });
+      expect(ytPub.status).toBe(200);
+      const ytPubJson = await ytPub.json();
+      expect(ytPubJson.success).toBe(true);
+      expect(ytPubJson.privacyStatus).toBe('private');
+      expect(ytPubJson.lockedPrivateByUnverifiedApp).toBe(true);
+      expect(ytPubJson.studioUrl).toContain('studio.youtube.com/video/yt_vid_locked_15/edit');
+      expect(ytPubJson.appLocationHint).toContain('YouTube Studio');
+      expect(capturedYtPutContentType).toBe('video/mp4');
+
+      // 2. Connect TikTok & publish when TikTok async status returns FAILED -> must return HTTP 422
+      const ttConn = await fetch(`http://127.0.0.1:${port}/api/channels/connect`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          platform: 'tiktok',
+          oauthToken: 'act.UnitTestValidTikTokToken1234567890abcdef',
+        }),
+      });
+      expect(ttConn.status).toBe(200);
+
+      ttStatusToReturn = 'FAILED';
+      const ttFailRes = await fetch(`http://127.0.0.1:${port}/api/channels/publish-tiktok`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          title: 'Test TikTok Async Fail',
+          mimeType: 'video/mp4; codecs="avc1.42E01E"',
+          videoBase64: fakeMp4Base64,
+        }),
+      });
+      expect(ttFailRes.status).toBe(422);
+      const ttFailJson = await ttFailRes.json();
+      expect(ttFailJson.success).toBe(false);
+      expect(ttFailJson.code).toBe('TIKTOK_PUBLISH_FAILED');
+      expect(ttFailJson.failReason).toBe('file_format_check_failed');
+      expect(capturedTtPutContentType).toBe('video/mp4');
+
+      // 3. TikTok publish when status is SEND_TO_USER_INBOX -> returns 200 with clear appLocationHint
+      ttStatusToReturn = 'SEND_TO_USER_INBOX';
+      const ttOkRes = await fetch(`http://127.0.0.1:${port}/api/channels/publish-tiktok`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          userCode: testUserCode,
+          title: 'Test TikTok Inbox Success',
+          mimeType: 'video/mp4',
+          videoBase64: fakeMp4Base64,
+        }),
+      });
+      expect(ttOkRes.status).toBe(200);
+      const ttOkJson = await ttOkRes.json();
+      expect(ttOkJson.success).toBe(true);
+      expect(ttOkJson.tiktokPublishStatus).toBe('SEND_TO_USER_INBOX');
+      expect(ttOkJson.appLocationHint).toContain('Hộp thư (Inbox)');
     } finally {
       fetchSpy.mockRestore();
       lookupSpy.mockRestore();

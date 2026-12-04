@@ -2186,7 +2186,7 @@ function generateDomainVideoDna(meta) {
           'Hệ lụy lên doanh nghiệp & Thị trường',
           'Tổng kết bài học & Tín hiệu tiếp theo'
         ];
-        const label = tr.label || fallbackLabels[idx] || `Luận điểm ${idx + 1}`;
+        const label = tr.chapterTitle || tr.label || fallbackLabels[idx] || `Luận điểm ${idx + 1}`;
         const visualMap = [
           `Ảnh ghép báo chí (Editorial Collage) tương phản Đen-Trắng-Đỏ giới thiệu nghịch lý "${title}" cùng biểu đồ mũi tên đỏ lao dốc`,
           `Motion graphic biểu đồ số liệu vĩ mô, đối chiếu 2 đường tăng trưởng ngược chiều trên nền lưới tối`,
@@ -2767,8 +2767,20 @@ export async function handleStudioApiRequest(req, res) {
 
       let authorized = verifyServerAuthToken(token, codeClean);
       if (!authorized && body.currentPassword) {
+        const acctLimitKey = `login:acct:${codeClean}`;
+        const existingAcctRec = AUTH_RATE_LIMITS.get(acctLimitKey);
+        if (existingAcctRec && now <= existingAcctRec.resetAt && existingAcctRec.count >= 10) {
+          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ success: false, message: 'Tài khoản tạm thời bị giới hạn do xác thực sai nhiều lần. Vui lòng thử lại sau 5 phút.' }));
+          return true;
+        }
         const verified = await verifyUserCredentialsServerSide(codeClean, String(body.currentPassword));
-        if (verified) authorized = true;
+        if (verified) {
+          AUTH_RATE_LIMITS.delete(acctLimitKey);
+          authorized = true;
+        } else {
+          checkSimpleRateLimit(AUTH_RATE_LIMITS, acctLimitKey, 10, 5 * 60 * 1000, now);
+        }
       }
 
       if (!authorized) {
@@ -2781,27 +2793,15 @@ export async function handleStudioApiRequest(req, res) {
 
       const geoClock = await resolveClientGeoAndTime(req, getTrustedClientIp);
       const todayKey = geoClock.isoDate;
-      const prev = AUTH_DIRECTORY_MAP.get(codeClean);
       const dailyLimit = 3;
-      const prevUsed = prev && prev.dailyChangeDate === todayKey ? Number(prev.dailyChangeCount || 0) : 0;
 
-      if (prevUsed >= dailyLimit) {
-        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(
-          JSON.stringify({
-            success: false,
-            code: 'DAILY_CHANGE_LIMIT_REACHED',
-            dailyLimit,
-            usedToday: prevUsed,
-            remainingChangesToday: 0,
-            message: `Tài khoản ${codeClean} đã đạt giới hạn tối đa ${dailyLimit} lần đổi mật khẩu trong ngày (${todayKey}). Vui lòng thử lại vào ngày mai.`,
-          })
-        );
-        return true;
-      }
-
-      const nextCount = prevUsed + 1;
-      const nextTokenVersion = await withFileLock(AUTH_DIRECTORY_FILE, () => {
+      const lockOutcome = await withFileLock(AUTH_DIRECTORY_FILE, () => {
+        const prev = AUTH_DIRECTORY_MAP.get(codeClean);
+        const prevUsed = prev && prev.dailyChangeDate === todayKey ? Number(prev.dailyChangeCount || 0) : 0;
+        if (prevUsed >= dailyLimit) {
+          return { limitReached: true, usedToday: prevUsed, nextTokenVersion: 0, nextCount: prevUsed, prev };
+        }
+        const nextCount = prevUsed + 1;
         const tv = bumpUserTokenVersion(codeClean);
         AUTH_DIRECTORY_MAP.set(codeClean, {
           code: prev?.code || codeClean,
@@ -2822,8 +2822,25 @@ export async function handleStudioApiRequest(req, res) {
           source: 'webapp_change_password',
         });
         saveAuthDirectoryToDisk();
-        return tv;
+        return { limitReached: false, usedToday: prevUsed, nextTokenVersion: tv, nextCount, prev };
       });
+
+      if (lockOutcome.limitReached) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'DAILY_CHANGE_LIMIT_REACHED',
+            dailyLimit,
+            usedToday: lockOutcome.usedToday,
+            remainingChangesToday: 0,
+            message: `Tài khoản ${codeClean} đã đạt giới hạn tối đa ${dailyLimit} lần đổi mật khẩu trong ngày (${todayKey}). Vui lòng thử lại vào ngày mai.`,
+          })
+        );
+        return true;
+      }
+
+      const { prev, nextCount, nextTokenVersion } = lockOutcome;
 
       // Vô hiệu hóa tức thì mật khẩu mặc định / mật khẩu cũ trong hồ sơ registrations.json (nếu tồn tại)
       const regFilePath = path.join(resolveDataDir(), 'registrations.json');
@@ -3052,8 +3069,12 @@ export async function handleStudioApiRequest(req, res) {
         }
 
         const expectedPhoneHash = computeServerPhoneVerifyHash(emailClean, phoneTail);
+        const legacyPhoneHashV1 = computeLegacyPhoneVerifyHashV1(emailClean, phoneTail);
+        const phoneMatches =
+          constantTimeVerify(expectedPhoneHash, otpRec.phoneVerifyHash) ||
+          constantTimeVerify(legacyPhoneHashV1, otpRec.phoneVerifyHash);
         const providedOtpHmac = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(`${emailClean}::${otpInput}`).digest('hex');
-        if (!constantTimeVerify(expectedPhoneHash, otpRec.phoneVerifyHash) || !constantTimeVerify(providedOtpHmac, otpRec.otpHmac)) {
+        if (!phoneMatches || !constantTimeVerify(providedOtpHmac, otpRec.otpHmac)) {
           otpRec.attempts += 1;
           if (otpRec.attempts >= 5) {
             FORGOT_OTP_STORE.delete(emailClean);
@@ -3088,7 +3109,7 @@ export async function handleStudioApiRequest(req, res) {
             isDefaultPassword: false,
             planTier: prevEntry?.planTier || inferServerPlanTier({ code: codeKey }),
             tokenVersion: nextTv,
-            phoneVerifyHash: otpRec.phoneVerifyHash,
+            phoneVerifyHash: expectedPhoneHash,
             updatedAt: now,
             localChangedAt: now,
             source: 'webapp_forgot_password_otp',
@@ -4641,13 +4662,16 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
           let ytVideoContents = null;
 
           if (videoData) {
+            const rawVideoData = String(videoData);
+            const mimeMatch = rawVideoData.match(/^data:(video\/[A-Za-z0-9.+-]+);base64,/i);
+            const inlineMime = mimeMatch?.[1] || 'video/mp4';
             baseContents = [
               {
                 parts: [
                   {
                     inlineData: {
-                      mimeType: 'video/mp4',
-                      data: String(videoData).replace(/^data:[^;]+;base64,/, ''),
+                      mimeType: inlineMime,
+                      data: rawVideoData.replace(/^data:[^;]+;base64,/, ''),
                     },
                   },
                   { text: promptText },
@@ -4833,7 +4857,7 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
       return true;
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Video deconstruction failed', details: String(err) }));
+      res.end(JSON.stringify({ error: 'Video deconstruction failed', details: safeServerErrorDetail(err) }));
       return true;
     }
   }
@@ -4882,7 +4906,7 @@ sourceUrl, sourceTitle, authorName, embedUrl, thumbnailUrl, durationSec, totalSc
       let llmResult = null;
       if (cleanKey.length > 5) {
         const svmlSummary = dna.hypitSvmlBlueprint
-          ? `Template: ${dna.hypitSvmlBlueprint.templateName || ''}\nSVML Markup:\n${dna.hypitSvmlBlueprint.svmlMarkup || ''}\nPluggable Variables: ${JSON.stringify(dna.hypitSvmlBlueprint.pluggableVariables || [])}`
+          ? `Template: ${dna.hypitSvmlBlueprint.templateName || dna.hypitSvmlBlueprint.templateId || ''}\nSVML Markup:\n${dna.hypitSvmlBlueprint.svmlMarkup || ''}\nPluggable Variables: ${JSON.stringify(dna.hypitSvmlBlueprint.pluggableVariables || dna.hypitSvmlBlueprint.variables || [])}`
           : '';
         const synthPrompt = `Bạn là Biên kịch & Đạo diễn AI chuyên nhân bản cấu trúc video theo chuẩn Hypit SVML (hypit-ai/hypit).
 NHIỆM VỤ: Chuyển thể Blueprint DNA của video gốc sang CHỦ ĐỀ MỚI giữ nguyên cấu trúc lập luận, nhịp độ nói và phong cách trình chiếu.
@@ -5170,7 +5194,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
       return true;
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Clone synthesis failed', details: String(err) }));
+      res.end(JSON.stringify({ error: 'Clone synthesis failed', details: safeServerErrorDetail(err) }));
       return true;
     }
   }
@@ -5355,7 +5379,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
       return true;
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Video stitch dispatch failed', details: String(err) }));
+      res.end(JSON.stringify({ error: 'Video stitch dispatch failed', details: safeServerErrorDetail(err) }));
       return true;
     }
   }
