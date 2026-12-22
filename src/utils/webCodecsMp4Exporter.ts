@@ -42,6 +42,61 @@ export function isWebCodecsExportSupported(): boolean {
   return Boolean(w && typeof w.VideoEncoder !== 'undefined' && typeof w.AudioEncoder !== 'undefined');
 }
 
+export async function isWebCodecsMp4ConfigSupported(): Promise<boolean> {
+  if (!isWebCodecsExportSupported()) return false;
+  try {
+    const VE = (window as unknown as { VideoEncoder?: { isConfigSupported?: (cfg: Record<string, unknown>) => Promise<{ supported?: boolean }> } }).VideoEncoder;
+    if (!VE?.isConfigSupported) return true;
+    const res = await VE.isConfigSupported({
+      codec: 'avc1.42E01E',
+      width: 1280,
+      height: 720,
+      framerate: 24,
+      bitrate: 3_500_000,
+    });
+    return Boolean(res?.supported);
+  } catch {
+    return false;
+  }
+}
+
+export interface BrowserExportCapabilities {
+  webCodecs: boolean;
+  fileSystemAccess: boolean;
+  recommendedMode: 'stream-fs' | 'buffer-blob' | 'unsupported';
+  warningMessage: string;
+}
+
+export function getBrowserExportCapabilities(): BrowserExportCapabilities {
+  const w = typeof window !== 'undefined' ? (window as WebCodecsWindow) : undefined;
+  const webCodecs = Boolean(w && typeof w.VideoEncoder !== 'undefined' && typeof w.AudioEncoder !== 'undefined');
+  const fileSystemAccess = Boolean(w && typeof w.showSaveFilePicker === 'function');
+  if (!webCodecs) {
+    return {
+      webCodecs: false,
+      fileSystemAccess,
+      recommendedMode: 'unsupported',
+      warningMessage:
+        'Trình duyệt hiện tại chưa hỗ trợ WebCodecs API (VideoEncoder/AudioEncoder). Vui lòng dùng Chrome/Edge desktop bản mới để xuất MP4 trực tiếp.',
+    };
+  }
+  if (!fileSystemAccess) {
+    return {
+      webCodecs: true,
+      fileSystemAccess: false,
+      recommendedMode: 'buffer-blob',
+      warningMessage:
+        'Trình duyệt chưa hỗ trợ File System Access API (showSaveFilePicker); hệ thống sẽ tự động chuyển sang chế độ tải Blob MP4 qua bộ nhớ đệm.',
+    };
+  }
+  return {
+    webCodecs: true,
+    fileSystemAccess: true,
+    recommendedMode: 'stream-fs',
+    warningMessage: '',
+  };
+}
+
 /**
  * Hardware-accelerated MP4 H.264/AAC exporter powered by Vanilagy/mediabunny + WebCodecs.
  * Streams directly to disk via File System Access API (`showSaveFilePicker`) when supported
@@ -170,4 +225,130 @@ export async function exportCanvasWithMediabunnyMp4(
     byteLength: streamTargetBytes,
     filename,
   };
+}
+
+export interface StitchClipInput {
+  url: string;
+  durationSec: number;
+}
+
+export interface StitchClipsMp4Options {
+  width?: number;
+  height?: number;
+  fps?: number;
+  crossfadeSec?: number;
+  audioBuffer?: AudioBuffer | null;
+  filename?: string;
+  onProgress?: (percent: number, message: string) => void;
+}
+
+/**
+ * Multi-Clip WebCodecs Master Stitcher:
+ * Nạp lần lượt nhiều video clip (AI scene clips) vẽ vào Canvas 2D kèm crossfade mượt
+ * và đóng gói thành 1 tệp Master MP4 H.264/AAC duy nhất bằng Mediabunny.
+ */
+export async function stitchVideoClipsToMp4(
+  clips: StitchClipInput[],
+  options: StitchClipsMp4Options = {}
+): Promise<WebCodecsExportResult> {
+  if (!Array.isArray(clips) || clips.length === 0) {
+    throw new Error('Danh sách clip cần ghép nối không được để trống.');
+  }
+  if (!isWebCodecsExportSupported() || typeof document === 'undefined') {
+    throw new Error('Trình duyệt hiện tại không hỗ trợ WebCodecs VideoEncoder/AudioEncoder để ghép Master MP4.');
+  }
+
+  const width = Math.max(320, Math.round(options.width || 1280));
+  const height = Math.max(240, Math.round(options.height || 720));
+  const fps = Math.max(15, Math.min(60, Math.round(options.fps || 30)));
+  const crossfadeSec = Math.max(0, Math.min(1.0, options.crossfadeSec ?? 0.35));
+
+  const validClips = clips
+    .map((c) => ({ url: String(c.url || '').trim(), durationSec: Math.max(0.5, Number(c.durationSec) || 3) }))
+    .filter((c) => Boolean(c.url));
+  if (validClips.length === 0) {
+    throw new Error('Không tìm thấy URL clip hợp lệ để ghép Master MP4.');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Không thể khởi tạo Canvas 2D cho trình ghép Master MP4.');
+  }
+
+  const videoEls = await Promise.all(
+    validClips.map(
+      (clip) =>
+        new Promise<HTMLVideoElement>((resolve, reject) => {
+          const v = document.createElement('video');
+          v.crossOrigin = 'anonymous';
+          v.muted = true;
+          v.playsInline = true;
+          v.preload = 'auto';
+          v.onloadeddata = () => resolve(v);
+          v.onerror = () => reject(new Error(`Không thể tải clip video để ghép: ${clip.url}`));
+          v.src = clip.url;
+        })
+    )
+  );
+
+  const timeline: Array<{ idx: number; start: number; end: number }> = [];
+  let cursor = 0;
+  for (let i = 0; i < validClips.length; i += 1) {
+    const start = cursor;
+    const end = start + validClips[i].durationSec;
+    timeline.push({ idx: i, start, end });
+    cursor = end;
+  }
+  const totalDurationSec = cursor;
+
+  const seekVideo = (video: HTMLVideoElement, localSec: number) =>
+    new Promise<void>((resolve) => {
+      const clamped = Math.max(0, Math.min((video.duration || 10) - 0.02, localSec));
+      if (Math.abs(video.currentTime - clamped) < 0.015) {
+        resolve();
+        return;
+      }
+      const onSeeked = () => {
+        video.removeEventListener('seeked', onSeeked);
+        resolve();
+      };
+      video.addEventListener('seeked', onSeeked, { once: true });
+      video.currentTime = clamped;
+    });
+
+  return await exportCanvasWithMediabunnyMp4({
+    canvas,
+    durationSec: totalDurationSec,
+    fps,
+    audioBuffer: options.audioBuffer ?? null,
+    filename: options.filename || 'synapes-stitched-master.mp4',
+    preferFileSystemPicker: false,
+    onProgress: options.onProgress,
+    onRenderFrame: async (_frameIdx, timestampSec) => {
+      const seg =
+        timeline.find((t) => timestampSec >= t.start && timestampSec < t.end) ||
+        timeline[timeline.length - 1];
+      const activeVideo = videoEls[seg.idx];
+      await seekVideo(activeVideo, timestampSec - seg.start);
+
+      ctx.fillStyle = '#09090b';
+      ctx.fillRect(0, 0, width, height);
+      ctx.globalAlpha = 1;
+      ctx.drawImage(activeVideo, 0, 0, width, height);
+
+      const elapsedInSeg = timestampSec - seg.start;
+      if (seg.idx > 0 && crossfadeSec > 0 && elapsedInSeg < crossfadeSec) {
+        const prevSeg = timeline[seg.idx - 1];
+        const prevVideo = videoEls[prevSeg.idx];
+        await seekVideo(prevVideo, prevSeg.end - prevSeg.start - 0.02);
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, 1 - elapsedInSeg / crossfadeSec));
+        ctx.drawImage(prevVideo, 0, 0, width, height);
+        ctx.restore();
+      }
+    },
+  });
 }

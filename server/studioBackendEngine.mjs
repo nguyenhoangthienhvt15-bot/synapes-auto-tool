@@ -31,13 +31,26 @@ import {
   _splitTextSafeForGoogleTts,
   handleVoiceStudioRoutes,
 } from './routes/voiceStudioRoutes.mjs';
-import { handleSocialDriveRoutes } from './routes/socialDriveRoutes.mjs';
+import { handleSocialDriveRoutes, processDueScheduledJobs } from './routes/socialDriveRoutes.mjs';
 import { handleAssets3dPluginRoutes } from './routes/assets3dPluginRoutes.mjs';
 import {
   buildClockFromTimezone,
   resolveClientGeoAndTime,
   handleAnalyticsSystemRoutes,
 } from './routes/analyticsSystemRoutes.mjs';
+import { applyCorsHeaders, getProxyCorsHeaders } from './middleware/cors.mjs';
+import { sanitizePayloadValue } from './middleware/sanitizer.mjs';
+import {
+  SESSION_COOKIE_NAME,
+  constantTimeVerify,
+  hashPasswordScrypt,
+  computeLegacySha256Internal,
+  computeServerPasswordHash,
+  verifyServerPasswordHash,
+  parseCookies,
+  buildSessionCookieHeader,
+} from './middleware/authSession.mjs';
+import { validateTopicResearchPayload } from './middleware/researchValidator.mjs';
 
 // Re-export modularized symbols to preserve 100% backward compatibility
 export {
@@ -49,6 +62,10 @@ export {
   buildLocalEditorialSvg,
   _normalizeVietnameseProsodyText,
   _splitTextSafeForGoogleTts,
+  constantTimeVerify,
+  hashPasswordScrypt,
+  computeServerPasswordHash,
+  verifyServerPasswordHash,
 };
 
 export function resolveDataDir() {
@@ -74,28 +91,6 @@ function readJsonRegistry(filePath, fallback) {
 
 function writeJsonRegistry(filePath, data) {
   writeJsonAtomic(filePath, data);
-}
-
-function sanitizePayloadValue(val, depth = 0) {
-  if (depth > 8) return undefined;
-  if (typeof val === 'string') {
-    const cleaned = val.replace(/<\s*script[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, '');
-    if (/^data:image\/(png|webp|jpeg);base64,/i.test(cleaned)) {
-      return cleaned.slice(0, 16000000);
-    }
-    return cleaned.slice(0, 120000);
-  }
-  if (typeof val === 'number' || typeof val === 'boolean' || val === null) return val;
-  if (Array.isArray(val)) return val.slice(0, 200).map((item) => sanitizePayloadValue(item, depth + 1));
-  if (typeof val === 'object') {
-    const clean = {};
-    for (const [k, v] of Object.entries(val)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      clean[k] = sanitizePayloadValue(v, depth + 1);
-    }
-    return clean;
-  }
-  return undefined;
 }
 // Danh sách đen IP vi phạm bảo mật (Anti-DevTools & Tampering Blacklist)
 export const IP_BLACKLIST = new Map();
@@ -183,13 +178,6 @@ export function recordUnlockFailure(clientIp) {
 
 export function recordUnlockSuccess(clientIp) {
   UNLOCK_RATE_LIMITS.delete(clientIp);
-}
-
-export function constantTimeVerify(provided, expected) {
-  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
-  const bufProvided = crypto.createHash('sha256').update(String(provided)).digest();
-  const bufExpected = crypto.createHash('sha256').update(String(expected)).digest();
-  return crypto.timingSafeEqual(bufProvided, bufExpected);
 }
 
 // ============================================================================
@@ -928,84 +916,6 @@ function inferServerPlanTier(entry) {
   return 'personal';
 }
 
-export function hashPasswordScrypt(plainPassword) {
-  const passNorm = String(plainPassword || '').trim();
-  if (!passNorm) throw new Error('EMPTY_PASSWORD');
-  const saltHex = crypto.randomBytes(16).toString('hex');
-  const derivedHex = crypto.scryptSync(passNorm, Buffer.from(saltHex, 'hex'), 64).toString('hex');
-  return `scrypt$v1$${saltHex}$${derivedHex}`;
-}
-
-function computeLegacySha256Internal(code, plainPassword) {
-  const codeNorm = String(code || '').trim().toUpperCase();
-  const passNorm = String(plainPassword || '').trim();
-  const digest = crypto
-    .createHash('sha256')
-    .update(`SYNAPES_BCRYPT_V2::${codeNorm}::${passNorm}::PRIVATE_KEY_SALT`)
-    .digest('hex')
-    .slice(0, 32)
-    .toUpperCase();
-  return `BCRYPT$${digest}`;
-}
-
-export function computeServerPasswordHash(code, plainPassword) {
-  const passNorm = String(plainPassword || '').trim();
-  if (!passNorm) throw new Error('EMPTY_PASSWORD');
-  if (/^(?:BCRYPT|scrypt)\$/i.test(passNorm)) {
-    throw new Error('PASS_THE_HASH_REJECTED: Cannot supply precomputed password hash as password.');
-  }
-  return hashPasswordScrypt(passNorm);
-}
-
-export function verifyServerPasswordHash(code, plainInput, storedHash, storedHashUpper = null) {
-  const passNorm = String(plainInput || '').trim();
-  const target = String(storedHash || '').trim();
-  if (!passNorm || !target) return { valid: false, needsRehash: false };
-  // Chặn tuyệt đối Pass-the-Hash: từ chối chuỗi có tiền tố hash
-  if (/^(?:BCRYPT|scrypt)\$/i.test(passNorm)) {
-    return { valid: false, needsRehash: false, rejectedHashInput: true };
-  }
-
-  if (target.startsWith('scrypt$v1$')) {
-    const parts = target.split('$');
-    if (parts.length !== 4) return { valid: false, needsRehash: false };
-    const [, , saltHex, expectedHex] = parts;
-    if (!/^[a-f0-9]{32}$/i.test(saltHex) || !/^[a-f0-9]{128}$/i.test(expectedHex)) {
-      return { valid: false, needsRehash: false };
-    }
-    try {
-      const derived = crypto.scryptSync(passNorm, Buffer.from(saltHex, 'hex'), 64);
-      const expectedBuf = Buffer.from(expectedHex, 'hex');
-      if (derived.length === expectedBuf.length && crypto.timingSafeEqual(derived, expectedBuf)) {
-        return { valid: true, needsRehash: false };
-      }
-      if (storedHashUpper && typeof storedHashUpper === 'string' && storedHashUpper.startsWith('scrypt$v1$')) {
-        const upperRes = verifyServerPasswordHash(code, passNorm.toUpperCase(), storedHashUpper, null);
-        if (upperRes.valid) return { valid: true, needsRehash: false };
-      }
-    } catch {
-      return { valid: false, needsRehash: false };
-    }
-    return { valid: false, needsRehash: false };
-  }
-
-  // Hỗ trợ di trú 1 chiều cho bản ghi legacy BCRYPT$ (không chấp nhận BCRYPT$ thô ở đầu vào!)
-  if (/^BCRYPT\$[A-F0-9]{16,64}$/i.test(target)) {
-    const legacyExact = computeLegacySha256Internal(code, passNorm);
-    if (constantTimeVerify(legacyExact, target.toUpperCase())) {
-      return { valid: true, needsRehash: true };
-    }
-    if (storedHashUpper) {
-      const legacyUpper = computeLegacySha256Internal(code, passNorm.toUpperCase());
-      if (constantTimeVerify(legacyUpper, String(storedHashUpper).toUpperCase())) {
-        return { valid: true, needsRehash: true };
-      }
-    }
-  }
-
-  return { valid: false, needsRehash: false };
-}
-
 function computeServerPhoneVerifyHash(email, phoneDigits) {
   const emailNorm = String(email || '').trim().toLowerCase();
   const digits = String(phoneDigits || '').replace(/\D/g, '');
@@ -1093,7 +1003,6 @@ async function pushAuthChangeToAppsScript({ code, email, fullName, passwordHash 
   }
 }
 
-const SESSION_COOKIE_NAME = 'synapes_session';
 const REVOKED_MIN_TOKEN_VERSIONS = new Map();
 
 function getCurrentUserTokenVersion(codeNorm) {
@@ -1116,41 +1025,6 @@ function bumpUserTokenVersion(codeNorm) {
     entry.tokenVersion = nextVer;
   }
   return nextVer;
-}
-
-function parseCookies(cookieHeader) {
-  const out = {};
-  const raw = String(cookieHeader || '');
-  if (!raw) return out;
-  for (const part of raw.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const k = part.slice(0, idx).trim();
-    const v = part.slice(idx + 1).trim();
-    if (!k) continue;
-    try {
-      out[k] = decodeURIComponent(v);
-    } catch {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-function buildSessionCookieHeader(token, req, maxAgeSec = 7 * 24 * 60 * 60) {
-  const safeTok = encodeURIComponent(String(token || '').trim());
-  const isHttpsProto =
-    process.env.NODE_ENV === 'production' ||
-    String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase().includes('https');
-  const attrs = [
-    `${SESSION_COOKIE_NAME}=${safeTok}`,
-    'HttpOnly',
-    'Path=/',
-    'SameSite=Lax',
-    `Max-Age=${Math.max(0, Math.floor(Number(maxAgeSec) || 0))}`,
-  ];
-  if (isHttpsProto) attrs.push('Secure');
-  return attrs.join('; ');
 }
 
 export function issueServerAuthToken(code, explicitTokenVersion) {
@@ -2503,44 +2377,8 @@ export async function handleStudioApiRequest(req, res) {
     return false;
   }
 
-  const defaultAllowedOrigins = [
-    'https://synapes-auto-tool-web-service.onrender.com',
-    ...(process.env.NODE_ENV !== 'production'
-      ? [
-          'http://localhost:5173',
-          'http://localhost:3000',
-          'http://localhost:10000',
-          'http://127.0.0.1:5173',
-          'http://127.0.0.1:3000',
-          'http://127.0.0.1:10000',
-        ]
-      : []),
-  ];
-  const envAllowedOrigins = String(process.env.ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const allowedOriginSet = new Set([...defaultAllowedOrigins, ...envAllowedOrigins]);
-  const origin = String(req.headers.origin || '').trim();
-  const isAllowedOrigin = Boolean(origin && allowedOriginSet.has(origin));
-  if (isAllowedOrigin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Vary', 'Origin');
-  }
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Synapes-Auth-Token, X-Requested-With, X-Synapes-Sync-Secret');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-
-  if (req.method === 'OPTIONS') {
-    if (origin && !isAllowedOrigin) {
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: false, error: 'Origin not allowed by CORS policy.' }));
-      return true;
-    }
-    res.writeHead(204);
-    res.end();
-    return true;
-  }
+  const { handled: corsPreflightHandled, allowedOriginSet } = applyCorsHeaders(req, res);
+  if (corsPreflightHandled) return true;
 
   const ctx = {
     req,
@@ -3465,20 +3303,20 @@ export async function handleStudioApiRequest(req, res) {
         return true;
       });
 
+      const validatedResearch = validateTopicResearchPayload({
+        query: q,
+        englishKeywords: enKw,
+        entities: subQueries,
+        domain,
+        news: verifiedNews,
+        headlines: verifiedNews,
+        wikiSummary: [viWiki.summary, enWiki.summary].filter(Boolean).join('\n'),
+        visuals: verifiedVisuals.slice(0, 18),
+        videos: verifiedVideos.slice(0, 10),
+      });
+
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(
-        JSON.stringify({
-          query: q,
-          englishKeywords: enKw,
-          entities: subQueries,
-          domain,
-          news: verifiedNews,
-          headlines: verifiedNews,
-          wikiSummary: [viWiki.summary, enWiki.summary].filter(Boolean).join('\n'),
-          visuals: verifiedVisuals.slice(0, 18),
-          videos: verifiedVideos.slice(0, 10),
-        })
-      );
+      res.end(JSON.stringify(validatedResearch));
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
@@ -3590,7 +3428,7 @@ export async function handleStudioApiRequest(req, res) {
     const imageProxySecHeaders = {
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
-      'Access-Control-Allow-Origin': '*',
+      ...getProxyCorsHeaders(req, allowedOriginSet),
     };
     try {
       const clientIp = getTrustedClientIp(req);
@@ -3764,8 +3602,8 @@ export async function handleStudioApiRequest(req, res) {
             'Content-Type': ctype,
             'Accept-Ranges': upRes.headers['accept-ranges'] || 'bytes',
             'Cache-Control': 'public, max-age=86400',
-            'Access-Control-Allow-Origin': '*',
-            'Cross-Origin-Resource-Policy': 'cross-origin',
+            ...getProxyCorsHeaders(req, allowedOriginSet),
+            'Cross-Origin-Resource-Policy': 'same-site',
             'X-Video-Proxy': 'live-stream',
           };
           if (upRes.headers['content-length']) outHeaders['Content-Length'] = upRes.headers['content-length'];
@@ -5208,7 +5046,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
       if (!auth) return true;
 
       const body = await readJsonBody(req);
-      const { projectId, clips, audioTrack, totalDurationSec } = body || {};
+      const { projectId, clips, audioTrack, totalDurationSec, aspectRatio } = body || {};
       const safeProjId = String(projectId || `stitch_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '') || `stitch_${Date.now()}`;
 
       const now = new Date().toISOString();
@@ -5260,7 +5098,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
         return true;
       }
 
-      // Nếu FFmpeg đã cài trên máy chủ và các clip trỏ tới tệp đã lưu thuộc đúng chủ sở hữu -> ghép MP4 thật bằng FFmpeg concat demuxer
+      // Nếu FFmpeg đã cài trên máy chủ và các clip trỏ tới tệp đã lưu thuộc đúng chủ sở hữu -> chuẩn hóa khung hình/fps/trim/audio và ghép MP4 hoàn chỉnh
       let renderedVideoUrl = '';
       let renderedJobId = '';
       let videoRendered = false;
@@ -5268,7 +5106,7 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
         try {
           const userDirName = String(auth.userCode || 'PUBLIC').trim().toUpperCase().replace(/[^A-Za-z0-9_-]/g, '_') || 'PUBLIC';
           const userVideosDir = path.join(resolveDataDir(), 'rendered_videos', userDirName);
-          const resolvedClipPaths = [];
+          const resolvedClips = [];
           const renderJobsMap = globalThis.__SYNAPES_RENDER_JOBS;
           for (const clip of clips) {
             const rawSrc = String(clip?.url || clip?.videoUrl || clip?.clipUrl || '').trim();
@@ -5281,65 +5119,228 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
             const absPath = path.resolve(String(rec.savedFilePath));
             const rel = path.relative(userVideosDir, absPath);
             if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(absPath)) {
-              resolvedClipPaths.push(absPath);
+              const trimStart = Math.max(0, Number(clip?.trimStartSec) || 0);
+              const trimEnd = Number(clip?.trimEndSec) > trimStart ? Number(clip.trimEndSec) : 0;
+              const clipDuration = Number(clip?.durationSec) > 0 ? Number(clip.durationSec) : 0;
+              resolvedClips.push({
+                path: absPath,
+                trimStart,
+                trimEnd,
+                durationSec: clipDuration,
+              });
             }
           }
 
-          if (resolvedClipPaths.length > 0) {
+          if (resolvedClips.length > 0) {
             fs.mkdirSync(userVideosDir, { recursive: true });
             const outJobId = `stitch_${safeProjId}_${Date.now()}`;
-            const listPath = path.join(userVideosDir, `${outJobId}_concat.txt`);
             const outMp4Path = path.join(userVideosDir, `${outJobId}.mp4`);
-            const concatBody = resolvedClipPaths
-              .map((p) => `file '${p.replace(/'/g, "'\\''")}'`)
-              .join('\n');
-            fs.writeFileSync(listPath, concatBody, 'utf8');
+            const listPath = path.join(userVideosDir, `${outJobId}_concat.txt`);
+            let tempAudioPath = '';
+
             try {
-              const ffRun = spawnSync(
-                'ffmpeg',
-                [
-                  '-y',
-                  '-f',
-                  'concat',
-                  '-safe',
-                  '0',
-                  '-i',
-                  listPath,
-                  '-c:v',
-                  'libx264',
-                  '-preset',
-                  'veryfast',
-                  '-pix_fmt',
-                  'yuv420p',
-                  '-c:a',
-                  'aac',
-                  '-movflags',
-                  '+faststart',
-                  outMp4Path,
-                ],
-                { encoding: 'utf8', timeout: 120000 }
+              const isPortrait = String(aspectRatio || '').trim() === '9:16' || Boolean(body?.portrait);
+              const targetW = isPortrait ? 720 : 1280;
+              const targetH = isPortrait ? 1280 : 720;
+
+              // Resolve optional external audioTrack (data:audio/*;base64,... or owned savedJobId)
+              const rawAudioSrc =
+                typeof audioTrack === 'string'
+                  ? audioTrack
+                  : String(audioTrack?.dataUrl || audioTrack?.url || '').trim();
+              if (rawAudioSrc) {
+                const audB64 = /^data:audio\/(mpeg|mp3|wav|ogg|aac|mp4|webm)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawAudioSrc);
+                if (audB64) {
+                  const audBuf = Buffer.from(audB64[2].replace(/\s+/g, ''), 'base64');
+                  if (audBuf.length > 128 && audBuf.length <= 24 * 1024 * 1024) {
+                    const extHint = audB64[1].includes('wav') ? '.wav' : '.mp3';
+                    tempAudioPath = path.join(userVideosDir, `${outJobId}_bgm${extHint}`);
+                    fs.writeFileSync(tempAudioPath, audBuf);
+                  }
+                } else {
+                  const mAud = /\/api\/render-jobs\/saved\?jobId=([^&]+)/i.exec(rawAudioSrc);
+                  if (mAud && renderJobsMap instanceof Map) {
+                    const audRec = renderJobsMap.get(decodeURIComponent(mAud[1]).trim());
+                    if (
+                      audRec?.savedFilePath &&
+                      String(audRec.ownerUserCode || '').trim().toUpperCase() === auth.userCode.toUpperCase() &&
+                      fs.existsSync(String(audRec.savedFilePath))
+                    ) {
+                      tempAudioPath = String(audRec.savedFilePath);
+                    }
+                  }
+                }
+              }
+
+              // Probe each clip for audio stream presence & exact duration so filter_complex concat never fails on silent clips
+              const clipStreams = resolvedClips.map((c) => {
+                let hasAudio = false;
+                let probedDur = c.durationSec || 4;
+                try {
+                  const probeAud = spawnSync(
+                    'ffprobe',
+                    ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', c.path],
+                    { encoding: 'utf8', timeout: 3000 }
+                  );
+                  hasAudio = probeAud.status === 0 && Boolean(String(probeAud.stdout || '').trim());
+                  const probeDur = spawnSync(
+                    'ffprobe',
+                    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', c.path],
+                    { encoding: 'utf8', timeout: 3000 }
+                  );
+                  const d = Number.parseFloat(String(probeDur.stdout || '').trim());
+                  if (Number.isFinite(d) && d > 0.1) probedDur = d;
+                } catch {
+                  // fallback defaults
+                }
+                const effDur =
+                  c.trimEnd > c.trimStart ? c.trimEnd - c.trimStart : Math.max(0.5, probedDur - c.trimStart);
+                return { ...c, hasAudio, effDur };
+              });
+
+              const ffArgs = ['-y'];
+              for (const c of clipStreams) {
+                if (c.trimStart > 0) ffArgs.push('-ss', String(c.trimStart));
+                if (c.trimEnd > c.trimStart) ffArgs.push('-to', String(c.trimEnd));
+                ffArgs.push('-i', c.path);
+              }
+              const extraAudioIdx = tempAudioPath && fs.existsSync(tempAudioPath) ? clipStreams.length : -1;
+              if (extraAudioIdx >= 0) {
+                ffArgs.push('-i', tempAudioPath);
+              }
+
+              const filterSteps = [];
+              const concatRefs = [];
+              clipStreams.forEach((c, idx) => {
+                filterSteps.push(
+                  `[${idx}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v${idx}]`
+                );
+                if (c.hasAudio) {
+                  filterSteps.push(
+                    `[${idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a${idx}]`
+                  );
+                } else {
+                  filterSteps.push(
+                    `anullsrc=channel_layout=stereo:sample_rate=44100:d=${c.effDur.toFixed(3)}[a${idx}]`
+                  );
+                }
+                concatRefs.push(`[v${idx}][a${idx}]`);
+              });
+
+              filterSteps.push(`${concatRefs.join('')}concat=n=${clipStreams.length}:v=1:a=1[vcat][acat]`);
+              let audioMapLabel = '[acat]';
+              if (extraAudioIdx >= 0) {
+                filterSteps.push(
+                  `[${extraAudioIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo[aext];[acat][aext]amix=inputs=2:duration=first:dropout_transition=2[amixed]`
+                );
+                audioMapLabel = '[amixed]';
+              }
+
+              ffArgs.push(
+                '-filter_complex',
+                filterSteps.join(';'),
+                '-map',
+                '[vcat]',
+                '-map',
+                audioMapLabel,
+                '-c:v',
+                'libx264',
+                '-preset',
+                'veryfast',
+                '-pix_fmt',
+                'yuv420p',
+                '-c:a',
+                'aac',
+                '-b:a',
+                '160k',
+                '-movflags',
+                '+faststart',
+                outMp4Path
               );
+
+              let ffRun = spawnSync('ffmpeg', ffArgs, { encoding: 'utf8', timeout: 120000 });
+              if (ffRun.status !== 0 || !fs.existsSync(outMp4Path) || fs.statSync(outMp4Path).size <= 256) {
+                // Fallback to concat demuxer if complex filter fails on exotic codecs
+                const concatBody = resolvedClips
+                  .map((c) => `file '${c.path.replace(/'/g, "'\\''")}'`)
+                  .join('\n');
+                fs.writeFileSync(listPath, concatBody, 'utf8');
+                ffRun = spawnSync(
+                  'ffmpeg',
+                  [
+                    '-y',
+                    '-f',
+                    'concat',
+                    '-safe',
+                    '0',
+                    '-i',
+                    listPath,
+                    '-c:v',
+                    'libx264',
+                    '-preset',
+                    'veryfast',
+                    '-pix_fmt',
+                    'yuv420p',
+                    '-c:a',
+                    'aac',
+                    '-movflags',
+                    '+faststart',
+                    outMp4Path,
+                  ],
+                  { encoding: 'utf8', timeout: 120000 }
+                );
+              }
+
               if (ffRun.status === 0 && fs.existsSync(outMp4Path) && fs.statSync(outMp4Path).size > 256) {
                 videoRendered = true;
                 renderedJobId = outJobId;
                 renderedVideoUrl = `/api/render-jobs/saved?jobId=${encodeURIComponent(outJobId)}`;
+                const stitchRecord = {
+                  jobId: outJobId,
+                  ownerUserCode: auth.userCode,
+                  status: 'completed',
+                  provider: 'ffmpeg-headless-stitch',
+                  savedFilePath: outMp4Path,
+                  savedContentType: 'video/mp4',
+                  savedBytes: fs.statSync(outMp4Path).size,
+                  videoUrl: renderedVideoUrl,
+                  createdAt: now,
+                  updatedAt: now,
+                };
                 if (renderJobsMap instanceof Map) {
-                  renderJobsMap.set(outJobId, {
-                    jobId: outJobId,
-                    ownerUserCode: auth.userCode,
-                    status: 'completed',
-                    provider: 'ffmpeg-headless-stitch',
-                    savedFilePath: outMp4Path,
-                    savedContentType: 'video/mp4',
-                    savedBytes: fs.statSync(outMp4Path).size,
-                    videoUrl: renderedVideoUrl,
-                    createdAt: now,
-                    updatedAt: now,
-                  });
+                  renderJobsMap.set(outJobId, stitchRecord);
                 }
+                const renderJobsFile = path.join(resolveDataDir(), 'render_jobs.json');
+                await withFileLock(renderJobsFile, () => {
+                  let existingList = [];
+                  if (fs.existsSync(renderJobsFile)) {
+                    try {
+                      const parsed = JSON.parse(fs.readFileSync(renderJobsFile, 'utf8'));
+                      if (Array.isArray(parsed)) existingList = parsed;
+                    } catch {
+                      existingList = [];
+                    }
+                  }
+                  const sanitized = existingList
+                    .filter((r) => r && typeof r === 'object' && r.jobId !== outJobId)
+                    .concat(stitchRecord)
+                    .slice(-300)
+                    .map((r) => {
+                      const { _internalAuth: _ia, apiKey: _ak, workerToken: _wt, ...safeRec } = r;
+                      return safeRec;
+                    });
+                  writeJsonAtomic(renderJobsFile, sanitized);
+                });
               }
             } finally {
               if (fs.existsSync(listPath)) fs.rmSync(listPath, { force: true });
+              if (
+                tempAudioPath &&
+                tempAudioPath.includes(`${outJobId}_bgm`) &&
+                fs.existsSync(tempAudioPath)
+              ) {
+                fs.rmSync(tempAudioPath, { force: true });
+              }
             }
           }
         } catch {
@@ -5399,11 +5400,26 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT JSON HỢP LỆ:
     if (await handleSocialDriveRoutes(ctx)) return true;
   }
 
-  if (cleanUrl === '/api/render-jobs/submit' || cleanUrl === '/api/ai/discover-models' || cleanUrl.startsWith('/api/render-jobs/') || cleanUrl.startsWith('/api/video-ai/') || cleanUrl.startsWith('/api/assets-3d/') || cleanUrl.startsWith('/api/plugin/')) {
+  if (cleanUrl === '/api/render-jobs/submit' || cleanUrl === '/api/ai/discover-models' || cleanUrl.startsWith('/api/render-jobs/') || cleanUrl.startsWith('/api/video-ai/') || cleanUrl.startsWith('/api/image-keyframe/') || cleanUrl.startsWith('/api/assets-3d/') || cleanUrl.startsWith('/api/plugin/')) {
     if (await handleAssets3dPluginRoutes(ctx)) return true;
   }
 
   if (await handleAnalyticsSystemRoutes(ctx)) return true;
 
   return false;
+}
+
+export async function runDueScheduledPublishes() {
+  return processDueScheduledJobs({
+    dataDir: resolveDataDir(),
+    CHANNELS_REGISTRY_FILE,
+    DRIVE_REGISTRY_FILE,
+    readJsonRegistry,
+    writeJsonRegistry,
+    withFileLock,
+    encryptSecretAes256Gcm,
+    decryptSecretAes256Gcm,
+    resolveAndValidateSafeUrl,
+    safeOutboundFetch,
+  });
 }

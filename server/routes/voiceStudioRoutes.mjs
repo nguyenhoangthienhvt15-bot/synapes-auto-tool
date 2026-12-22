@@ -381,7 +381,7 @@ async function _synthesizeEdgeNeuralNativeWsAttempt(text, voiceName, ratePct, pi
     const timeout = setTimeout(() => {
       try { ws.close(); } catch { /* ignore */ }
       finish(new Error('Edge TTS native WS timeout before turn.end'));
-    }, 14000);
+    }, 4500);
 
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
@@ -468,7 +468,7 @@ async function _synthesizeEdgeNeuralRawHttpAttempt(text, voiceName, ratePct, pit
     const timeout = setTimeout(() => {
       try { req.destroy(); } catch { /* ignore */ }
       finish(new Error('Edge TTS v2 timeout before turn.end'));
-    }, 14500);
+    }, 4500);
 
     req.on('error', (err) => finish(err));
     req.on('response', (res) => {
@@ -546,34 +546,36 @@ async function _synthesizeEdgeNeuralRawHttpAttempt(text, voiceName, ratePct, pit
   });
 }
 
-async function synthesizeEdgeNeuralTts(text, voiceName, ratePct = '+0%', pitchHz = '+0Hz') {
-  const attempts = [
-    { rate: ratePct, pitch: pitchHz, mode: 'raw', family: 6 },
-    { rate: ratePct, pitch: pitchHz, mode: 'raw', family: 6 },
-    { rate: ratePct, pitch: pitchHz, mode: 'native', family: 0 },
-    { rate: '+0%', pitch: '+0Hz', mode: 'raw', family: 4 },
-  ];
-  let lastErr = null;
-  let ipv6Unsupported = false;
-  for (let i = 0; i < attempts.length; i++) {
-    const cfg = attempts[i];
-    if (cfg.family === 6 && ipv6Unsupported) continue;
-    try {
-      const buf =
-        cfg.mode === 'native'
-          ? await _synthesizeEdgeNeuralNativeWsAttempt(text, voiceName, cfg.rate, cfg.pitch)
-          : await _synthesizeEdgeNeuralRawHttpAttempt(text, voiceName, cfg.rate, cfg.pitch, cfg.family);
-      if (buf && buf.length > 100) return buf;
-    } catch (err) {
-      lastErr = err;
-      const code = String(err?.code || '');
-      if (cfg.family === 6 && (code === 'ENETUNREACH' || code === 'EAFNOSUPPORT' || code === 'EHOSTUNREACH')) {
-        ipv6Unsupported = true;
-      }
-      await new Promise((r) => setTimeout(r, 90));
-    }
+async function _runValidEdgeAttempt(fn) {
+  const buf = await fn();
+  if (!buf || buf.length <= 100) {
+    throw new Error('Empty Edge TTS audio buffer');
   }
-  throw lastErr || new Error('Edge Neural TTS v2 failed after retries');
+  return buf;
+}
+
+async function synthesizeEdgeNeuralTts(text, voiceName, ratePct = '+0%', pitchHz = '+0Hz') {
+  try {
+    return await Promise.any([
+      _runValidEdgeAttempt(() => _synthesizeEdgeNeuralRawHttpAttempt(text, voiceName, ratePct, pitchHz, 4)),
+      _runValidEdgeAttempt(() => _synthesizeEdgeNeuralNativeWsAttempt(text, voiceName, ratePct, pitchHz)),
+    ]);
+  } catch (primaryErr) {
+    if (ratePct !== '+0%' || pitchHz !== '+0Hz') {
+      try {
+        return await _runValidEdgeAttempt(() =>
+          _synthesizeEdgeNeuralRawHttpAttempt(text, voiceName, '+0%', '+0Hz', 4)
+        );
+      } catch {
+        // fall through to throw primary failure
+      }
+    }
+    const aggMsg =
+      primaryErr instanceof AggregateError && primaryErr.errors?.length
+        ? primaryErr.errors.map((e) => e?.message || String(e)).join('; ')
+        : String(primaryErr?.message || primaryErr);
+    throw new Error(`Edge Neural TTS v2 failed: ${aggMsg}`, { cause: primaryErr });
+  }
 }
 
 function _fetchGoogleTtsSingleChunk(chunkText, tl) {
@@ -582,7 +584,7 @@ function _fetchGoogleTtsSingleChunk(chunkText, tl) {
     const req = https.get(
       url,
       {
-        timeout: 12000,
+        timeout: 6000,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -834,14 +836,25 @@ export async function handleVoiceStudioRoutes(ctx) {
       }
 
       if (!mp3Buffer && preferredEngine !== 'google-neural-dsp') {
-        const edgeRetryDelays = [0, 250, 600];
-        for (const delayMs of edgeRetryDelays) {
-          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        const edgeStartMs = Date.now();
+        try {
+          mp3Buffer = await synthesizeEdgeNeuralTts(text, voice, ratePct, pitchHz);
+          if (mp3Buffer && mp3Buffer.length > 256) {
+            engineUsed = 'edge-neural';
+          } else {
+            mp3Buffer = null;
+          }
+        } catch {
+          mp3Buffer = null;
+        }
+        if (!mp3Buffer && Date.now() - edgeStartMs < 2500) {
+          await new Promise((r) => setTimeout(r, 150));
           try {
             mp3Buffer = await synthesizeEdgeNeuralTts(text, voice, ratePct, pitchHz);
             if (mp3Buffer && mp3Buffer.length > 256) {
               engineUsed = 'edge-neural';
-              break;
+            } else {
+              mp3Buffer = null;
             }
           } catch {
             mp3Buffer = null;

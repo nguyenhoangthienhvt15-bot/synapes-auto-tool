@@ -124,14 +124,26 @@ function buildStoryArchitectPlan(
   route: SemanticPipelineRoute,
   targetDurationSec: number
 ): AgentStoryArcScene[] {
-  const count = targetDurationSec >= 90 ? 5 : 4;
-  const perScene = Math.max(4, Math.round(targetDurationSec / count));
+  const safeTotal = Math.max(3, Math.round(targetDurationSec || 10));
+  const count = safeTotal >= 90 ? 5 : safeTotal <= 15 ? 3 : 4;
   const cleanTopic = topic.trim() || 'Chủ đề video';
 
   const roles: AgentStoryArcScene['beatRole'][] =
     count === 5
       ? ['Hook', 'Setup', 'Escalation', 'Climax', 'Resolution']
-      : ['Hook', 'Setup', 'Escalation', 'Resolution'];
+      : count === 3
+        ? ['Hook', 'Escalation', 'Resolution']
+        : ['Hook', 'Setup', 'Escalation', 'Resolution'];
+
+  // Phân bổ thời lượng từng cảnh để tổng khớp chính xác targetDurationSec (ví dụ 10s -> [3, 4, 3])
+  const baseDur = Math.max(1, Math.floor(safeTotal / count));
+  const remainder = Math.max(0, safeTotal - baseDur * count);
+  const durations = roles.map((_, idx) => {
+    const midIdx = Math.floor(count / 2);
+    if (remainder === 0) return baseDur;
+    if (remainder === 1) return idx === midIdx ? baseDur + 1 : baseDur;
+    return idx < remainder ? baseDur + 1 : baseDur;
+  });
 
   return roles.map((role, idx) => {
     const tone =
@@ -153,7 +165,7 @@ function buildStoryArchitectPlan(
       beatRole: role,
       narrationDraft,
       emotionalTone: tone,
-      durationSec: perScene,
+      durationSec: durations[idx],
     };
   });
 }

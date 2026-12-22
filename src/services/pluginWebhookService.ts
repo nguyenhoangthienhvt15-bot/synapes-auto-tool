@@ -67,7 +67,7 @@ function resolveChannelsFromPlatform(
     case 'threads-video-9-16':
       return ['threads'];
     default:
-      return aspectRatio === '16:9' ? ['youtube'] : ['tiktok', 'facebook', 'instagram'];
+      return aspectRatio === '16:9' ? ['youtube'] : ['tiktok', 'facebook', 'youtube'];
   }
 }
 

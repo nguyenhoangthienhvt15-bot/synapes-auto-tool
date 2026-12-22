@@ -7,6 +7,8 @@ import {
 } from '../types';
 import { getAuthHeaders } from './userProfileService';
 import { HYBRID_WEB_AI_TOOLS, HybridWebAiTool } from './aiModelDiscoveryService';
+import { buildSceneMultiCharacterAnchor } from './imageKeyframeService';
+import { compileMultiAi3dSceneSpec } from './multiAi3dPromptOptimizer';
 
 export interface SceneVideoJobResponse {
   success?: boolean;
@@ -66,11 +68,129 @@ function resolveRemoteKeyframeInput(scene: StoryboardScene): string {
   return '';
 }
 
+export interface ConsistentI2VSpec {
+  enrichedPrompt: string;
+  effectiveImageUrl: string;
+  referenceImageUrls: string[];
+  endFrameImageUrl: string;
+  consistencyLocked: boolean;
+}
+
+/**
+ * Chuẩn hóa prompt & ảnh khóa đa nhân vật xuyên cảnh (Multi-Reference + Start-End Frame -> I2V).
+ * Đảm bảo toàn bộ dàn nhân vật giữ nguyên khuôn mặt, màu sắc, tỷ lệ và nối mượt giữa các shot.
+ */
+export function buildConsistentCharacterI2VPrompt(params: {
+  scenePrompt: string;
+  characterAnchorPrompt?: string;
+  characterAnchors?: string[];
+  fixedSeed?: number;
+  referenceImageUrl?: string;
+  referenceImageUrls?: string[];
+  endFrameImageUrl?: string;
+  pantomimeMode?: boolean;
+}): ConsistentI2VSpec {
+  const cleanScene = String(params.scenePrompt || '').trim();
+  const anchor = String(params.characterAnchorPrompt || '').trim();
+  const multiAnchors = Array.isArray(params.characterAnchors)
+    ? params.characterAnchors.map((a) => String(a || '').trim()).filter(Boolean).slice(0, 4)
+    : [];
+  const refImg = String(params.referenceImageUrl || '').trim();
+  const refList = Array.isArray(params.referenceImageUrls)
+    ? params.referenceImageUrls
+        .map((u) => String(u || '').trim())
+        .filter((u) => /^(?:data:image\/|https:\/\/)/.test(u))
+        .slice(0, 4)
+    : [];
+  const endImg = String(params.endFrameImageUrl || '').trim();
+  const seedPart = Number.isFinite(params.fixedSeed) && Number(params.fixedSeed) > 0
+    ? `seed:${Math.round(Number(params.fixedSeed))}`
+    : '';
+
+  const consistencyTags = [
+    anchor ? `character anchor: ${anchor}` : '',
+    multiAnchors.length > 0 ? `multi-character lock: ${multiAnchors.join(' | ')}` : '',
+    seedPart,
+    params.pantomimeMode
+      ? 'non-verbal expressive cartoon pantomime acting, zero spoken dialogue, crisp squash and stretch physics, natural motion blur'
+      : '',
+    anchor || refImg || refList.length > 0
+      ? 'strict character consistency, same face, same outfit, same color palette across shots'
+      : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  return {
+    enrichedPrompt: consistencyTags ? `${cleanScene}. ${consistencyTags}`.trim() : cleanScene,
+    effectiveImageUrl: refImg || refList[0] || '',
+    referenceImageUrls: refList,
+    endFrameImageUrl: /^(?:data:image\/|https:\/\/)/.test(endImg) ? endImg : '',
+    consistencyLocked: Boolean(refImg || refList.length > 0 || anchor || multiAnchors.length > 0),
+  };
+}
+
 function buildApiMotionPrompt(scene: StoryboardScene, project: Project): string {
   const basePrompt = String(scene.visualPrompt || scene.headline || project.title || '').trim();
   const cameraHint = scene.cameraMotion ? `, camera ${scene.cameraMotion}` : ', smooth cinematic camera motion';
-  const actionCue = scene.voiceover ? `, action context: ${scene.voiceover.slice(0, 140)}` : '';
+  const actionCue =
+    !project.pantomimeMode && scene.voiceover ? `, action context: ${scene.voiceover.slice(0, 140)}` : '';
   return `${basePrompt}${cameraHint}, lively character animation, natural facial expression${actionCue}`.trim();
+}
+
+export async function extractLastFrameFromVideoUrl(videoUrl: string): Promise<string> {
+  const cleanUrl = String(videoUrl || '').trim();
+  if (!cleanUrl || typeof document === 'undefined') return '';
+  return new Promise((resolve) => {
+    const vid = document.createElement('video');
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.crossOrigin = 'anonymous';
+    vid.preload = 'auto';
+    let settled = false;
+    const finish = (val: string) => {
+      if (settled) return;
+      settled = true;
+      vid.onloadedmetadata = null;
+      vid.onseeked = null;
+      vid.onerror = null;
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(''), 4000);
+    vid.onloadedmetadata = () => {
+      try {
+        const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 1;
+        vid.currentTime = Math.max(0, dur - 0.08);
+      } catch {
+        clearTimeout(timer);
+        finish('');
+      }
+    };
+    vid.onseeked = () => {
+      clearTimeout(timer);
+      try {
+        const w = vid.videoWidth || 640;
+        const h = vid.videoHeight || 360;
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish('');
+          return;
+        }
+        ctx.drawImage(vid, 0, 0, w, h);
+        finish(canvas.toDataURL('image/jpeg', 0.88));
+      } catch {
+        finish('');
+      }
+    };
+    vid.onerror = () => {
+      clearTimeout(timer);
+      finish('');
+    };
+    vid.src = cleanUrl;
+  });
 }
 
 export async function submitSceneVideoJob(options: {
@@ -78,16 +198,59 @@ export async function submitSceneVideoJob(options: {
   project: Project;
   videoAiEngine: VideoAiEngineConfig;
   aspectRatio?: AspectRatio;
+  seed?: number;
+  takeIndex?: number;
+  workerToken?: string;
+  pollUrl?: string;
+  pollMethod?: 'GET' | 'POST';
+  authHeaderName?: string;
   signal?: AbortSignal;
 }): Promise<SceneVideoJobResponse> {
-  const { scene, project, videoAiEngine, aspectRatio, signal } = options;
+  const { scene, project, videoAiEngine, aspectRatio, seed, takeIndex, signal } = options;
   const provider: VideoAiEngineProvider = videoAiEngine?.provider || 'zhipu-cogvideox';
   const durationSec = Math.min(
     10,
-    Math.max(5, Math.round((scene.endSec || 5) - (scene.startSec || 0)) || videoAiEngine.durationSec || 5)
+    Math.max(2, Math.round((scene.endSec || 4) - (scene.startSec || 0)) || videoAiEngine.durationSec || 4)
   );
-  const prompt = buildApiMotionPrompt(scene, project);
-  const imageUrl = resolveRemoteKeyframeInput(scene);
+  const rawPrompt = buildApiMotionPrompt(scene, project);
+  const sceneImage = resolveRemoteKeyframeInput(scene);
+  const { characterAnchors, referenceImageUrls } = buildSceneMultiCharacterAnchor(scene, project);
+  const projectRefFallback =
+    project.attachedImages?.[0]?.dataUrl ||
+    (typeof project.thumbnailUrl === 'string' && /^(?:data:image\/|https:\/\/)/.test(project.thumbnailUrl)
+      ? project.thumbnailUrl
+      : '');
+  const sceneIdxInProject = Math.max(
+    0,
+    (project.storyboard || []).findIndex((s) => s.id === scene.id)
+  );
+  const prevScene = sceneIdxInProject > 0 ? project.storyboard[sceneIdxInProject - 1] : undefined;
+  const multiAiSpec = compileMultiAi3dSceneSpec({
+    scene,
+    project,
+    provider,
+    detailTier: project.multiAi3dDetailTier || scene.multiAi3dSpec?.detailTier,
+    prevScene,
+  });
+  const effectiveSeed =
+    Number.isFinite(Number(seed)) && Number(seed) > 0
+      ? Math.round(Number(seed))
+      : multiAiSpec.continuitySeed;
+  const i2vSpec = buildConsistentCharacterI2VPrompt({
+    scenePrompt: multiAiSpec.compiledPrompt || rawPrompt,
+    characterAnchorPrompt: project.metadata?.description,
+    characterAnchors,
+    fixedSeed: effectiveSeed,
+    referenceImageUrl: sceneImage || referenceImageUrls[0] || projectRefFallback,
+    referenceImageUrls,
+    endFrameImageUrl: scene.endFrameImageUrl,
+    pantomimeMode: Boolean(project.pantomimeMode),
+  });
+
+  const continuityBible = project.continuityBible;
+  const continuityLinkId = continuityBible
+    ? `${continuityBible.seriesId}_ep${continuityBible.episodeIndex}_sc${scene.sceneNumber || scene.id}`
+    : undefined;
 
   const response = await fetch('/api/render-jobs/submit', {
     method: 'POST',
@@ -99,13 +262,30 @@ export async function submitSceneVideoJob(options: {
     body: JSON.stringify({
       provider,
       modelId: videoAiEngine.modelId,
-      prompt,
-      imageUrl: imageUrl || undefined,
+      prompt: i2vSpec.enrichedPrompt,
+      negativePrompt: scene.negativePrompt || multiAiSpec.negativePrompt,
+      imageUrl: i2vSpec.effectiveImageUrl || undefined,
+      referenceImageUrls: i2vSpec.referenceImageUrls.length > 0 ? i2vSpec.referenceImageUrls : undefined,
+      endFrameImageUrl: i2vSpec.endFrameImageUrl || undefined,
+      generateAudio: Boolean(scene.generateNativeAudio ?? videoAiEngine.generateAudio),
+      seed: effectiveSeed,
+      takeIndex,
       aspectRatio: aspectRatio || project.aspectRatio || '16:9',
       durationSec,
+      continuityLinkId,
+      seriesId: continuityBible?.seriesId,
+      episodeIndex: continuityBible?.episodeIndex,
+      sealedDurationSec: project.sealedDurationSec,
+      multiAi3dDetailTier: multiAiSpec.detailTier,
       apiKey: videoAiEngine.apiKey || '',
       workerUrl: videoAiEngine.workerUrl || '',
+      workerToken:
+        options.workerToken ||
+        String((videoAiEngine as unknown as Record<string, unknown>)?.workerToken || ''),
       endpointUrl: videoAiEngine.endpointUrl || '',
+      pollUrl: options.pollUrl || undefined,
+      pollMethod: options.pollMethod || undefined,
+      authHeaderName: options.authHeaderName || undefined,
       inputMapping: videoAiEngine.inputMapping || undefined,
       outputMapping: videoAiEngine.outputMapping || undefined,
       requireKey: provider !== 'custom-plugin-url',
@@ -145,6 +325,8 @@ export async function renderSceneVideoWithPolling(options: {
   project: Project;
   videoAiEngine: VideoAiEngineConfig;
   aspectRatio?: AspectRatio;
+  seed?: number;
+  takeIndex?: number;
   signal?: AbortSignal;
   pollIntervalMs?: number;
   maxPollAttempts?: number;
@@ -159,6 +341,8 @@ export async function renderSceneVideoWithPolling(options: {
     project,
     videoAiEngine,
     aspectRatio,
+    seed,
+    takeIndex,
     signal,
     pollIntervalMs = 4000,
     maxPollAttempts = 75,
@@ -173,6 +357,8 @@ export async function renderSceneVideoWithPolling(options: {
       project,
       videoAiEngine,
       aspectRatio,
+      seed,
+      takeIndex,
       signal,
     });
     if (res.status === 'rate_limited') {

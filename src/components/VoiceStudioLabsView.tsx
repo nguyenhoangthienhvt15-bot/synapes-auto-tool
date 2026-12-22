@@ -182,7 +182,23 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
   const [pluginModels, setPluginModels] = useState<{ id: string; label: string }[]>([]);
   const [serverStatus, setServerStatus] = useState<'idle' | 'checking' | 'connected' | 'studio-neural'>('studio-neural');
   const [activeEngineBadge, setActiveEngineBadge] = useState<string>('Studio ULTRA Engine (24kHz VTLN)');
-  const [statusMessage, setStatusMessage] = useState<string>('');
+  const [statusMessage, setRawStatusMessage] = useState<string>('');
+  const [statusTone, setStatusTone] = useState<'success' | 'warning' | 'error'>('success');
+  const [retryAction, setRetryAction] = useState<(() => void) | null>(null);
+  const setStatusMessage = (msg: string) => {
+    setRawStatusMessage(msg);
+    setStatusTone('success');
+    setRetryAction(null);
+  };
+  const showStatus = (
+    message: string,
+    tone: 'success' | 'warning' | 'error' = 'success',
+    onRetry: (() => void) | null = null
+  ) => {
+    setRawStatusMessage(message);
+    setStatusTone(tone);
+    setRetryAction(() => onRetry);
+  };
   const [customVoices, setCustomVoices] = useState<CustomVoicePreset[]>(() => {
     try {
       const saved = localStorage.getItem('synapes_voicestudio_custom_voices');
@@ -721,6 +737,8 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
         createdAt: new Date().toISOString(),
       });
 
+      let usedLocalFallback = false;
+      let localFallbackReason = '';
       if (!generatedUrl) {
         const useDirectBlob =
           cloneMode === 'direct-voice-remaster' && refAudioFile?.blob ? refAudioFile.blob : null;
@@ -734,6 +752,8 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
           directReferenceBlob: useDirectBlob,
           cloneEngine,
         });
+        usedLocalFallback = Boolean(renderedWav.isFallback || renderedWav.engine.includes('fallback'));
+        localFallbackReason = renderedWav.fallbackReason || '';
         generatedUrl = renderedWav.url;
         finalMatchScore = renderedWav.spectralMatchScore ?? 0;
         finalOutputF0Hz = renderedWav.outputF0Hz || refAnalysis?.fundamentalHz || 130;
@@ -765,13 +785,31 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
           cloneAudioRef.current.play().catch(() => {});
         }
       }, 60);
-      setStatusMessage(
-        cloneMode === 'direct-voice-remaster' && refAudioFile?.blob
-          ? `Đã tái tạo & xử lý Master trực tiếp trên sóng âm giọng thu [${refAudioFile.name}] (${effectiveGender} • F0 ${finalOutputF0Hz}Hz)!`
-          : `${byokFallbackNote ? `⚠️ ${byokFallbackNote} ` : ''}Voice Clone v4.0 Formant Warping hoàn tất (${effectiveGender} • ${byokFallbackNote ? 'Studio Neural DSP' : cloneEngine} • F0 gốc ${refAnalysis?.fundamentalHz || 130}Hz -> Clone ${finalOutputF0Hz}Hz • Độ khớp ${finalMatchScore}%)!`
-      );
+      if (usedLocalFallback) {
+        showStatus(
+          `Đang dùng giọng tổng hợp dự phòng cục bộ do máy chủ Neural TTS không phản hồi (${localFallbackReason || 'kết nối gián đoạn'}).`,
+          'warning',
+          () => { void handleSynthesizeClone(); }
+        );
+      } else if (cloneMode === 'direct-voice-remaster' && refAudioFile?.blob) {
+        showStatus(
+          `Đã tái tạo & xử lý Master trực tiếp trên sóng âm giọng thu [${refAudioFile.name}] (${effectiveGender} • F0 ${finalOutputF0Hz}Hz)!`,
+          'success'
+        );
+      } else if (byokFallbackNote) {
+        showStatus(
+          `⚠️ ${byokFallbackNote} Voice Clone v4.0 Formant Warping hoàn tất (${effectiveGender} • Studio Neural DSP • F0 gốc ${refAnalysis?.fundamentalHz || 130}Hz -> Clone ${finalOutputF0Hz}Hz • Độ khớp ${finalMatchScore}%)!`,
+          'warning',
+          () => { void handleSynthesizeClone(); }
+        );
+      } else {
+        showStatus(
+          `Voice Clone v4.0 Formant Warping hoàn tất (${effectiveGender} • ${cloneEngine} • F0 gốc ${refAnalysis?.fundamentalHz || 130}Hz -> Clone ${finalOutputF0Hz}Hz • Độ khớp ${finalMatchScore}%)!`,
+          'success'
+        );
+      }
     } catch (err) {
-      setStatusMessage(`Lỗi tổng hợp giọng: ${String(err)}`);
+      showStatus(`Lỗi tổng hợp giọng: ${String(err)}`, 'error', () => { void handleSynthesizeClone(); });
     } finally {
       setIsSynthesizingClone(false);
     }
@@ -876,11 +914,20 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
           designAudioRef.current.play().catch(() => {});
         }
       }, 60);
-      setStatusMessage(
-        `Đã thiết kế & tổng hợp giọng Neural "${designName}" (${renderedWav.durationSec}s • 24kHz WAV).`
-      );
+      if (renderedWav.isFallback || renderedWav.engine.includes('fallback')) {
+        showStatus(
+          `Đang dùng giọng tổng hợp dự phòng cục bộ do máy chủ Neural TTS không phản hồi (${renderedWav.fallbackReason || 'kết nối gián đoạn'}).`,
+          'warning',
+          () => { void handlePreviewVoiceDesign(); }
+        );
+      } else {
+        showStatus(
+          `Đã thiết kế & tổng hợp giọng Neural "${designName}" (${renderedWav.durationSec}s • 24kHz WAV).`,
+          'success'
+        );
+      }
     } catch (err) {
-      setStatusMessage(`Lỗi tổng hợp giọng thiết kế: ${String(err)}`);
+      showStatus(`Lỗi tổng hợp giọng thiết kế: ${String(err)}`, 'error', () => { void handlePreviewVoiceDesign(); });
     } finally {
       setIsDesigning(false);
     }
@@ -1084,11 +1131,20 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
       });
       setAudiobookMasterDuration(renderedMaster.durationSec);
       setAudiobookMasterPeaks(renderedMaster.waveformPeaks);
-      setStatusMessage(
-        `Đã tổng hợp Master Audiobook Đa Nhân Vật (${audiobookLines.length} phân đoạn • ${renderedMaster.durationSec}s • 24kHz PCM WAV)!`
-      );
+      if (renderedMaster.isFallback || renderedMaster.engine.includes('fallback')) {
+        showStatus(
+          `Đang dùng giọng tổng hợp dự phòng cục bộ do máy chủ Neural TTS không phản hồi (${renderedMaster.fallbackReason || 'kết nối gián đoạn'}).`,
+          'warning',
+          () => { void handleRenderAudiobookMaster(); }
+        );
+      } else {
+        showStatus(
+          `Đã tổng hợp Master Audiobook Đa Nhân Vật (${audiobookLines.length} phân đoạn • ${renderedMaster.durationSec}s • 24kHz PCM WAV)!`,
+          'success'
+        );
+      }
     } catch (err) {
-      setStatusMessage(`Lỗi ghép Master Audiobook: ${String(err)}`);
+      showStatus(`Lỗi ghép Master Audiobook: ${String(err)}`, 'error', () => { void handleRenderAudiobookMaster(); });
     } finally {
       setIsRenderingAudiobook(false);
     }
@@ -1171,22 +1227,63 @@ export const VoiceStudioLabsView: React.FC<VoiceStudioLabsViewProps> = ({
 
       {/* Status Toast Inline */}
       {statusMessage && (
-        <div className="px-3.5 py-2 rounded-lg bg-zinc-900 text-white text-xs flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
-            <span className="truncate">{statusMessage}</span>
+        <div
+          data-testid="voicestudio-status-banner"
+          className={`px-3.5 py-2.5 rounded-lg text-xs flex flex-wrap items-center justify-between gap-2 border ${
+            statusTone === 'warning'
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              : statusTone === 'error'
+              ? 'bg-rose-50 border-rose-300 text-rose-950'
+              : 'bg-zinc-900 border-zinc-900 text-white'
+          }`}
+        >
+          <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
+            {statusTone === 'success' ? (
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0 mt-0.5 sm:mt-0" />
+            ) : (
+              <AlertCircle
+                className={`w-3.5 h-3.5 flex-shrink-0 mt-0.5 sm:mt-0 ${
+                  statusTone === 'warning' ? 'text-amber-600' : 'text-rose-600'
+                }`}
+              />
+            )}
+            <span className="leading-relaxed break-words">{statusMessage}</span>
           </div>
-          <button
-            onClick={() => setStatusMessage('')}
-            className="text-[10px] text-zinc-400 hover:text-white cursor-pointer flex-shrink-0"
-          >
-            Đóng
-          </button>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {retryAction && (
+              <button
+                type="button"
+                onClick={() => retryAction()}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition ${
+                  statusTone === 'warning'
+                    ? 'bg-amber-600 text-white hover:bg-amber-700'
+                    : 'bg-rose-600 text-white hover:bg-rose-700'
+                }`}
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Thử lại Neural TTS</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setStatusMessage('');
+                setRetryAction(null);
+              }}
+              className={`text-[10px] cursor-pointer flex-shrink-0 ${
+                statusTone === 'success'
+                  ? 'text-zinc-400 hover:text-white'
+                  : 'text-zinc-600 hover:text-zinc-900 font-medium'
+              }`}
+            >
+              Đóng
+            </button>
+          </div>
         </div>
       )}
 
       {/* Segmented Tabs */}
-      <div className="flex items-center gap-1 p-1 bg-zinc-100 border border-zinc-200/80 rounded-xl overflow-x-auto">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-zinc-100 border border-zinc-200/80 rounded-xl">
         {TABS.map((t) => {
           const Icon = t.icon;
           const active = activeTab === t.id;

@@ -1227,6 +1227,79 @@ export function splitTextIntoChunks(text: string, maxLen = 420): string[] {
   return splitTextIntoSmartChunks(text, maxLen).map((c) => c.text);
 }
 
+function synthesizeDeterministicFallbackFormantBuffer(
+  ctx: AudioContext,
+  text: string,
+  profile: VoiceProfile,
+  rate: number,
+  pitch: number
+): AudioBuffer {
+  const words = Math.max(2, String(text || '').trim().split(/\s+/).filter(Boolean).length);
+  const safeRate = Math.max(0.65, Math.min(1.6, rate || 1.0));
+  const durSec = Math.max(1.4, Math.min(12, (words * 0.36) / safeRate));
+  const sr = ctx.sampleRate || 24000;
+  const totalSamples = Math.max(128, Math.floor(durSec * sr));
+  const buf = ctx.createBuffer(1, totalSamples, sr);
+  const data = buf.getChannelData(0);
+  const isFemale = profile.gender === 'Nữ' || profile.gender === 'Female';
+  const baseF0 = Math.max(85, Math.min(270, (isFemale ? 208 : 122) * Math.max(0.75, Math.min(1.35, pitch || 1.0))));
+  const syllHz = 3.6 * safeRate;
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sr;
+    const fade = Math.min(1, t / 0.04) * Math.min(1, (durSec - t) / 0.06);
+    const syllEnv = 0.45 + 0.55 * Math.max(0, Math.sin(2 * Math.PI * syllHz * t));
+    const f0 = baseF0 * (1 + 0.045 * Math.sin(2 * Math.PI * 1.1 * t));
+    const carrier =
+      0.55 * Math.sin(2 * Math.PI * f0 * t) +
+      0.28 * Math.sin(2 * Math.PI * (f0 * 2.15) * t) +
+      0.14 * Math.sin(2 * Math.PI * (f0 * 3.4) * t);
+    data[i] = carrier * syllEnv * fade * 0.16;
+  }
+  return buf;
+}
+
+async function fetchAndDecodeNeuralAudioSafeWithFallback(
+  ctx: AudioContext,
+  text: string,
+  profile: VoiceProfile,
+  signal?: AbortSignal,
+  customRate?: number,
+  customPitch?: number,
+  exactPitchDeltaHz?: number,
+  preferredEngine?: string
+): Promise<{ audioBuffer: AudioBuffer; engine: string; isFallback: boolean; fallbackReason?: string }> {
+  try {
+    const res = await fetchAndDecodeNeuralAudio(
+      ctx,
+      text,
+      profile,
+      signal,
+      customRate,
+      customPitch,
+      exactPitchDeltaHz,
+      preferredEngine
+    );
+    return { ...res, isFallback: false };
+  } catch (err) {
+    if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : String(err || 'Neural TTS unavailable');
+    return {
+      audioBuffer: synthesizeDeterministicFallbackFormantBuffer(
+        ctx,
+        text,
+        profile,
+        customRate ?? profile.rate ?? 1.0,
+        customPitch ?? profile.pitch ?? 1.0
+      ),
+      engine: 'local-fallback-wav',
+      isFallback: true,
+      fallbackReason: reason,
+    };
+  }
+}
+
 /**
  * Tải và giải mã âm thanh Neural TTS từ `/api/tts` (ElevenLabs / OpenAI HD / Edge Neural / Google Neural)
  */
@@ -1291,7 +1364,7 @@ async function fetchAndDecodeNeuralAudio(
   }
 
   const keyScopeTag = `${preferredEngine || 'auto'}:${savedElevenLabsKey ? '11l:' : savedOpenAiKey ? 'oai:' : 'std:'}`;
-  const retryDelaysMs = [0, 250, 600];
+  const retryDelaysMs = [0, 250];
 
   for (const chunkItem of smartChunks) {
     const cacheKey = `${profile.id}:${ratePct}:${pitchHz}:${keyScopeTag}${chunkItem.text}`;
@@ -1311,6 +1384,10 @@ async function fetchAndDecodeNeuralAudio(
           await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         }
+        const timeoutCtrl = new AbortController();
+        const attemptTimeoutId = setTimeout(() => timeoutCtrl.abort(), 12000);
+        const onCallerAbort = () => timeoutCtrl.abort();
+        signal?.addEventListener('abort', onCallerAbort, { once: true });
         try {
           let resp: Response;
           if (savedOpenAiKey || savedElevenLabsKey) {
@@ -1318,7 +1395,7 @@ async function fetchAndDecodeNeuralAudio(
             resp = await fetch('/api/tts', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              signal,
+              signal: timeoutCtrl.signal,
               body: JSON.stringify({
                 text: chunkItem.text,
                 lang: profile.language,
@@ -1346,7 +1423,7 @@ async function fetchAndDecodeNeuralAudio(
             if (preferredEngine) {
               params.set('preferredEngine', preferredEngine);
             }
-            resp = await fetch(`/api/tts?${params.toString()}`, { signal });
+            resp = await fetch(`/api/tts?${params.toString()}`, { signal: timeoutCtrl.signal });
           }
 
           if (!resp.ok) {
@@ -1361,8 +1438,15 @@ async function fetchAndDecodeNeuralAudio(
           setBoundedTtsCache(cacheKey, cached);
           break;
         } catch (err: unknown) {
-          if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) throw err;
-          lastErr = err;
+          if (signal?.aborted) throw err;
+          if (err instanceof Error && err.name === 'AbortError') {
+            lastErr = new Error('TTS request timeout (12s)');
+          } else {
+            lastErr = err;
+          }
+        } finally {
+          clearTimeout(attemptTimeoutId);
+          signal?.removeEventListener('abort', onCallerAbort);
         }
       }
       if (!cached) {
@@ -2614,6 +2698,8 @@ export interface RenderedNeuralWavResult {
   durationSec: number;
   sampleRate: number;
   engine: string;
+  isFallback?: boolean;
+  fallbackReason?: string;
   outputF0Hz?: number;
   outputFormantsHz?: [number, number, number, number];
   spectralMatchScore?: number;
@@ -3689,6 +3775,8 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
   f0MatchScore: number;
   formantMatchScore: number;
   cepstralMatchScore: number;
+  isFallback?: boolean;
+  fallbackReason?: string;
 }> {
   const { ctx } = getOrCreateAuditionContext();
   const cleanText = (text || profile.sampleSentence || 'Xin chào').trim();
@@ -3698,6 +3786,8 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
 
   let workingBuffer: AudioBuffer;
   let engine: string;
+  let isFallback = false;
+  let fallbackReason = '';
 
   if (opts?.directReferenceBlob) {
     // Chế độ 2: Direct Vocal Remaster trực tiếp trên sóng âm giọng thu thật
@@ -3722,7 +3812,7 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
     const ssmlDeltaHz = Math.round(targetF0 - carrierBaseF0);
 
     // Gọi Neural TTS với SSML pitchHz & rate khớp ngay từ mạng neural (tránh double pitch/tempo scaling)
-    const fetched = await fetchAndDecodeNeuralAudio(
+    const fetched = await fetchAndDecodeNeuralAudioSafeWithFallback(
       ctx,
       cleanText,
       profile,
@@ -3732,6 +3822,8 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
       ssmlDeltaHz
     );
     engine = fetched.engine;
+    isFallback = fetched.isFallback;
+    fallbackReason = fetched.fallbackReason || '';
 
     // Bước 2: Đo YIN F0 thực tế của âm thanh Neural vừa về và vi chỉnh phần dư (±1 Hz lock)
     const { medianHz: ttsF0 } = estimateTrueGlottalF0(
@@ -3759,7 +3851,7 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
     );
     engine = `${engine}+stft-vtln-v4(${opts?.cloneEngine || 'qwen3'})`;
   } else {
-    const fetched = await fetchAndDecodeNeuralAudio(
+    const fetched = await fetchAndDecodeNeuralAudioSafeWithFallback(
       ctx,
       cleanText,
       profile,
@@ -3768,6 +3860,8 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
       effectivePitch
     );
     engine = fetched.engine;
+    isFallback = fetched.isFallback;
+    fallbackReason = fetched.fallbackReason || '';
     const pitchRatio = computeEffectivePitchRatio(profile, effectivePitch, engine);
     // Notice Edge Neural already applied effectiveRate via SSML -> tempoRatio = 1.0 unless fallback google
     const tempoInDsp = engine.includes('google') ? effectiveRate : 1.0;
@@ -3815,6 +3909,8 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
     return {
       audioBuffer: renderedBuffer,
       engine,
+      isFallback,
+      fallbackReason: fallbackReason || undefined,
       outputF0Hz: sim.outputF0Hz,
       outputFormantsHz: sim.outputFormantsHz,
       outputSpectralEnvelope16: sim.outputBark16,
@@ -3830,6 +3926,8 @@ export async function synthesizeNeuralVoiceToAudioBuffer(
   return {
     audioBuffer: renderedBuffer,
     engine,
+    isFallback,
+    fallbackReason: fallbackReason || undefined,
     outputF0Hz,
     outputFormantsHz: outSpec.formantsHz,
     outputSpectralEnvelope16: outSpec.bark16Db,
@@ -3916,6 +4014,8 @@ export async function synthesizeNeuralVoiceToWav(
     durationSec: Number(rendered.audioBuffer.duration.toFixed(2)),
     sampleRate: rendered.audioBuffer.sampleRate,
     engine: rendered.engine,
+    isFallback: rendered.isFallback,
+    fallbackReason: rendered.fallbackReason,
     outputF0Hz: rendered.outputF0Hz,
     outputFormantsHz: rendered.outputFormantsHz,
     outputSpectralEnvelope16: rendered.outputSpectralEnvelope16,
@@ -3940,6 +4040,8 @@ export async function synthesizeMultiSpeakerAudiobookToWav(
   const segmentBuffers: { buffer: AudioBuffer; pauseMs: number }[] = [];
   let targetSampleRate = ctx.sampleRate || 24000;
   let lastEngine = 'edge-neural';
+  let anyFallback = false;
+  let lastFallbackReason = '';
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
@@ -3978,8 +4080,12 @@ export async function synthesizeMultiSpeakerAudiobookToWav(
       });
       segBuffer = rendered.audioBuffer;
       lastEngine = rendered.engine;
+      if (rendered.isFallback) {
+        anyFallback = true;
+        lastFallbackReason = rendered.fallbackReason || lastFallbackReason;
+      }
     } else {
-      const { audioBuffer, engine } = await fetchAndDecodeNeuralAudio(
+      const { audioBuffer, engine, isFallback, fallbackReason } = await fetchAndDecodeNeuralAudioSafeWithFallback(
         ctx,
         cleanText,
         profile,
@@ -3988,6 +4094,10 @@ export async function synthesizeMultiSpeakerAudiobookToWav(
         profile.pitch
       );
       lastEngine = engine;
+      if (isFallback) {
+        anyFallback = true;
+        lastFallbackReason = fallbackReason || lastFallbackReason;
+      }
       const pitchRatio = computeEffectivePitchRatio(profile, profile.pitch, engine);
       const tempoDsp = engine.includes('google') ? profile.rate : 1.0;
       segBuffer = processVocalTractPitchAndTempo(ctx, audioBuffer, pitchRatio, tempoDsp);
@@ -4045,7 +4155,9 @@ export async function synthesizeMultiSpeakerAudiobookToWav(
     url,
     durationSec: Number(masterBuffer.duration.toFixed(2)),
     sampleRate: targetSampleRate,
-    engine: lastEngine,
+    engine: anyFallback && !lastEngine.includes('fallback') ? `${lastEngine}+local-fallback-wav` : lastEngine,
+    isFallback: anyFallback,
+    fallbackReason: lastFallbackReason || undefined,
     waveformPeaks: computeWaveformPeaks(masterBuffer, 48),
   };
 }
@@ -4189,3 +4301,53 @@ export async function detectAudioSpeechSegmentsVAD(
   };
 }
 
+/**
+ * Audio-Driven Timeline Alignment:
+ * Co giãn mốc thời gian từng phân cảnh khớp chính xác với độ dài Audio thực tế (+0.3s khoảng thở)
+ * và tùy chọn chuẩn hóa tổng thời lượng về đúng `targetTotalSec` (ví dụ 10s).
+ */
+export function alignScenesToAudioDurations<
+  T extends { startSec: number; endSec: number; timeRange?: string }
+>(scenes: T[], measuredDurationsSec: number[], targetTotalSec?: number): T[] {
+  if (!Array.isArray(scenes) || scenes.length === 0) return [];
+  const rawDurations = scenes.map((sc, idx) => {
+    const measured = Number(measuredDurationsSec[idx]);
+    if (Number.isFinite(measured) && measured > 0) {
+      return Math.max(1.5, Number((measured + 0.3).toFixed(2)));
+    }
+    const existing = Math.max(1.5, Number((sc.endSec || 0) - (sc.startSec || 0)) || 3);
+    return existing;
+  });
+
+  const rawSum = rawDurations.reduce((acc, d) => acc + d, 0) || 1;
+  const hasTarget = typeof targetTotalSec === 'number' && Number.isFinite(targetTotalSec) && targetTotalSec > 0;
+  const scale = hasTarget ? targetTotalSec! / rawSum : 1;
+
+  const fmtRange = (s: number, e: number) => {
+    const fmt = (v: number) => {
+      const r = Math.max(0, Math.round(v));
+      return `${Math.floor(r / 60).toString().padStart(2, '0')}:${(r % 60).toString().padStart(2, '0')}`;
+    };
+    return `${fmt(s)} - ${fmt(e)}`;
+  };
+
+  let cursor = 0;
+  return scenes.map((sc, idx) => {
+    const isLast = idx === scenes.length - 1;
+    const startSec = Number(cursor.toFixed(2));
+    let endSec: number;
+    if (isLast && hasTarget) {
+      endSec = Number(targetTotalSec!.toFixed(2));
+    } else {
+      const dur = Math.max(1.0, Number((rawDurations[idx] * scale).toFixed(2)));
+      endSec = Number((startSec + dur).toFixed(2));
+    }
+    cursor = endSec;
+    return {
+      ...sc,
+      startSec,
+      endSec,
+      timeRange: fmtRange(startSec, endSec),
+    };
+  });
+}

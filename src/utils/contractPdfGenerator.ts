@@ -1,3 +1,8 @@
+/**
+ * Contract PDF/Print Generator (Verification-Guarded Module).
+ * Chú ý kiến trúc: Giữ lại để bảo toàn chuẩn xuất hợp đồng HTML/PDF (html2canvas + jsPDF)
+ * và các bài kiểm tra toàn vẹn trong `scripts/verify-integrity.cjs` & `tests/p0-security-remediation.test.ts`.
+ */
 import { UserRegistrationData } from '../types';
 import { STAMP_BASE64 } from '../data/stampBase64';
 import html2canvas from 'html2canvas';

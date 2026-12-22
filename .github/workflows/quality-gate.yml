@@ -1,0 +1,60 @@
+name: Synapes Quality & Anti-Fake Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: '0 3 * * 1'
+
+jobs:
+  secret-and-static-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Semgrep Anti-Fake Activity Check
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: .semgrep/no-fake-activity.yml
+
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Architecture Boundary Check (dependency-cruiser)
+        run: npm run lint:architecture
+      - name: TypeScript TypeCheck
+        run: npx tsc -b --force
+      - name: ESLint Check
+        run: npm run lint
+      - name: Security Dependency Audit (Node & Python)
+        run: |
+          npm run audit:security
+          npm audit --omit=dev --audit-level=high || true
+          python -m pip install --quiet pip-audit && pip-audit -r services/swarm-agent/requirements.txt || true
+      - name: Integrity & Vitest Suite
+        run: npm test
+      - name: Production WebApp Build
+        run: NODE_ENV=production npm run build
+      - name: Install Playwright & Run E2E Suite
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test
+      - name: Upload Playwright Report on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7

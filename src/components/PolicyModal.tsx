@@ -332,7 +332,7 @@ export const PolicyModal: React.FC<PolicyModalProps> = ({ policyType, onClose })
                   {currentDoc.docNumber}
                 </span>
               </div>
-              <p className="text-[11px] text-zinc-500 truncate mt-0.5">
+              <p className="text-[11px] text-zinc-500 leading-snug mt-0.5">
                 Văn bản pháp quy chuẩn Nghị định 30/2020/NĐ-CP • Phông chữ Times New Roman
               </p>
             </div>
@@ -369,7 +369,7 @@ export const PolicyModal: React.FC<PolicyModalProps> = ({ policyType, onClose })
         </div>
 
         {/* Tab switchers */}
-        <div className="px-5 py-2 bg-white border-b border-black/5 flex items-center gap-1.5 overflow-x-auto flex-shrink-0 scrollbar-none">
+        <div className="px-5 py-2 bg-white border-b border-black/5 flex flex-wrap items-center gap-1.5 flex-shrink-0">
           {Object.values(POLICY_DOCS).map((doc) => {
             const isSelected = doc.id === activeTab;
             const TabIcon = doc.icon;

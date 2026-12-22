@@ -17,6 +17,7 @@ import { SYSTEM_CORE_VIDEO_REPOS } from '../data/mockData';
 import { getSavedClonedVoiceProfiles } from './voiceStudioService';
 import { getAuthHeaders } from './userProfileService';
 import { TRANSITION_PRESET_CATALOG } from '../utils/glTransitionCompositor';
+import { inferFoleyCuesFromScene } from '../utils/foleySfxEngine';
 
 export function getActiveCoreVideoRepos(): CoreVideoRepo[] {
   try {
@@ -3978,4 +3979,129 @@ export async function generateAiVideoScript(
   }
 
   return finalResult;
+}
+
+/**
+ * Sinh storyboard kịch câm hài hước 3D Pixar (Non-Verbal Pantomime):
+ * - Tắt hoàn toàn lời thoại TTS (`voiceover: ''`) và phụ đề (`subtitleStyle: 'off'`).
+ * - Cắt shot nhanh 2–4 giây luân phiên góc máy điện ảnh (macro, low-angle, OTS, tracking).
+ * - Gắn sẵn Foley SFX tự động khớp với từng pha hành động.
+ */
+export function buildPantomimeSlapstickStoryboard(params: {
+  storyConcept: string;
+  characterAnchors?: string[];
+  shotDurationsSec?: number[];
+  sealedDurationSec?: number;
+  continuityEntryMotion?: StoryboardScene['cameraMotion'];
+  continuityLighting?: StoryboardScene['lightingStyle'];
+  terminalBridgeFrameUrl?: string;
+}): StoryboardScene[] {
+  const cleanConcept = String(params.storyConcept || 'Cute 3D animals slapstick comedy').trim();
+  const anchors = (params.characterAnchors || []).filter(Boolean).slice(0, 4);
+  const anchorTag = anchors.length > 0 ? `Characters: ${anchors.join('; ')}. ` : '';
+  const isSealed10s = Number(params.sealedDurationSec) > 0 && Number(params.sealedDurationSec) <= 10.5;
+  const durations = isSealed10s
+    ? [2.5, 2.5, 2.5, 2.5]
+    : params.shotDurationsSec && params.shotDurationsSec.length >= 4
+      ? params.shotDurationsSec
+      : [3, 2, 3, 2, 4, 3];
+
+  const beatBlueprints: Array<{
+    headline: string;
+    cameraAngle: CameraDialogueAngle;
+    cameraMotion: StoryboardScene['cameraMotion'];
+    lightingStyle: StoryboardScene['lightingStyle'];
+    action: string;
+    sfxHint: string;
+  }> = [
+    {
+      headline: 'Góc trung thiết lập mưu đồ',
+      cameraAngle: 'two-shot',
+      cameraMotion: params.continuityEntryMotion || 'dolly-in',
+      lightingStyle: params.continuityLighting || 'golden-hour',
+      action: 'Establishing medium two-shot, protagonist grinning mischievously while preparing an oversized prop by the sunlit pond',
+      sfxHint: 'creak rod pond setup',
+    },
+    {
+      headline: 'Cận cảnh Macro đạo cụ/mồi nhử',
+      cameraAngle: 'close-up-speaker',
+      cameraMotion: 'fpv-zoom',
+      lightingStyle: params.continuityLighting || 'volumetric',
+      action: 'Extreme macro close-up with shallow bokeh depth of field, glossy subsurface-scattered fruit bait dipping into rippling water reflection',
+      sfxHint: 'water splash pond ripples',
+    },
+    {
+      headline: 'Phản ứng tự tin trước khi sự cố',
+      cameraAngle: 'master-shot',
+      cameraMotion: 'orbit',
+      lightingStyle: params.continuityLighting || 'golden-hour',
+      action: 'Medium close-up victory pose with raised fist, backlit through reeds, rope coiled tight before sudden recoil',
+      sfxHint: 'sparkle victory puff',
+    },
+    {
+      headline: 'Cắt nhanh pha phóng vọt giữa trời',
+      cameraAngle: 'over-the-shoulder',
+      cameraMotion: 'crane-up',
+      lightingStyle: params.continuityLighting || 'studio-clean',
+      action: 'Fast dynamic low-angle tracking shot, character tumbling mid-air with strong directional shutter motion blur and squash-and-stretch',
+      sfxHint: 'boing whoosh launch spin',
+    },
+    {
+      headline: 'Trượt dốc bùn tốc độ cao',
+      cameraAngle: 'two-shot',
+      cameraMotion: 'pan-right',
+      lightingStyle: params.continuityLighting || 'volumetric',
+      action: 'Tracking action shot sliding downhill on green leaves over muddy slope, dirt clods spraying behind with worried comedy frown',
+      sfxHint: 'mud slide skid impact',
+    },
+    {
+      headline: 'Kết màn đối mặt & thẫn thờ',
+      cameraAngle: 'shot-reverse-shot',
+      cameraMotion: 'dolly-out',
+      lightingStyle: params.continuityLighting || 'rembrandt',
+      action: 'Over-the-shoulder rack-focus payoff on velvety moss beside misty pond, exhausted funny expression, tiny snail cameo',
+      sfxHint: 'frog croak bonk suspense',
+    },
+  ];
+
+  const activeBeats = isSealed10s
+    ? [beatBlueprints[0], beatBlueprints[1], beatBlueprints[3], beatBlueprints[5]]
+    : beatBlueprints;
+
+  let cursor = 0;
+  return activeBeats.map((beat, idx) => {
+    const rawDur = durations[idx % durations.length] || (isSealed10s ? 2.5 : 3);
+    const dur = isSealed10s
+      ? Number(rawDur.toFixed(1))
+      : Math.max(2, Math.min(10, Math.round(rawDur)));
+    const startSec = Number(cursor.toFixed(1));
+    const endSec = Number((cursor + dur).toFixed(1));
+    cursor = endSec;
+    const visualPrompt = `${anchorTag}${cleanConcept} — ${beat.action}. 3D Pixar animation, zero text, zero subtitles`.trim();
+    return {
+      id: idx + 1,
+      sceneNumber: idx + 1,
+      timeRange: `${startSec}s - ${endSec}s`,
+      startSec,
+      endSec,
+      headline: beat.headline,
+      voiceover: '',
+      visualPrompt,
+      ...(idx === 0 && params.terminalBridgeFrameUrl
+        ? {
+            imageUrl: params.terminalBridgeFrameUrl,
+            referenceImageUrls: [params.terminalBridgeFrameUrl],
+          }
+        : {}),
+      cameraAngle: beat.cameraAngle,
+      cameraMotion: beat.cameraMotion,
+      lightingStyle: beat.lightingStyle,
+      subtitleStyle: 'off',
+      subtitlePosition: 'bottom',
+      transition: idx === 2 ? 'cut' : 'crossfade',
+      sfx: beat.sfxHint,
+      foleyCues: inferFoleyCuesFromScene(visualPrompt, beat.sfxHint),
+      generateNativeAudio: true,
+    };
+  });
 }

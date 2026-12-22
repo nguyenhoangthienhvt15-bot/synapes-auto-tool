@@ -29,7 +29,7 @@ interface GuideModule {
   actionLabel?: string;
   actionView?: string;
   proTips: string[];
-  mockupType: 'auth' | 'ai' | 'skills' | 'review' | 'stitcher' | 'traffic' | 'calendar' | 'channels' | 'drive' | 'legal' | 'changelog' | 'plugin';
+  mockupType: 'auth' | 'ai' | 'skills' | 'voice-studio' | 'review' | 'stitcher' | 'traffic' | 'calendar' | 'channels' | 'drive' | 'legal' | 'changelog' | 'plugin';
 }
 
 export const UserGuideView: React.FC<UserGuideViewProps> = ({
@@ -57,7 +57,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
   const guideModules: GuideModule[] = [
     {
       id: 'auth-guide',
-      stepNumber: 'BƯỚC 01 / 11',
+      stepNumber: 'BƯỚC 01 / 12',
       category: 'auth',
       title: 'Đăng Nhập Studio & Quản Lý Mật Khẩu Khách Hàng',
       shortDesc: 'Xác thực tài khoản bằng Mã định danh được cấp, cơ chế xem/ẩn mật khẩu an toàn và đồng bộ dữ liệu theo phiên bảo mật.',
@@ -95,7 +95,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'ai-prompt-guide',
-      stepNumber: 'BƯỚC 02 / 11',
+      stepNumber: 'BƯỚC 02 / 12',
       category: 'ai',
       title: 'Tạo Dự Án Kịch Bản Video Mới Với Động Cơ AI',
       shortDesc: 'Khởi tạo kịch bản video phân rã đa phân cảnh hoàn chỉnh chỉ từ một câu Prompt mô tả ngắn gọn và tùy chọn tỉ lệ chuẩn đa nền tảng.',
@@ -138,7 +138,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'plugin-url-guide',
-      stepNumber: 'BƯỚC 03 / 11',
+      stepNumber: 'BƯỚC 03 / 12',
       category: 'plugin',
       title: 'Tạo Plugin Từ URL Các Web Khác (Tự Động Hóa Sinh Video Khép Kín)',
       shortDesc: 'Kết nối URL Webhook, REST API hoặc công cụ tạo video AI từ các trang web bên ngoài (Kling AI, Runway Gen-3, Luma Dream Machine, Pika, n8n, Make...) vào SYNAPES Studio để hoàn thiện toàn trình tự động sinh video từ kịch bản.',
@@ -187,7 +187,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'skills-guide',
-      stepNumber: 'BƯỚC 04 / 11',
+      stepNumber: 'BƯỚC 04 / 12',
       category: 'skills',
       title: 'Kho Skills & Prompts Bản Quyền Chuyên Biệt',
       shortDesc: 'Sử dụng các bộ công thức prompt chuẩn đã tối ưu tỷ lệ tương tác và giữ chân người xem theo từng nhóm ngành nghề.',
@@ -218,7 +218,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'voice-studio-guide',
-      stepNumber: 'BƯỚC 05B / 12',
+      stepNumber: 'BƯỚC 05 / 12',
       category: 'skills',
       title: 'Phòng Thu VoiceStudio ULTRA & Giọng Đọc DSP + Edge Neural',
       shortDesc: 'Tinh chỉnh 10 hồ sơ giọng Việt & 6 giọng Anh từ 2 lõi Microsoft Edge Neural (Hoài My / Nam Minh) kèm EQ 6 dải, BGM & SFX.',
@@ -240,11 +240,11 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
       proTips: [
         'Kết nối OpenAI / ElevenLabs API Key trong module AI Keys nếu bạn cần thêm giọng Cloud đa ngôn ngữ.',
       ],
-      mockupType: 'skills',
+      mockupType: 'voice-studio',
     },
     {
       id: 'review-workspace-guide',
-      stepNumber: 'BƯỚC 05 / 11',
+      stepNumber: 'BƯỚC 06 / 12',
       category: 'review',
       title: 'Bàn Làm Việc Kiểm Duyệt & Thẩm Định Kịch Bản (Review Workspace)',
       shortDesc: 'Kiểm duyệt chi tiết từng phân cảnh (Scene Breakdown), nghe thử voiceover, điều chỉnh thời lượng và bấm nút phê duyệt kịch bản.',
@@ -280,7 +280,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'stitcher-guide',
-      stepNumber: 'BƯỚC 06 / 11',
+      stepNumber: 'BƯỚC 07 / 12',
       category: 'stitcher',
       title: 'Phòng Dựng & Ghép Video Đa Phân Đoạn (Multi-Clip Stitcher Studio)',
       shortDesc: 'Cửa sổ biên tập chuyên sâu ghép nối các đoạn video thành phẩm, kiểm tra âm lượng Voiceover/BGM và xuất file 1080p hoàn chỉnh.',
@@ -316,7 +316,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'traffic-chart-guide',
-      stepNumber: 'BƯỚC 07 / 11',
+      stepNumber: 'BƯỚC 08 / 12',
       category: 'traffic',
       title: 'Biểu Đồ Miền Lưu Lượng Giờ Vàng Thời Gian Thực (TikTok, YouTube, Facebook)',
       shortDesc: 'Theo dõi lưu lượng người xem hoạt động theo thời gian thực (quét chu kỳ 180 phút/lần) để chọn thời điểm đăng video đạt triệu view.',
@@ -353,7 +353,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'calendar-guide',
-      stepNumber: 'BƯỚC 08 / 11',
+      stepNumber: 'BƯỚC 09 / 12',
       category: 'traffic',
       title: 'Lịch Phát Sóng Tự Động & Hàng Đợi Xuất Bản Đa Kênh',
       shortDesc: 'Lên lịch xuất bản tự động theo lịch ngày/tuần, video tự động kích hoạt API phát sóng khi đến đúng mốc giờ tối ưu.',
@@ -384,7 +384,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'channels-guide',
-      stepNumber: 'BƯỚC 09 / 11',
+      stepNumber: 'BƯỚC 10 / 12',
       category: 'channels',
       title: 'Liên Kết Mạng Xã Hội, Đăng Nhập Kênh & Nút "Đổi Tài Khoản"',
       shortDesc: 'Ủy quyền tài khoản YouTube, TikTok, Facebook an toàn ngay trên web (không chia sẻ mật khẩu). Hệ thống tự nhận OAuth Token + Refresh Token, mã hóa AES-256-GCM và gắn cứng vào từng tài khoản web.',
@@ -424,7 +424,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'drive-guide',
-      stepNumber: 'BƯỚC 10 / 11',
+      stepNumber: 'BƯỚC 11 / 12',
       category: 'channels',
       title: 'Thư Viện Sao Lưu Google Drive Cloud & Nút "Đăng Nhập Tài Khoản"',
       shortDesc: 'Lưu trữ tự động kịch bản và video hoàn chỉnh lên Google Drive của khách hàng với phạm vi bảo mật tối cao drive.file.',
@@ -460,7 +460,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
     },
     {
       id: 'legal-guide',
-      stepNumber: 'BƯỚC 11 / 11',
+      stepNumber: 'BƯỚC 12 / 12',
       category: 'legal',
       title: 'Tra Cứu 4 Tài Liệu Pháp Lý, Bản Quyền & Trách Nhiệm Chuẩn Báo Cáo (PDF)',
       shortDesc: 'Đọc và tải về 4 tập tài liệu PDF soạn thảo chuẩn font Times New Roman, dẫn chú đầy đủ Luật An ninh mạng, Luật Sở hữu trí tuệ và Bộ luật Dân sự.',
@@ -774,6 +774,34 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
                 </div>
                 <span className="px-2 py-1 rounded bg-zinc-200 text-zinc-800 text-[10px] font-medium">Sử Dụng</span>
               </div>
+            </div>
+          </div>
+        );
+
+      case 'voice-studio':
+        return (
+          <div className="bg-white rounded-lg border border-black/10 p-3.5 shadow-xs space-y-2.5 font-sans">
+            <div className="flex items-center justify-between border-b border-black/5 pb-2 gap-2">
+              <span className="text-xs font-semibold text-zinc-900 font-mono uppercase tracking-wider">
+                VoiceStudio ULTRA • 24kHz VTLN
+              </span>
+              <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                10 Việt • 6 Anh
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="p-2 rounded bg-zinc-50 border border-black/10">
+                <div className="font-semibold text-zinc-900 text-[11px]">Lõi Microsoft Neural</div>
+                <div className="text-[10px] text-zinc-500 mt-0.5">vi-VN-HoaiMyNeural • vi-VN-NamMinhNeural</div>
+              </div>
+              <div className="p-2 rounded bg-zinc-50 border border-black/10">
+                <div className="font-semibold text-zinc-900 text-[11px]">Formant EQ 6 Dải</div>
+                <div className="text-[10px] text-zinc-500 mt-0.5">F0/VTLN • Anti-Overlap • Xuất WAV + SRT</div>
+              </div>
+            </div>
+            <div className="p-2 rounded bg-zinc-900 text-white text-[10px] flex items-center justify-between">
+              <span>Master 16-bit PCM WAV (OfflineAudioContext)</span>
+              <span className="text-emerald-400 font-mono">Sẵn sàng</span>
             </div>
           </div>
         );
@@ -1141,14 +1169,14 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
           <div className="flex items-center gap-2 self-start sm:self-auto">
             <span className="px-2.5 py-1 rounded-md bg-zinc-100 text-zinc-700 font-mono text-xs border border-black/5 flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-              <span>11 Module Chuẩn Nghiệp Vụ</span>
+              <span>12 Module Chuẩn Nghiệp Vụ</span>
             </span>
           </div>
         </div>
 
         {/* Search & Filter Bar */}
-        <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
-          <div className="relative flex-1 max-w-md">
+        <div className="space-y-3">
+          <div className="relative w-full max-w-xl min-w-[260px]">
             <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -1159,7 +1187,7 @@ export const UserGuideView: React.FC<UserGuideViewProps> = ({
             />
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
+          <div className="flex flex-wrap items-center gap-1.5">
             {categories.map((c) => (
               <button
                 key={c.id}

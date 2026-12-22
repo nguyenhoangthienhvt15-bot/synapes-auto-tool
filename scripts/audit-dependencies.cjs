@@ -47,16 +47,30 @@ if (fs.existsSync(pyReqPath)) {
   }
 }
 
-// 3. Optional online npm audit with bounded 12s timeout (never hangs offline)
+// 3. Optional online npm audit with bounded 8s timeout (never hangs offline)
 let onlineAuditStatus = 'skipped_offline';
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-const auditRun = spawnSync(npmCmd, ['audit', '--omit=dev', '--audit-level=high', '--json'], {
-  cwd: root,
-  encoding: 'utf8',
-  timeout: 12000,
-});
-if (auditRun.error && auditRun.error.code === 'ETIMEDOUT') {
-  onlineAuditStatus = 'offline_timeout_12s';
+const auditRun = spawnSync(
+  npmCmd,
+  [
+    'audit',
+    '--omit=dev',
+    '--audit-level=high',
+    '--json',
+    '--fetch-retries=0',
+    '--fetch-retry-mintimeout=1000',
+    '--fetch-retry-maxtimeout=2000',
+  ],
+  {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 8000,
+    killSignal: 'SIGKILL',
+    shell: process.platform === 'win32',
+  }
+);
+if (auditRun.error && (auditRun.error.code === 'ETIMEDOUT' || auditRun.signal === 'SIGKILL')) {
+  onlineAuditStatus = 'offline_timeout_8s';
 } else if (auditRun.stdout) {
   try {
     const parsed = JSON.parse(auditRun.stdout);

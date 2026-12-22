@@ -47,8 +47,11 @@ interface PlatformPublishResult {
 
 interface ProjectReviewWorkspaceProps {
   project: Project;
+  allProjects?: Project[];
   aiConfig?: AIProviderConfig;
+  onUpdateAiConfig?: (cfg: AIProviderConfig) => void;
   onUpdateProject: (updated: Project) => void;
+  onCreateNextLinkedEpisode?: (nextProject: Project) => void;
   onOpenStitcherStudio: (project: Project) => void;
   onBackToList?: () => void;
   onDeleteProject?: (projectId: string) => void;
@@ -57,8 +60,11 @@ interface ProjectReviewWorkspaceProps {
 
 export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
   project,
+  allProjects,
   aiConfig,
+  onUpdateAiConfig,
   onUpdateProject,
+  onCreateNextLinkedEpisode,
   onOpenStitcherStudio,
   onBackToList,
   onDeleteProject,
@@ -399,12 +405,12 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
             if (bRes.ok) {
               const b = await bRes.blob();
               if (b.size > 0) {
-                if (b.size <= 40 * 1024 * 1024) {
+                if (b.size <= 48 * 1024 * 1024) {
                   localVideoBlob = b;
                   if (b.type) localVideoMime = b.type.split(';')[0].trim() || 'video/mp4';
                   break;
                 } else {
-                  videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
+                  videoTooLargeNote = 'Tệp video >48MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
                 }
               }
             }
@@ -427,11 +433,11 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       if (activeUser?.code && project?.id) {
         const idbBlob = await loadProjectVideoBlobFromIdb(activeUser.code, project.id);
         if (idbBlob && idbBlob.size > 0) {
-          if (idbBlob.size <= 40 * 1024 * 1024) {
+          if (idbBlob.size <= 48 * 1024 * 1024) {
             localVideoBlob = idbBlob;
             if (idbBlob.type) localVideoMime = idbBlob.type.split(';')[0].trim() || 'video/mp4';
           } else {
-            videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
+            videoTooLargeNote = 'Tệp video >48MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
           }
         }
       }
@@ -454,11 +460,11 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
             setPublishStepText(`Tự động kết xuất MP4 (${pct}%): ${msg}`);
           });
           if (autoBlob && autoBlob.size > 0) {
-            if (autoBlob.size <= 40 * 1024 * 1024) {
+            if (autoBlob.size <= 48 * 1024 * 1024) {
               localVideoBlob = autoBlob;
               localVideoMime = 'video/mp4';
             } else {
-              videoTooLargeNote = 'Tệp MP4 tự xuất >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải xuống và đăng qua YouTube/TikTok Studio.';
+              videoTooLargeNote = 'Tệp MP4 tự xuất >48MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải xuống và đăng qua YouTube/TikTok Studio.';
             }
           }
         } catch {
@@ -467,16 +473,56 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       }
     }
 
-    let preparedVideoPayload: { videoBase64?: string; videoUrl?: string; mimeType?: string } | null = null;
+    let publishAtIso: string | undefined;
+    if (isScheduled) {
+      const parsedDt = new Date(`${dStr}T${tStr}:00`);
+      if (!Number.isNaN(parsedDt.getTime())) publishAtIso = parsedDt.toISOString();
+    }
+
+    let preparedVideoPayload: { videoBase64?: string; savedJobId?: string; videoUrl?: string; mimeType?: string } | null = null;
     if (localVideoBlob && localVideoBlob.size > 0) {
-      if (localVideoBlob.size <= 40 * 1024 * 1024) {
-        const buf = await localVideoBlob.arrayBuffer();
-        preparedVideoPayload = {
-          videoBase64: arrayBufferToBase64(buf),
-          mimeType: localVideoMime.split(';')[0].trim() || 'video/mp4',
-        };
+      const cleanMime = localVideoMime.split(';')[0].trim() || 'video/mp4';
+      const needsBinaryPreUpload =
+        localVideoBlob.size > 8 * 1024 * 1024 || (Boolean(isScheduled && publishAtIso) && targets.includes('tiktok'));
+      if (localVideoBlob.size <= 48 * 1024 * 1024) {
+        if (needsBinaryPreUpload) {
+          setPublishStepText('Đang tải luồng nhị phân video lên bộ nhớ tạm máy chủ (chống HTTP 413)...');
+          try {
+            const upRes = await fetch('/api/render-jobs/upload-local', {
+              method: 'POST',
+              credentials: 'include',
+              headers: {
+                'Content-Type': cleanMime,
+                ...getAuthHeaders(),
+              },
+              body: localVideoBlob,
+            });
+            const upData = await upRes.json().catch(() => ({}));
+            if (upRes.ok && upData?.success && upData?.jobId) {
+              preparedVideoPayload = {
+                savedJobId: String(upData.jobId),
+                videoUrl: String(upData.videoUrl || ''),
+                mimeType: cleanMime,
+              };
+            }
+          } catch {
+            // Fall through to Base64 if <= 8MB
+          }
+        }
+        if (!preparedVideoPayload) {
+          if (localVideoBlob.size <= 8 * 1024 * 1024) {
+            const buf = await localVideoBlob.arrayBuffer();
+            preparedVideoPayload = {
+              videoBase64: arrayBufferToBase64(buf),
+              mimeType: cleanMime,
+            };
+          } else {
+            videoTooLargeNote =
+              'Không thể tải tệp video >8MB lên máy chủ tạm (/api/render-jobs/upload-local). Vui lòng thử lại hoặc tải MP4 thủ công.';
+          }
+        }
       } else {
-        videoTooLargeNote = 'Tệp video >40MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
+        videoTooLargeNote = 'Tệp video >48MB vượt giới hạn upload trực tiếp từ trình duyệt; hãy tải lên thủ công hoặc dùng Drive.';
       }
     } else if (remoteVideoUrl) {
       preparedVideoPayload = {
@@ -485,14 +531,20 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       };
     }
 
-    let publishAtIso: string | undefined;
-    if (isScheduled) {
-      const parsedDt = new Date(`${dStr}T${tStr}:00`);
-      if (!Number.isNaN(parsedDt.getTime())) publishAtIso = parsedDt.toISOString();
-    }
+    const scheduledQueuePlatforms: string[] = [];
 
     for (let i = 0; i < targets.length; i++) {
       const pf = targets[i];
+      if (pf === 'instagram' || pf === 'threads') {
+        const msg = `${pf.toUpperCase()} chưa hỗ trợ kết nối OAuth đăng tự động; vui lòng tải MP4 về để đăng thủ công.`;
+        manualExportNotes.push(msg);
+        perPlatformResults.push({
+          platform: pf,
+          ok: false,
+          message: msg,
+        });
+        continue;
+      }
       setPublishProgress(35 + Math.round(((i + 1) / targets.length) * 40));
       try {
         const resp = await fetch('/api/channels/verify-publish', {
@@ -514,6 +566,19 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
               platform: pf,
               ok: false,
               message: scopeErr,
+            });
+            continue;
+          }
+          if (pf === 'tiktok' && isScheduled && publishAtIso && (preparedVideoPayload?.savedJobId || remoteVideoUrl)) {
+            ytUploadSucceeded = true;
+            uploadedPlatforms.push('TIKTOK (HẸN GIỜ)');
+            scheduledQueuePlatforms.push('tiktok');
+            const schedMsg = `TikTok đã đưa vào hàng đợi phát sóng tự động lúc ${new Date(publishAtIso).toLocaleString('vi-VN')}.`;
+            ytUploadNotes.push(schedMsg);
+            perPlatformResults.push({
+              platform: 'tiktok',
+              ok: true,
+              message: schedMsg,
             });
             continue;
           }
@@ -666,7 +731,7 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
       }
     }
 
-    if (isScheduled && publishAtIso && ytUploadSucceeded) {
+    if (isScheduled && publishAtIso && (ytUploadSucceeded || scheduledQueuePlatforms.length > 0)) {
       try {
         await fetch('/api/schedule/jobs', {
           method: 'POST',
@@ -675,8 +740,12 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
           body: JSON.stringify({
             projectId: project.id,
             title: project.metadata?.title || project.title,
-            platforms: targets,
+            description: project.metadata?.description || project.title,
+            tags: project.metadata?.tags || [],
+            platforms: scheduledQueuePlatforms.length > 0 ? scheduledQueuePlatforms : targets.filter((t) => ['youtube', 'facebook', 'tiktok'].includes(t)),
             scheduledAtIso: publishAtIso,
+            savedVideoJobId: preparedVideoPayload?.savedJobId || '',
+            videoUrl: preparedVideoPayload?.videoUrl || '',
           }),
         });
       } catch {
@@ -1424,8 +1493,19 @@ export const ProjectReviewWorkspace: React.FC<ProjectReviewWorkspaceProps> = ({
               <div className="space-y-2.5">
                 <VideoAiSceneStudioPanel
                   project={project}
+                  allProjects={allProjects}
                   aiConfig={aiConfig}
                   onUpdateProject={onUpdateProject}
+                  onUpdateAiConfig={onUpdateAiConfig}
+                  onCreateNextLinkedEpisode={onCreateNextLinkedEpisode}
+                  onTriggerMp4Export={() => {
+                    const player = (
+                      window as unknown as {
+                        __SYNAPES_PLAYER?: { exportMp4Download?: () => Promise<Blob | null> };
+                      }
+                    ).__SYNAPES_PLAYER;
+                    void player?.exportMp4Download?.();
+                  }}
                   onOpenAiSettings={
                     onNavigateView ? () => onNavigateView('ai-engine') : undefined
                   }

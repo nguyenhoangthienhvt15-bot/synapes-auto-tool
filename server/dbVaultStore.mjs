@@ -17,6 +17,7 @@ const SYNCED_FILE_ALLOWLIST = new Set([
   'drive_connection_registry.json',
   'auth_directory.json',
   'runtime_sync_state.json',
+  'oauth_pending_states.json',
   'scheduled_jobs.json',
   'registrations.json',
   'platform_traffic.json',
@@ -38,12 +39,20 @@ function getOrCreatePool() {
   const connStr = String(process.env.DATABASE_URL || '').trim();
   if (!connStr) return null;
   const isLocal = /@(?:localhost|127\.0\.0\.1)(?::|\/)/i.test(connStr);
+  const allowSelfSigned = String(process.env.PG_SSL_ALLOW_SELF_SIGNED || '').trim().toLowerCase() === 'true';
+  const sslCa = String(process.env.PG_SSL_CA || '').trim();
+  const sslConfig = isLocal
+    ? undefined
+    : {
+        rejectUnauthorized: !allowSelfSigned,
+        ...(sslCa ? { ca: sslCa.replace(/\\n/g, '\n') } : {}),
+      };
   pgPool = new Pool({
     connectionString: connStr,
     max: 4,
     idleTimeoutMillis: 20000,
     connectionTimeoutMillis: 8000,
-    ...(isLocal ? {} : { ssl: { rejectUnauthorized: false } }),
+    ...(sslConfig ? { ssl: sslConfig } : {}),
   });
   pgPool.on('error', (err) => {
     pgLastError = String(err?.message || err);

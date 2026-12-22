@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
-  Project,
   StoryboardScene,
   ColorGradeLut,
   VfxOverlayType,
@@ -38,6 +37,7 @@ import {
   detectVideoGenre,
   extractCleanSubject,
   CLIENT_DOMAIN_PHOTO_POOLS,
+  getActiveCoreVideoRepos,
 } from '../services/aiScriptGeneratorService';
 import {
   StudioAudioSynthesizer,
@@ -47,16 +47,7 @@ import {
   buildNonOverlappingExportAudioPlan,
 } from '../services/voiceStudioService';
 import { fixWebmDuration } from '../utils/webmDurationFix';
-import {
-  renderThreeDStageToCanvas,
-  loadCustomGltfAvatar,
-  renderPixarCountrysideStageToCanvas,
-  renderMotherDuckAndDucklings3dStageToCanvas,
-  renderZodiac12Pixar3dStageToCanvas,
-  renderDragonflyRainSong3dStageToCanvas,
-  disposeAll3dStageRenderers,
-  disposeDragonfly3dStage,
-} from '../utils/threeDStageRenderer';
+import type * as ThreeDStageModule from '../utils/threeDStageRenderer';
 import {
   exportCanvasWithMediabunnyMp4,
   isWebCodecsExportSupported,
@@ -78,26 +69,17 @@ import {
   computeEasedCameraTransform,
 } from '../utils/cinemaEditSkillsEngine';
 import { getAuthHeaders } from '../services/userProfileService';
-
-interface AiCinemaPlayerProps {
-  project: Project;
-  aspectRatio: '16:9' | '9:16' | '4:5';
-  showSocialMockup: 'none' | 'tiktok' | 'youtube';
-  activeSceneId?: number | null;
-  onSelectScene?: (sceneId: number) => void;
-  onUpdateProject?: (updated: Project) => void;
-  onOpenVoiceStudio?: () => void;
-  onOpenShortcutsModal?: () => void;
-  onOpenLiveDubbingModal?: () => void;
-  onOpenStitcherStudio?: () => void;
-}
-
-function formatTime(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${m.toString().padStart(2, '0')}:${rem.toString().padStart(2, '0')}`;
-}
+import { AiCinemaPlayerProps, formatTime } from '../features/cinema-player/cinemaConstants';
+import {
+  computeFramingViewport,
+  drawCinematicOpticalPass,
+  resolveTrimmedVideoTime,
+} from '../utils/cinemaOpticalEffects';
+import {
+  inferFoleyCuesFromScene,
+  previewFoleyCue,
+  synthesizeFoleyPcm,
+} from '../utils/foleySfxEngine';
 
 export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   project,
@@ -194,11 +176,6 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const exportCancelRef = useRef<(() => void) | null>(null);
 
-  // Walkthrough / Session screen recording state
-  const [isRecordingSession, setIsRecordingSession] = useState<boolean>(false);
-  const sessionRecorderRef = useRef<MediaRecorder | null>(null);
-  const sessionChunksRef = useRef<BlobPart[]>([]);
-
   // Color Grade & VFX quick modal + Transitions + BGM drawer + Voice sync
   const [showLutPaletteModal, setShowLutPaletteModal] = useState<boolean>(false);
   const [showTransitionModal, setShowTransitionModal] = useState<boolean>(false);
@@ -206,7 +183,37 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   const [isSyncingVoiceTimeline, setIsSyncingVoiceTimeline] = useState<boolean>(false);
   const [voiceSyncNotice, setVoiceSyncNotice] = useState<string>('');
   const isExportingVideoRef = useRef<boolean>(false);
-  const customGltfAvatarRef = useRef<Awaited<ReturnType<typeof loadCustomGltfAvatar>>>(null);
+  const threeDStageModuleRef = useRef<typeof ThreeDStageModule | null>(null);
+  const threeDStagePromiseRef = useRef<Promise<typeof ThreeDStageModule | null> | null>(null);
+  const customGltfAvatarRef = useRef<Awaited<ReturnType<typeof ThreeDStageModule.loadCustomGltfAvatar>>>(null);
+
+  const ensureThreeDStageModule = (): Promise<typeof ThreeDStageModule | null> => {
+    if (threeDStageModuleRef.current) {
+      return Promise.resolve(threeDStageModuleRef.current);
+    }
+    if (!threeDStagePromiseRef.current) {
+      threeDStagePromiseRef.current = import('../utils/threeDStageRenderer')
+        .then((mod) => {
+          threeDStageModuleRef.current = mod;
+          return mod;
+        })
+        .catch(() => null);
+    }
+    return threeDStagePromiseRef.current;
+  };
+
+  useEffect(() => {
+    const looksLike3d =
+      effectiveGenre === '3d-animation' ||
+      effectiveDomain === 'animation-3d' ||
+      (Array.isArray(project.character3dAssets) && project.character3dAssets.length > 0) ||
+      /3d|pixar|zodiac|con giáp|ếch|chuồn|vịt|côn trùng|countryside|threejs/i.test(
+        project.title || ''
+      );
+    if (looksLike3d) {
+      void ensureThreeDStageModule();
+    }
+  }, [project.id, project.title, effectiveGenre, effectiveDomain, project.character3dAssets]);
 
   useEffect(() => {
     const assets = Array.isArray(project.character3dAssets) ? project.character3dAssets : [];
@@ -223,7 +230,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         : String(preferredAsset.glbUrl || '');
     if (!targetUrl) return;
     let active = true;
-    loadCustomGltfAvatar(targetUrl)
+    ensureThreeDStageModule()
+      .then((mod) => (mod ? mod.loadCustomGltfAvatar(targetUrl) : null))
       .then((group) => {
         if (active) customGltfAvatarRef.current = group;
       })
@@ -370,6 +378,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const currentSpokenSceneRef = useRef<number | null>(null);
+  const firedFoleyKeysRef = useRef<Set<string>>(new Set());
 
   // Stable refs for 60fps requestAnimationFrame loop (prevents re-render teardown bug!)
   const currentTimeRef = useRef<number>(0);
@@ -401,6 +410,11 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     '';
   const masterAudioUrlRef = useRef<string>(masterAudioUrl);
   const isTtsEnabledRef = useRef<boolean>(isTtsEnabled);
+  const pantomimeModeRef = useRef<boolean>(Boolean(project.pantomimeMode));
+
+  useEffect(() => {
+    pantomimeModeRef.current = Boolean(project.pantomimeMode);
+  }, [project.pantomimeMode]);
 
   useEffect(() => {
     masterAudioUrlRef.current = masterAudioUrl;
@@ -456,7 +470,13 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       if (!vid) return;
       if (activeSc && Number(idStr) === activeSc.id && vid.readyState >= 2) {
         const dur = vid.duration && isFinite(vid.duration) && vid.duration > 0.5 ? vid.duration : 12;
-        const targetVidSec = Math.max(0, clamped - activeSc.startSec) % dur;
+        const targetVidSec = resolveTrimmedVideoTime(
+          Math.max(0, clamped - activeSc.startSec),
+          dur,
+          activeSc.trimStartSec,
+          activeSc.trimEndSec,
+          activeSc.playbackRate
+        );
         try {
           if (Math.abs(vid.currentTime - targetVidSec) > 0.15) {
             vid.currentTime = targetVidSec;
@@ -736,8 +756,9 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   // Giải phóng toàn bộ WebGLRenderer / GLSL context khi rời trình phát để chống rò rỉ VRAM
   useEffect(() => {
     return () => {
-      disposeAll3dStageRenderers();
-      disposeDragonfly3dStage();
+      threeDStageModuleRef.current?.disposeAll3dStageRenderers();
+      threeDStageModuleRef.current?.disposeDragonfly3dStage();
+      threeDStageModuleRef.current?.disposeSwampFrog3dStage();
       disposeGlTransitionCompositor();
     };
   }, []);
@@ -1062,7 +1083,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       currentSpokenSceneRef.current = currentScene.id;
       voiceHoldStartMsRef.current = null;
       voiceFetchWaitStartMsRef.current = null;
-      if (!isMuted) {
+      if (!isMuted && !project.pantomimeMode) {
         const sfxLow = String(currentScene.sfx || '').toLowerCase();
         const mappedSfx: 'whoosh' | 'sub-drop' | 'camera-shutter' | 'chime' | 'glitch' =
           /glitch|cyber|static|neon|error/.test(sfxLow)
@@ -1094,6 +1115,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     speakSceneVoiceover,
     onSelectScene,
     stopAllActiveAudio,
+    project.pantomimeMode,
   ]);
 
   // Persistent 60fps Playback & Canvas Loop (Never torn down on React state re-renders!)
@@ -1159,6 +1181,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         if (next >= dur) {
           next = 0;
           currentSpokenSceneRef.current = null;
+          firedFoleyKeysRef.current.clear();
           voiceHoldStartMsRef.current = null;
           voiceFetchWaitStartMsRef.current = null;
           if (masterAudioElementRef.current) {
@@ -1166,6 +1189,21 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
               masterAudioElementRef.current.currentTime = 0;
             } catch {
               /* ignore reset error */
+            }
+          }
+        } else if (curSc && !isMutedRef.current && !isExportingVideoRef.current) {
+          const scElapsedLive = Math.max(0, next - curSc.startSec);
+          const foleyList =
+            curSc.foleyCues && curSc.foleyCues.length > 0
+              ? curSc.foleyCues
+              : pantomimeModeRef.current
+                ? inferFoleyCuesFromScene(curSc.visualPrompt, curSc.sfx)
+                : [];
+          for (const cue of foleyList) {
+            const cueKey = `${curSc.id}:${cue.id}`;
+            if (scElapsedLive >= (cue.offsetSec || 0) && !firedFoleyKeysRef.current.has(cueKey)) {
+              firedFoleyKeysRef.current.add(cueKey);
+              void previewFoleyCue(cue);
             }
           }
         }
@@ -1200,7 +1238,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           return;
         }
         if (vid.readyState >= 2) {
-          const targetRate = Math.max(0.5, Math.min(4, playbackSpeedRef.current || 1));
+          const clipSpeed = Math.max(0.5, Math.min(2.0, activeSc.playbackRate || 1));
+          const targetRate = Math.max(0.5, Math.min(4, (playbackSpeedRef.current || 1) * clipSpeed));
           if (Math.abs((vid.playbackRate || 1) - targetRate) > 0.05) {
             try {
               vid.playbackRate = targetRate;
@@ -1210,7 +1249,13 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           }
           if (isPlayingRef.current) {
             const vDur = vid.duration && isFinite(vid.duration) && vid.duration > 0.5 ? vid.duration : 12;
-            const targetVTime = Math.max(0, tCur - activeSc.startSec) % vDur;
+            const targetVTime = resolveTrimmedVideoTime(
+              Math.max(0, tCur - activeSc.startSec),
+              vDur,
+              activeSc.trimStartSec,
+              activeSc.trimEndSec,
+              activeSc.playbackRate
+            );
             if (Math.abs(vid.currentTime - targetVTime) > 0.55) {
               try {
                 vid.currentTime = targetVTime;
@@ -1242,6 +1287,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
   const exportMp4ForPublishRef = useRef<
     ((onProgress?: (pct: number, msg: string) => void) => Promise<Blob | null>) | null
   >(null);
+  const exportMp4DownloadRef = useRef<(() => Promise<Blob | null>) | null>(null);
 
   // Expose deterministic control hook for automated verification & timeline scrubbing
   useEffect(() => {
@@ -1259,6 +1305,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       },
       exportMp4ForPublish: (onProgress?: (pct: number, msg: string) => void) =>
         exportMp4ForPublishRef.current ? exportMp4ForPublishRef.current(onProgress) : Promise.resolve(null),
+      exportMp4Download: () =>
+        exportMp4DownloadRef.current ? exportMp4DownloadRef.current() : Promise.resolve(null),
       getState: () => {
         const scIdx = getCurrentSceneIndex(currentTimeRef.current);
         const curSc = scenesRef.current?.[scIdx];
@@ -1446,103 +1494,6 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     synthRef.current?.playSfx('chime');
   };
 
-  const _handleDeleteCurrentScene = () => {
-    if (scenes.length <= 1) {
-      alert('Dự án phải có ít nhất 1 phân cảnh.');
-      return;
-    }
-    if (!currentScene || !onUpdateProject) return;
-    if (!confirm(`Bạn có chắc muốn xóa Cảnh ${currentScene.sceneNumber}: "${currentScene.headline || currentScene.voiceover.slice(0, 30)}..."?`)) {
-      return;
-    }
-
-    const dur = currentScene.endSec - currentScene.startSec;
-    const remaining = scenes.filter((s) => s.id !== currentScene.id);
-
-    // Shift back subsequent scenes
-    let currentCursor = 0;
-    const shifted = remaining.map((s, idx) => {
-      const sceneDur = s.endSec - s.startSec;
-      const start = currentCursor;
-      const end = currentCursor + sceneDur;
-      currentCursor = end;
-      return {
-        ...s,
-        sceneNumber: idx + 1,
-        startSec: start,
-        endSec: end,
-        timeRange: `${formatTime(start)} - ${formatTime(end)} (${sceneDur}s)`,
-      };
-    });
-
-    onUpdateProject({
-      ...project,
-      duration: Math.max(10, project.duration - dur),
-      storyboard: shifted,
-    });
-    const nextSec = Math.max(0, currentTimeRef.current - dur);
-    currentTimeRef.current = nextSec;
-    syncScrubberDomRef.current(nextSec, Math.max(10, totalDurationRef.current - dur));
-    setCurrentTime(nextSec);
-  };
-
-  const _handleMoveSceneOrder = (direction: -1 | 1) => {
-    if (!currentScene || !onUpdateProject) return;
-    const targetIdx = currentSceneIndex + direction;
-    if (targetIdx < 0 || targetIdx >= scenes.length) return;
-
-    const swapped = [...scenes];
-    const temp = swapped[currentSceneIndex];
-    swapped[currentSceneIndex] = swapped[targetIdx];
-    swapped[targetIdx] = temp;
-
-    // Recalculate timing
-    let cursor = 0;
-    const updated = swapped.map((s, idx) => {
-      const dur = s.endSec - s.startSec;
-      const start = cursor;
-      const end = cursor + dur;
-      cursor = end;
-      return {
-        ...s,
-        sceneNumber: idx + 1,
-        startSec: start,
-        endSec: end,
-        timeRange: `${formatTime(start)} - ${formatTime(end)} (${dur}s)`,
-      };
-    });
-
-    onUpdateProject({ ...project, storyboard: updated });
-    synthRef.current?.playSfx('whoosh');
-  };
-
-  // Handle local user upload image or B-roll for active scene
-  const _handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !currentScene || !onUpdateProject) return;
-
-    const fileUrl = URL.createObjectURL(file);
-    const updatedStoryboard = project.storyboard.map((s) => {
-      if (s.id === currentScene.id) {
-        return {
-          ...s,
-          customMediaUrl: fileUrl,
-          customMediaType: (file.type.startsWith('video/') ? 'video' : 'image') as 'video' | 'image',
-        };
-      }
-      return s;
-    });
-
-    onUpdateProject({ ...project, storyboard: updatedStoryboard });
-    // Preload into cache immediately
-    const img = new Image();
-    img.src = fileUrl;
-    img.onload = () => {
-      loadedImagesRef.current[currentScene.id] = img;
-    };
-    synthRef.current?.playSfx('chime');
-  };
-
   // Snapshot Current Frame 4K Download
   const handleSnapshot4K = () => {
     const canvas = canvasRef.current;
@@ -1604,16 +1555,6 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     ctx.restore();
   };
 
-  // Helper: Draw cover-fit image on canvas
-  const _drawCoverImage = (
-    ctx: CanvasRenderingContext2D,
-    img: HTMLImageElement,
-    W: number,
-    H: number
-  ) => {
-    drawCoverMedia(ctx, img, W, H, 0, 0, W, H);
-  };
-
   // Helper 1 (Inside Camera Transform): Draw live moving <video> B-roll or HD <img> backdrop with cross-dissolve
   const drawPrimaryMediaBackdrop = (
     ctx: CanvasRenderingContext2D,
@@ -1625,7 +1566,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     img: HTMLImageElement | undefined,
     prevImg: HTMLImageElement | undefined,
     secImg: HTMLImageElement | undefined,
-    inGlTransition: boolean = false
+    inGlTransition: boolean = false,
+    viewport?: { x: number; y: number; w: number; h: number; isPillarbox43?: boolean }
   ) => {
     const hasVideo = Boolean(vid && vid.readyState >= 2 && vid.videoWidth > 0);
     const hasPrimaryImg = Boolean(img && img.complete && img.naturalWidth > 0);
@@ -1655,6 +1597,13 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     const primaryMedia = candidateMedia || lastValidBackdropRef.current || undefined;
     if (!primaryMedia) return false;
 
+    const padX = viewport?.isPillarbox43 ? viewport.w * 0.02 : 0;
+    const padY = viewport?.isPillarbox43 ? viewport.h * 0.02 : 0;
+    const dx = viewport?.isPillarbox43 ? viewport.x - padX : 0;
+    const dy = viewport?.isPillarbox43 ? viewport.y - padY : 0;
+    const dw = viewport?.isPillarbox43 ? viewport.w + padX * 2 : W;
+    const dh = viewport?.isPillarbox43 ? viewport.h + padY * 2 : H;
+
     // Khi đang ở trong khung GPU GL-Transition, vẽ ảnh/video rõ nét 100% để tránh hiệu ứng chồng mờ kép (double cross-fade)
     if (
       !inGlTransition &&
@@ -1666,21 +1615,21 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     ) {
       const blend = Math.min(1, sceneElapsed / 0.55);
       ctx.globalAlpha = 1.0;
-      drawCoverMedia(ctx, prevImg, W, H);
+      drawCoverMedia(ctx, prevImg, W, H, dx, dy, dw, dh);
       ctx.globalAlpha = blend;
-      drawCoverMedia(ctx, primaryMedia, W, H);
+      drawCoverMedia(ctx, primaryMedia, W, H, dx, dy, dw, dh);
       ctx.globalAlpha = 1.0;
     } else if (progress >= 0.78 && !hasVideo && hasSecImg && hasPrimaryImg) {
       // Beat 3 photographic alternate focus shot when video isn't playing
       const beat3T = Math.min(1, (progress - 0.78) / 0.14);
       ctx.globalAlpha = 1.0;
-      drawCoverMedia(ctx, primaryMedia, W, H);
+      drawCoverMedia(ctx, primaryMedia, W, H, dx, dy, dw, dh);
       ctx.globalAlpha = beat3T * 0.65;
-      drawCoverMedia(ctx, secImg!, W, H);
+      drawCoverMedia(ctx, secImg!, W, H, dx, dy, dw, dh);
       ctx.globalAlpha = 1.0;
     } else {
       ctx.globalAlpha = 1.0;
-      drawCoverMedia(ctx, primaryMedia, W, H);
+      drawCoverMedia(ctx, primaryMedia, W, H, dx, dy, dw, dh);
     }
 
     return true;
@@ -3105,13 +3054,19 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     clockSec: number,
     scene: StoryboardScene
   ) => {
-    const renderedWebGl = renderThreeDStageToCanvas(ctx, W, H, {
-      clockSec,
-      progress: 0.5,
-      isSpeaking: isPlayingRef.current,
-      mode: 'pip-host',
-      customGltfAvatar: customGltfAvatarRef.current,
-    });
+    const threeMod = threeDStageModuleRef.current;
+    if (!threeMod) {
+      void ensureThreeDStageModule();
+    }
+    const renderedWebGl = threeMod
+      ? threeMod.renderThreeDStageToCanvas(ctx, W, H, {
+          clockSec,
+          progress: 0.5,
+          isSpeaking: isPlayingRef.current,
+          mode: 'pip-host',
+          customGltfAvatar: customGltfAvatarRef.current,
+        })
+      : false;
     if (renderedWebGl) return;
 
     const isPortrait = W < H;
@@ -4583,7 +4538,16 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     const sceneElapsed = Math.max(0, activeTime - scene.startSec);
     const progress = Math.min(1, sceneElapsed / sceneDur);
 
+    const framingVp = computeFramingViewport(W, H, project.framingMode);
+
     ctx.save();
+    if (framingVp.isPillarbox43) {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, W, H);
+      ctx.beginPath();
+      ctx.rect(framingVp.x, framingVp.y, framingVp.w, framingVp.h);
+      ctx.clip();
+    }
 
     // 1. Base Studio Background
     const bgGrad = ctx.createRadialGradient(W * 0.5, H * 0.45, W * 0.05, W * 0.5, H * 0.5, W * 0.85);
@@ -4641,6 +4605,17 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         `${project.title} ${scene.visualPrompt || ''} ${scene.voiceover || ''}`
       );
 
+    const isSwampFrogPantomime3d =
+      !sceneHasRealVideoClip &&
+      !img &&
+      is3dAnimationProject &&
+      !isZodiac12Song3d &&
+      !isDragonflyRainSong3d &&
+      Boolean(project.pantomimeMode) &&
+      /ếch|frog|đầm\s*lầy|swamp|cò|rắn|pantomime/i.test(
+        `${project.title} ${scene.visualPrompt || ''} ${scene.headline || ''}`
+      );
+
     const isMotherDuck3dFable =
       !sceneHasRealVideoClip &&
       is3dAnimationProject &&
@@ -4682,7 +4657,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         isCountryside3dFable ||
         isMotherDuck3dFable ||
         isZodiac12Song3d ||
-        isDragonflyRainSong3d);
+        isDragonflyRainSong3d ||
+        isSwampFrogPantomime3d);
 
     const drawCoreStageToContext = (
       targetCtx: CanvasRenderingContext2D,
@@ -4721,27 +4697,54 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       }
 
       if (!tSceneHasRealVideo && isZodiac12Song3d) {
-        const renderedZodiac = renderZodiac12Pixar3dStageToCanvas(targetCtx, tW, tH, {
-          clockSec: tClock,
-          progress: tProgress,
-          sceneIdx: tIdx,
-          prevSceneIdx: tIdx > 0 ? tIdx - 1 : -1,
-          sceneElapsedSec: tElapsed,
-          isSpeaking: isPlayingRef.current || exportScope === 'full',
-        });
+        const threeMod = threeDStageModuleRef.current;
+        if (!threeMod) void ensureThreeDStageModule();
+        const renderedZodiac = threeMod
+          ? threeMod.renderZodiac12Pixar3dStageToCanvas(targetCtx, tW, tH, {
+              clockSec: tClock,
+              progress: tProgress,
+              sceneIdx: tIdx,
+              prevSceneIdx: tIdx > 0 ? tIdx - 1 : -1,
+              sceneElapsedSec: tElapsed,
+              isSpeaking: isPlayingRef.current || exportScope === 'full',
+            })
+          : false;
         if (renderedZodiac) {
           targetCtx.restore();
           return;
         }
       }
 
+      if (!tSceneHasRealVideo && !tImg && isSwampFrogPantomime3d) {
+        const threeMod = threeDStageModuleRef.current;
+        if (!threeMod) void ensureThreeDStageModule();
+        const renderedSwamp = threeMod
+          ? threeMod.renderPixarSwampFrogStageToCanvas(targetCtx, tW, tH, {
+              clockSec: tClock,
+              progress: tProgress,
+              sceneIdx: tIdx,
+              cameraMotion: tScene.cameraMotion,
+              isSpeaking: false,
+              viewport: framingVp,
+            })
+          : false;
+        if (renderedSwamp) {
+          targetCtx.restore();
+          return;
+        }
+      }
+
       if (!tSceneHasRealVideo && isDragonflyRainSong3d) {
-        const renderedDragonfly = renderDragonflyRainSong3dStageToCanvas(targetCtx, tW, tH, {
-          clockSec: tClock,
-          progress: tProgress,
-          sceneIdx: tIdx,
-          isSpeaking: isPlayingRef.current || exportScope === 'full',
-        });
+        const threeMod = threeDStageModuleRef.current;
+        if (!threeMod) void ensureThreeDStageModule();
+        const renderedDragonfly = threeMod
+          ? threeMod.renderDragonflyRainSong3dStageToCanvas(targetCtx, tW, tH, {
+              clockSec: tClock,
+              progress: tProgress,
+              sceneIdx: tIdx,
+              isSpeaking: isPlayingRef.current || exportScope === 'full',
+            })
+          : false;
         if (renderedDragonfly) {
           targetCtx.restore();
           return;
@@ -4749,13 +4752,17 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       }
 
       if (!tSceneHasRealVideo && isMotherDuck3dFable) {
-        const renderedDuck = renderMotherDuckAndDucklings3dStageToCanvas(targetCtx, tW, tH, {
-          clockSec: tClock,
-          progress: tProgress,
-          sceneIdx: tIdx,
-          cameraAngle: tScene.cameraAngle,
-          isSpeaking: isPlayingRef.current || exportScope === 'full',
-        });
+        const threeMod = threeDStageModuleRef.current;
+        if (!threeMod) void ensureThreeDStageModule();
+        const renderedDuck = threeMod
+          ? threeMod.renderMotherDuckAndDucklings3dStageToCanvas(targetCtx, tW, tH, {
+              clockSec: tClock,
+              progress: tProgress,
+              sceneIdx: tIdx,
+              cameraAngle: tScene.cameraAngle,
+              isSpeaking: isPlayingRef.current || exportScope === 'full',
+            })
+          : false;
         if (renderedDuck) {
           targetCtx.restore();
           return;
@@ -4763,14 +4770,18 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       }
 
       if (!tSceneHasRealVideo && isCountryside3dFable) {
-        const renderedFable = renderPixarCountrysideStageToCanvas(targetCtx, tW, tH, {
-          clockSec: tClock,
-          progress: tProgress,
-          sceneIdx: tIdx,
-          speakerId: tScene.speakerId,
-          cameraAngle: tScene.cameraAngle,
-          isSpeaking: isPlayingRef.current || exportScope === 'full',
-        });
+        const threeMod = threeDStageModuleRef.current;
+        if (!threeMod) void ensureThreeDStageModule();
+        const renderedFable = threeMod
+          ? threeMod.renderPixarCountrysideStageToCanvas(targetCtx, tW, tH, {
+              clockSec: tClock,
+              progress: tProgress,
+              sceneIdx: tIdx,
+              speakerId: tScene.speakerId,
+              cameraAngle: tScene.cameraAngle,
+              isSpeaking: isPlayingRef.current || exportScope === 'full',
+            })
+          : false;
         if (renderedFable) {
           targetCtx.restore();
           return;
@@ -4778,15 +4789,19 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       }
 
       if (!tSceneHasRealVideo && useFullThreeJsStage) {
-        const rendered3d = renderThreeDStageToCanvas(targetCtx, tW, tH, {
-          clockSec: tClock,
-          progress: tProgress,
-          sceneIdx: tIdx,
-          cameraMotion: tScene.cameraMotion || 'orbit',
-          isSpeaking: isPlayingRef.current || exportScope === 'full',
-          mode: 'full-stage',
-          customGltfAvatar: customGltfAvatarRef.current,
-        });
+        const threeMod = threeDStageModuleRef.current;
+        if (!threeMod) void ensureThreeDStageModule();
+        const rendered3d = threeMod
+          ? threeMod.renderThreeDStageToCanvas(targetCtx, tW, tH, {
+              clockSec: tClock,
+              progress: tProgress,
+              sceneIdx: tIdx,
+              cameraMotion: tScene.cameraMotion || 'orbit',
+              isSpeaking: isPlayingRef.current || exportScope === 'full',
+              mode: 'full-stage',
+              customGltfAvatar: customGltfAvatarRef.current,
+            })
+          : false;
         if (rendered3d) {
           targetCtx.restore();
           return;
@@ -4803,7 +4818,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         tImg,
         tPrevImg || undefined,
         tSecImg,
-        inGlTransition
+        inGlTransition,
+        framingVp
       );
 
       if (drawn) {
@@ -4828,7 +4844,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
           } else if (tScene.appleMotion3d && tScene.appleMotion3d !== 'none') {
             drawAppleKeynoteSubtleMotionOverlay(targetCtx, tW, tH, tClock, tProgress, tIdx);
           }
-        } else if (is3dAnimationProject && !tSceneHasRealVideo) {
+        } else if (is3dAnimationProject && !tSceneHasRealVideo && !project.pantomimeMode) {
           const isInsectCountingStage =
             /côn\s*trùng|cào\s*cào|châu\s*chấu|bọ\s*rùa|đếm\s*số|insect|grasshopper/i.test(
               `${project.title} ${tScene.visualPrompt || ''}`
@@ -4854,15 +4870,19 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       } else if (isHardwareKeynoteProject) {
         drawCinematicSceneStage(targetCtx, tW, tH, tClock, tIdx, tProgress, tScene);
       } else {
-        const renderedFallback3d = renderThreeDStageToCanvas(targetCtx, tW, tH, {
-          clockSec: tClock,
-          progress: tProgress,
-          sceneIdx: tIdx,
-          cameraMotion: tScene.cameraMotion || 'orbit',
-          isSpeaking: isPlayingRef.current,
-          mode: 'full-stage',
-          customGltfAvatar: customGltfAvatarRef.current,
-        });
+        const threeMod = threeDStageModuleRef.current;
+        if (!threeMod) void ensureThreeDStageModule();
+        const renderedFallback3d = threeMod
+          ? threeMod.renderThreeDStageToCanvas(targetCtx, tW, tH, {
+              clockSec: tClock,
+              progress: tProgress,
+              sceneIdx: tIdx,
+              cameraMotion: tScene.cameraMotion || 'orbit',
+              isSpeaking: isPlayingRef.current,
+              mode: 'full-stage',
+              customGltfAvatar: customGltfAvatarRef.current,
+            })
+          : false;
         if (!renderedFallback3d) {
           drawEditorialBroadcastStage(targetCtx, tW, tH, tClock, tScene);
         }
@@ -4870,8 +4890,10 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       targetCtx.restore();
     };
 
-    // GPU WebGL GL-Transitions giữa phân cảnh (tự thích ứng nhịp độ & pool từ Edit Skill)
-    const isHardCutTransition = scene.transition?.trim().toLowerCase() === 'cut';
+    // GPU WebGL GL-Transitions giữa phân cảnh (kiểm soát trực tiếp bởi Kho Skills & Prompt)
+    const activeCoreRepos = getActiveCoreVideoRepos();
+    const glTransitionsEnabled = activeCoreRepos.some((r) => r.id === 'core-gl-transitions');
+    const isHardCutTransition = !glTransitionsEnabled || scene.transition?.trim().toLowerCase() === 'cut';
     const transitionDuration = isHardCutTransition ? 0 : activeEditSkill.transitionDurationSec;
     const normalizedHint = normalizeTransitionHint(scene.transition);
     const prevTransitionScene = activeIdx > 0 ? scenes[activeIdx - 1] : null;
@@ -4934,12 +4956,28 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
 
     const backdropDrawn = Boolean(vid || img || secImg || isPaperArtMode || useFullThreeJsStage);
 
+    // 3.5 Optical 2.5D Cinema Pass (Volumetric God-Rays, Shallow-DOF Bokeh, Directional Motion Streak)
+    if (!isPaperArtMode) {
+      drawCinematicOpticalPass(ctx, framingVp, {
+        clockSec,
+        lightingStyle: scene.lightingStyle || 'volumetric',
+        cameraMotion: scene.cameraMotion || 'dolly-in',
+        isStaticKeyframe: !sceneHasRealVideoClip && !useFullThreeJsStage,
+      });
+    }
+
     // Subtle atmospheric bokeh particles over dark cinema frames only (không rắc bụi lên tranh giấy)
     if (!isNewsOverlayActive && !isPaperArtMode) {
       drawAtmosphericParticles(ctx, W, H, clockSec, scene.lightingStyle || 'volumetric');
     }
 
     ctx.restore();
+
+    if (framingVp.isPillarbox43) {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, framingVp.x, H);
+      ctx.fillRect(framingVp.x + framingVp.w, 0, W - (framingVp.x + framingVp.w), H);
+    }
 
     // Chỉ phủ bảng đối chứng dữ liệu khi người dùng chủ động bật chế độ Bản Tin + HUD (xóa bỏ tình trạng dán đè Wikimedia xấu xí mặc định)
     if (
@@ -4983,8 +5021,8 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       ctx.fillRect(0, H - barH, W, barH);
     }
 
-    // 8. Gói Đồ Họa theo Thể Loại (Bản Tin 24h / HUD Kỹ thuật / Tiêu đề Điện ảnh tối giản)
-    if (!isPaperArtMode) {
+    // 8. Gói Đồ Họa theo Thể Loại (tắt HUD khi Pantomime Kịch Câm để giữ khung hình điện ảnh thuần túy)
+    if (!isPaperArtMode && !project.pantomimeMode) {
       if (isNewsOverlayActive) {
         drawNewsBroadcastPackage(ctx, W, H, scene, activeIdx, scenes.length, progress, clockSec);
         if (showBroadcastHud) {
@@ -5019,12 +5057,12 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     }
 
     // 9. Three.js WebGL 3D AI Presenter Lip-Sync Overlay (chỉ hiện PiP khi đang phát B-Roll, tránh trùng nhân vật 3D toàn màn hình)
-    if (show3dPresenterHud && !is3dAnimationProject && !useFullThreeJsStage && !isPaperArtMode) {
+    if (show3dPresenterHud && !project.pantomimeMode && !is3dAnimationProject && !useFullThreeJsStage && !isPaperArtMode) {
       draw3dAiPresenterOverlay(ctx, W, H, clockSec, scene);
     }
 
-    // 10. Kinetic Typography Subtitles
-    if (subtitleStyle !== 'off') {
+    // 10. Kinetic Typography Subtitles (tắt hoàn toàn trong chế độ Pantomime Kịch Câm)
+    if (subtitleStyle !== 'off' && !project.pantomimeMode) {
       drawKineticSubtitles(
         ctx,
         W,
@@ -5039,62 +5077,6 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
     }
 
     ctx.restore();
-  };
-
-  // Walkthrough / Session screen recording
-  const _handleStartSessionRecording = async () => {
-    if (isRecordingSession) {
-      if (sessionRecorderRef.current && sessionRecorderRef.current.state === 'recording') {
-        sessionRecorderRef.current.stop();
-      }
-      setIsRecordingSession(false);
-      return;
-    }
-
-    try {
-      let stream: MediaStream;
-      if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: 30 },
-          audio: true,
-        });
-      } else {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        stream = canvas.captureStream(30);
-      }
-
-      sessionChunksRef.current = [];
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : 'video/webm';
-      const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4000000 });
-
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) sessionChunksRef.current.push(e.data);
-      };
-
-      recorder.onstop = () => {
-        stream.getTracks().forEach((tr) => tr.stop());
-        const blob = new Blob(sessionChunksRef.current, { type: mimeType });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `Ghi_Hinh_Thao_Tac_${(project.title || 'Studio').slice(0, 20).replace(/\s+/g, '_')}_${Date.now()}.webm`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-        setIsRecordingSession(false);
-      };
-
-      sessionRecorderRef.current = recorder;
-      recorder.start(1000);
-      setIsRecordingSession(true);
-    } catch (err) {
-      console.warn('Session recording cancelled or failed:', err);
-      setIsRecordingSession(false);
-    }
   };
 
   // Real Video Export with Complete Mixed Stereo Audio & Turbo Speed Multiplier
@@ -5364,7 +5346,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         src.start(0, offset, Math.min(exportDurSec, Math.max(0.05, masterBuf.duration - offset)));
         hasAnyAudioSource = true;
       }
-    } else if (isTtsEnabled && scenes.length > 0) {
+    } else if (isTtsEnabled && !project.pantomimeMode && scenes.length > 0) {
       const measured =
         (await synthRef.current?.preloadAndMeasureScenesVoiceover(scenes)) || [];
       const plan = buildNonOverlappingExportAudioPlan(
@@ -5390,6 +5372,33 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
       }
     }
 
+    // Mix $0 WebAudio Foley SFX cues per scene into the offline MP4 AAC export track
+    for (const sc of scenes) {
+      const cues =
+        sc.foleyCues && sc.foleyCues.length > 0
+          ? sc.foleyCues
+          : project.pantomimeMode
+            ? inferFoleyCuesFromScene(sc.visualPrompt, sc.sfx)
+            : [];
+      for (const cue of cues) {
+        const absCueSec = sc.startSec + Math.max(0, Number(cue.offsetSec) || 0);
+        if (absCueSec < startOffsetSec || absCueSec >= startOffsetSec + exportDurSec) {
+          continue;
+        }
+        const pcm = synthesizeFoleyPcm(cue.type, sampleRate);
+        const foleyBuf = offlineCtx.createBuffer(1, pcm.length, sampleRate);
+        foleyBuf.copyToChannel(new Float32Array(pcm), 0);
+        const fSrc = offlineCtx.createBufferSource();
+        fSrc.buffer = foleyBuf;
+        const fGain = offlineCtx.createGain();
+        fGain.gain.value = Math.max(0.05, Math.min(1, cue.volume ?? 0.78));
+        fSrc.connect(fGain);
+        fGain.connect(offlineCtx.destination);
+        fSrc.start(Math.max(0, absCueSec - startOffsetSec));
+        hasAnyAudioSource = true;
+      }
+    }
+
     if (project.musicTrack?.customBgmUrl) {
       const bgmBuf = await decodeAudioFromUrl(project.musicTrack.customBgmUrl);
       if (bgmBuf && bgmBuf.duration > 0.05) {
@@ -5405,6 +5414,45 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         bgmSrc.connect(bgmGain);
         bgmGain.connect(offlineCtx.destination);
         bgmSrc.start(0, startOffsetSec % bgmBuf.duration);
+        hasAnyAudioSource = true;
+      }
+    }
+
+    // Mix native audio tracks embedded inside AI-generated / uploaded scene video clips (Veo 3, Kling, MMAudio, CogVideoX)
+    const clipAudioCache = new Map<string, AudioBuffer | null>();
+    for (const sc of scenes) {
+      if (sc.endSec <= startOffsetSec || sc.startSec >= startOffsetSec + exportDurSec) continue;
+      const rawClipSrc =
+        sc.customMediaType === 'video' && sc.customMediaUrl
+          ? sc.customMediaUrl
+          : sc.clipUrl || '';
+      const trimmedSrc = String(rawClipSrc || '').trim();
+      if (!trimmedSrc || (!/^(blob:|data:|https:\/\/|\/api\/)/i.test(trimmedSrc))) continue;
+      const fetchSrc =
+        /^https:\/\//i.test(trimmedSrc) && !trimmedSrc.startsWith(window.location.origin)
+          ? `/api/video-proxy?url=${encodeURIComponent(trimmedSrc)}`
+          : trimmedSrc;
+      let clipAudioBuf = clipAudioCache.get(fetchSrc);
+      if (clipAudioBuf === undefined) {
+        clipAudioBuf = await decodeAudioFromUrl(fetchSrc);
+        clipAudioCache.set(fetchSrc, clipAudioBuf);
+      }
+      if (clipAudioBuf && clipAudioBuf.duration > 0.05) {
+        const clipSrcNode = offlineCtx.createBufferSource();
+        clipSrcNode.buffer = copyIntoOfflineCtx(clipAudioBuf);
+        const clipGain = offlineCtx.createGain();
+        clipGain.gain.value = 0.85;
+        clipSrcNode.connect(clipGain);
+        clipGain.connect(offlineCtx.destination);
+        const trimOffset = Math.max(0, Number(sc.trimStartSec) || 0);
+        const whenSec = Math.max(0, sc.startSec - startOffsetSec);
+        const elapsedPastStart = Math.max(0, startOffsetSec - sc.startSec);
+        const startPos = (trimOffset + elapsedPastStart) % clipAudioBuf.duration;
+        const playDur = Math.min(
+          Math.max(0.05, sc.endSec - Math.max(sc.startSec, startOffsetSec)),
+          Math.max(0.05, clipAudioBuf.duration - startPos)
+        );
+        clipSrcNode.start(whenSec, startPos, playDur);
         hasAnyAudioSource = true;
       }
     }
@@ -5465,7 +5513,7 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         fps: 24,
         audioBuffer: mixedAudioBuffer,
         filename: safeFilename,
-        preferFileSystemPicker: false,
+        preferFileSystemPicker: exportDurSec > 90,
         onRenderFrame: async (_frameIdx, tsSec) => {
           if (isCancelled) throw new Error('Đã hủy kết xuất MP4.');
           const timelineTime = Math.min(totalDuration, startOffsetSec + tsSec);
@@ -5487,7 +5535,13 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
                 activeVid.duration && isFinite(activeVid.duration) && activeVid.duration > 0.1
                   ? activeVid.duration
                   : 5;
-              const targetVidSec = Math.max(0, timelineTime - activeSc.startSec) % dur;
+              const targetVidSec = resolveTrimmedVideoTime(
+                Math.max(0, timelineTime - activeSc.startSec),
+                dur,
+                activeSc.trimStartSec,
+                activeSc.trimEndSec,
+                activeSc.playbackRate
+              );
               if (!activeVid.paused) {
                 try {
                   activeVid.pause();
@@ -5578,6 +5632,12 @@ export const AiCinemaPlayer: React.FC<AiCinemaPlayerProps> = ({
         forceFullProject: true,
         showPlayerModal: false,
         onProgress,
+      });
+    exportMp4DownloadRef.current = () =>
+      exportWebCodecsMp4Core({
+        skipDownload: false,
+        forceFullProject: true,
+        showPlayerModal: true,
       });
   });
 

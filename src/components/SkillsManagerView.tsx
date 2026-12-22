@@ -3,7 +3,7 @@ import { CoreVideoRepo, Skill } from '../types';
 import { MCP_VIDEO_SERVERS, SYSTEM_CORE_VIDEO_REPOS } from '../data/mockData';
 import { McpVideoToolsHub } from './McpVideoToolsHub';
 import { syncWorkspaceExtrasToActiveProfile } from '../services/userProfileService';
-import { Sparkles, Plus, Upload, Trash2, X, GitBranch, ExternalLink, Cpu } from 'lucide-react';
+import { Sparkles, Plus, Upload, Trash2, X, GitBranch, ExternalLink, Cpu, Play, ArrowRight } from 'lucide-react';
 
 export const CORE_VIDEO_REPOS_STORAGE_KEY = 'synapes_core_video_repos_v1';
 
@@ -11,6 +11,7 @@ interface SkillsManagerViewProps {
   skills: Skill[];
   onAddSkill: (newSkill: Skill) => void;
   onDeleteSkill: (id: string) => void;
+  onApplySkill?: (skillId: string) => void;
   onBack?: () => void;
 }
 
@@ -18,10 +19,12 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
   skills,
   onAddSkill,
   onDeleteSkill,
+  onApplySkill,
   onBack,
 }) => {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAddRepoModal, setShowAddRepoModal] = useState(false);
+  const [previewRepoId, setPreviewRepoId] = useState<string | null>(null);
   const [skillsSubTab, setSkillsSubTab] = useState<'skills' | 'mcp'>('skills');
 
   const [coreRepos, setCoreRepos] = useState<CoreVideoRepo[]>(() => {
@@ -279,7 +282,7 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
           </button>
         </div>
         <span className="text-[10.5px] font-mono text-zinc-600 px-2">
-          Minh bạch kiến trúc: 5 NPM Runtime Thực Thi • 10 Prompt Blueprint Tham Chiếu • MCP Worker Check
+          Minh bạch kiến trúc: {coreRepos.filter((r) => r.integrationType === 'runtime' || r.roleInEngine.includes('[ĐÃ CÀI RUNTIME]')).length} NPM Runtime Thực Thi • {coreRepos.filter((r) => !(r.integrationType === 'runtime' || r.roleInEngine.includes('[ĐÃ CÀI RUNTIME]'))).length} Prompt Blueprint • MCP Worker Check
         </span>
       </div>
 
@@ -297,12 +300,12 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                 Core Video &amp; 3D Character Engines (Phân Tách Runtime Thực Thi &amp; Prompt Blueprint)
               </h3>
               <p className="text-[11px] text-zinc-500">
-                Hiển thị minh bạch 5 thư viện NPM đã cài Runtime thực thi trực tiếp (Three.js, Rough.js, GL-Transitions, GSAP, Lottie) và 10 kho repo mẫu kiến trúc Prompt Blueprint
+                Hiển thị minh bạch {coreRepos.filter((r) => r.integrationType === 'runtime' || r.roleInEngine.includes('[ĐÃ CÀI RUNTIME]')).length} thư viện NPM đã cài Runtime thực thi trực tiếp và {coreRepos.filter((r) => !(r.integrationType === 'runtime' || r.roleInEngine.includes('[ĐÃ CÀI RUNTIME]'))).length} kho repo mẫu kiến trúc Prompt Blueprint
               </p>
             </div>
           </div>
           <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-            5 NPM Runtime • {coreRepos.length - 5} Prompt Blueprint
+            {coreRepos.filter((r) => r.integrationType === 'runtime' || r.roleInEngine.includes('[ĐÃ CÀI RUNTIME]')).length} NPM Runtime • {coreRepos.filter((r) => !(r.integrationType === 'runtime' || r.roleInEngine.includes('[ĐÃ CÀI RUNTIME]'))).length} Prompt Blueprint
           </span>
         </div>
 
@@ -368,19 +371,42 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                 </div>
               </div>
 
+              {repo.sampleVideoUrl && previewRepoId === repo.id && (
+                <div className="rounded-lg overflow-hidden border border-black/10 bg-black">
+                  <video
+                    src={repo.sampleVideoUrl}
+                    controls
+                    preload="metadata"
+                    className="w-full max-h-40 object-contain"
+                  />
+                </div>
+              )}
+
               <div className="pt-2 border-t border-black/[0.06] flex items-center justify-between gap-2 text-[10.5px]">
                 <span className="text-zinc-400 font-mono">
                   {isRuntimeInstalled ? 'NPM Runtime' : 'Blueprint'}
                 </span>
-                <a
-                  href={repo.repoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-zinc-600 hover:text-zinc-950 font-mono"
-                >
-                  <span>GitHub</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+                <div className="flex items-center gap-2.5">
+                  {repo.sampleVideoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewRepoId((prev) => (prev === repo.id ? null : repo.id))}
+                      className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 font-mono font-semibold cursor-pointer"
+                    >
+                      <Play className="w-3 h-3" />
+                      <span>{previewRepoId === repo.id ? 'Đóng mẫu' : 'Xem mẫu'}</span>
+                    </button>
+                  )}
+                  <a
+                    href={repo.repoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-zinc-600 hover:text-zinc-950 font-mono"
+                  >
+                    <span>GitHub</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
               </div>
             </div>
             );
@@ -436,6 +462,16 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
               <div className="pt-2.5 border-t border-black/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
                 <span>Tông giọng: <strong className="text-zinc-800 font-medium">{skill.tone}</strong></span>
                 <div className="flex items-center gap-2">
+                  {onApplySkill && (
+                    <button
+                      type="button"
+                      onClick={() => onApplySkill(skill.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-black text-white text-[10.5px] font-semibold transition cursor-pointer"
+                    >
+                      <span>Áp dụng Skill</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  )}
                   <button
                     onClick={() => onDeleteSkill(skill.id)}
                     className="text-zinc-400 hover:text-red-600 transition p-1 cursor-pointer"

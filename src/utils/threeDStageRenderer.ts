@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { Lipsync, VISEMES } from 'wawa-lipsync';
 import { disposeDragonfly3dStage } from './dragonflyStage3d';
+import { disposeSwampFrog3dStage } from './swampFrogStage3d';
 
 /**
  * Thực thi thực tế thư viện GitHub `mrdoob/three.js` (WebGL2 3D Engine),
@@ -17,8 +18,89 @@ export interface VisemeWeightsSnapshot {
   smileWidthX: number;
 }
 
+export type CartoonExpressionId = 'neutral' | 'happy' | 'surprised' | 'laugh' | 'focused';
+
 let sharedWawaLipsync: Lipsync | null = null;
 const loadedGltfAvatarCache = new Map<string, THREE.Group>();
+const loadedGltfAnimationCache = new WeakMap<THREE.Group, THREE.AnimationClip[]>();
+
+/**
+ * Suy luận biểu cảm nhân vật 3D từ nội dung lời thoại/kịch bản.
+ */
+export function resolveExpressionFromNarration(narrationText: string): CartoonExpressionId {
+  const txt = String(narrationText || '').toLowerCase();
+  if (/cười|giòn tan|haha|vui nhộn|phá lên/.test(txt)) return 'laugh';
+  if (/bất ngờ|hắt xì|giật mình|kinh ngạc|bay vút|wow|!/.test(txt)) return 'surprised';
+  if (/cổ vũ|vỗ tay|hứng trọn|tuyệt vời|hạnh phúc|mỉm cười|vui/.test(txt)) return 'happy';
+  if (/thăng bằng|tập trung|cẩn thận|quan sát|phân tích/.test(txt)) return 'focused';
+  return 'neutral';
+}
+
+/**
+ * Áp dụng trọng số biểu cảm + khẩu hình lên MorphTargets (Blendshapes) của model GLB.
+ */
+export function applyMorphTargetExpression(
+  root: THREE.Object3D,
+  expression: CartoonExpressionId,
+  mouthOpenAmount: number
+): void {
+  const clampedMouth = Math.max(0, Math.min(1, mouthOpenAmount));
+  const smileWeight = expression === 'laugh' ? 0.9 : expression === 'happy' ? 0.72 : 0.12;
+  const browWeight = expression === 'surprised' ? 0.85 : expression === 'focused' ? 0.35 : 0.08;
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh & {
+      morphTargetDictionary?: Record<string, number>;
+      morphTargetInfluences?: number[];
+    };
+    const dict = mesh.morphTargetDictionary;
+    const infl = mesh.morphTargetInfluences;
+    if (!dict || !infl) return;
+
+    const setIfPresent = (keys: string[], value: number) => {
+      for (const k of keys) {
+        const idx = dict[k];
+        if (typeof idx === 'number' && idx >= 0 && idx < infl.length) {
+          infl[idx] = value;
+        }
+      }
+    };
+
+    setIfPresent(['jawOpen', 'mouthOpen', 'viseme_aa'], expression === 'laugh' ? Math.max(0.55, clampedMouth) : clampedMouth);
+    setIfPresent(['mouthSmile', 'mouthSmileLeft', 'mouthSmileRight'], smileWeight);
+    setIfPresent(['browInnerUp', 'browOuterUpLeft', 'browOuterUpRight'], browWeight);
+  });
+}
+
+/**
+ * Tính quỹ đạo camera mượt bằng CatmullRomCurve3 giữa góc toàn/trung cảnh và cận cảnh.
+ */
+export function evaluateSmoothCameraCurve(
+  progress01: number,
+  shotStyle: 'medium-wide-to-closeup' | 'orbit' | 'dolly-in' = 'medium-wide-to-closeup'
+): THREE.Vector3 {
+  const t = Math.max(0, Math.min(1, progress01));
+  const points =
+    shotStyle === 'orbit'
+      ? [
+          new THREE.Vector3(-0.7, 1.25, 4.7),
+          new THREE.Vector3(0.0, 1.32, 4.35),
+          new THREE.Vector3(0.7, 1.25, 4.7),
+        ]
+      : shotStyle === 'dolly-in'
+        ? [
+            new THREE.Vector3(0.18, 1.25, 5.1),
+            new THREE.Vector3(0.1, 1.22, 4.25),
+            new THREE.Vector3(0.0, 1.18, 3.45),
+          ]
+        : [
+            new THREE.Vector3(-0.45, 1.35, 5.1),
+            new THREE.Vector3(0.08, 1.24, 4.2),
+            new THREE.Vector3(0.25, 1.18, 3.35),
+          ];
+  const curve = new THREE.CatmullRomCurve3(points);
+  return curve.getPoint(t);
+}
 
 /**
  * Connects an HTMLAudioElement to wass08/wawa-lipsync and extracts real-time VISEMES blend weights.
@@ -89,14 +171,34 @@ export function analyzeRealtimeVisemeWeights(
  */
 export async function loadCustomGltfAvatar(glbUrl: string): Promise<THREE.Group | null> {
   if (!glbUrl || typeof window === 'undefined') return null;
+  const attachMixer = (cloned: THREE.Group, sourceScene: THREE.Group) => {
+    const clips = loadedGltfAnimationCache.get(sourceScene);
+    if (clips && clips.length > 0) {
+      const mixer = new THREE.AnimationMixer(cloned);
+      mixer.clipAction(clips[0]).play();
+      cloned.userData.animationMixer = mixer;
+    }
+    return cloned;
+  };
   const cached = loadedGltfAvatarCache.get(glbUrl);
-  if (cached) return cached.clone();
+  if (cached) {
+    return attachMixer(cached.clone(), cached);
+  }
   const loader = new GLTFLoader();
   try {
     const gltf = await loader.loadAsync(glbUrl);
     if (gltf?.scene) {
+      gltf.scene.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
       loadedGltfAvatarCache.set(glbUrl, gltf.scene);
-      return gltf.scene.clone();
+      if (Array.isArray(gltf.animations) && gltf.animations.length > 0) {
+        loadedGltfAnimationCache.set(gltf.scene, gltf.animations);
+      }
+      return attachMixer(gltf.scene.clone(), gltf.scene);
     }
     return null;
   } catch {
@@ -170,6 +272,7 @@ type StageRigKey = 'base' | 'countryside' | 'motherDuck' | 'zodiac12';
 
 function disposeInactive3dStageRigs(activeKey: StageRigKey): void {
   disposeDragonfly3dStage();
+  disposeSwampFrog3dStage();
   if (activeKey !== 'base' && cachedRig) {
     disposeRendererAndScene(cachedRig);
     cachedRig = null;
@@ -191,6 +294,7 @@ function disposeInactive3dStageRigs(activeKey: StageRigKey): void {
 
 export function disposeAll3dStageRenderers(): void {
   disposeDragonfly3dStage();
+  disposeSwampFrog3dStage();
   if (cachedRig) {
     disposeRendererAndScene(cachedRig);
     cachedRig = null;
@@ -237,6 +341,8 @@ function getOrCreateThreeRig(width: number, height: number): ThreeRigHandles | n
       });
       renderer.setPixelRatio(1);
       renderer.setSize(width, height, false);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.18;
 
@@ -250,6 +356,8 @@ function getOrCreateThreeRig(width: number, height: number): ThreeRigHandles | n
 
       const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
       keyLight.position.set(3.2, 4.5, 4.5);
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(1024, 1024);
       scene.add(keyLight);
 
       const cyanRim = new THREE.PointLight(0x38bdf8, 8.5, 18);
@@ -276,6 +384,7 @@ function getOrCreateThreeRig(width: number, height: number): ThreeRigHandles | n
         new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.72, roughness: 0.22 })
       );
       pedestal.position.y = -1.04;
+      pedestal.receiveShadow = true;
       stageEnvGroup.add(pedestal);
 
       const pedestalRing = new THREE.Mesh(
@@ -641,7 +750,26 @@ export function renderThreeDStageToCanvas(
         clone.position.set(-center.x * scale, -box.min.y * scale - 0.9, -center.z * scale);
         rig.customAvatarHolder.add(clone);
         rig.customAvatarHolder.userData.sourceRef = customGltfAvatar;
+        const clips = loadedGltfAnimationCache.get(customGltfAvatar);
+        if (clips && clips.length > 0) {
+          const mixer = new THREE.AnimationMixer(clone);
+          const action = mixer.clipAction(clips[0]);
+          action.play();
+          rig.customAvatarHolder.userData.mixer = mixer;
+        } else {
+          rig.customAvatarHolder.userData.mixer = null;
+        }
       }
+      const activeMixer = rig.customAvatarHolder.userData.mixer as THREE.AnimationMixer | null | undefined;
+      if (activeMixer) {
+        activeMixer.setTime(clockSec);
+      }
+      const visemePreview = analyzeRealtimeVisemeWeights(clockSec, isSpeaking);
+      applyMorphTargetExpression(
+        rig.customAvatarHolder,
+        isSpeaking ? 'happy' : 'neutral',
+        visemePreview.mouthOpenAmount
+      );
       rig.avatarGroup.visible = false;
       rig.customAvatarHolder.visible = true;
       rig.customAvatarHolder.position.set(
@@ -3202,3 +3330,4 @@ export function renderZodiac12Pixar3dStageToCanvas(
 }
 
 export { renderDragonflyRainSong3dStageToCanvas, disposeDragonfly3dStage } from './dragonflyStage3d';
+export { renderPixarSwampFrogStageToCanvas, disposeSwampFrog3dStage } from './swampFrogStage3d';

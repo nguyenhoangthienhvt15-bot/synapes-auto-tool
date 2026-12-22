@@ -116,9 +116,32 @@ export const EDIT_SKILL_PRESETS: Record<EditSkillPresetId, EditSkillPresetConfig
     defaultSubtitleStyle: 'netflix',
     transitionPool: ['DreamyZoom', 'Doorway', 'RadialWipe', 'ZoomInCircles', 'FadeColor'],
   },
+  'slapstick-pantomime-3d': {
+    id: 'slapstick-pantomime-3d',
+    name: '3D Pixar Slapstick Pantomime (Kịch Câm)',
+    shortLabel: '3D Pantomime',
+    referenceRepo: 'motion-canvas/motion-canvas',
+    description:
+      'Nhịp cắt hài hước gắt 0.22s, nảy squash-and-stretch (back.out), tắt hoàn toàn phụ đề và ưu tiên Foley SFX đồng bộ chuyển động.',
+    transitionDurationSec: 0.22,
+    cameraEasing: 'back.out(1.4)',
+    punchInBeatIntensity: 0.022,
+    breathGapSec: 0.08,
+    sfxOnCut: 'whoosh',
+    defaultLut: 'teal-orange',
+    defaultVfx: 'vignette',
+    defaultSubtitleStyle: 'off',
+    transitionPool: ['DirectionalWarp', 'CrossZoom', 'TangentMotionBlur', 'ZoomInCircles'],
+  },
 };
 
-export const EDIT_SKILL_LIST: EditSkillPresetConfig[] = Object.values(EDIT_SKILL_PRESETS);
+export const EDIT_SKILL_LIST: EditSkillPresetConfig[] = [
+  EDIT_SKILL_PRESETS['cinema-doc'],
+  EDIT_SKILL_PRESETS['broadcast-24h'],
+  EDIT_SKILL_PRESETS['viral-retention'],
+  EDIT_SKILL_PRESETS['apple-keynote'],
+  EDIT_SKILL_PRESETS['storytelling-3d'],
+];
 
 export function getEditSkillMeta(id?: string): EditSkillPresetConfig {
   if (id && id in EDIT_SKILL_PRESETS) {
@@ -139,6 +162,9 @@ export function resolveActiveEditSkill(
   }
   if (project?.editSkillPreset && EDIT_SKILL_PRESETS[project.editSkillPreset]) {
     return EDIT_SKILL_PRESETS[project.editSkillPreset];
+  }
+  if (project?.pantomimeMode) {
+    return EDIT_SKILL_PRESETS['slapstick-pantomime-3d'];
   }
   if (project?.videoGenre === '3d-animation' || project?.dialogueMode || project?.model3dStyle) {
     return EDIT_SKILL_PRESETS['storytelling-3d'];

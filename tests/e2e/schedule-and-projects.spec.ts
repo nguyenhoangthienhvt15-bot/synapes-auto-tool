@@ -35,6 +35,10 @@ test.describe('Lịch phát sóng & Khung giờ vàng Goldtime', () => {
     await expect(scheduleNav).toBeVisible({ timeout: 10000 });
     await scheduleNav.click();
 
+    await expect(page.locator('body')).toContainText('Lịch Phát Sóng Video');
+    const weeklyTab = page.locator('button:has-text("Lịch Tuần")').first();
+    await expect(weeklyTab).toBeVisible({ timeout: 5000 });
+    await weeklyTab.click();
     await expect(page.locator('body')).toContainText('Khung Giờ');
   });
 });

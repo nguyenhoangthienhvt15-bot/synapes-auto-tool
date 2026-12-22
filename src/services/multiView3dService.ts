@@ -160,7 +160,7 @@ export function computeGeometryConfidence(
       pct: 0,
       viewCount: 0,
       hasFront: false,
-      recommendedEngine: 'Chưa chọn động cơ',
+      recommendedEngine: 'Sẵn sàng: Hugging Face ZeroGPU • Free (hoặc tải ảnh Multi-View)',
       label: '0% • Tải lên 1–5 ảnh (bắt buộc Khe 1 Chính diện)',
     };
   }

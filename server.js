@@ -4,9 +4,14 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
-import { handleStudioApiRequest, IP_BLACKLIST, getTrustedClientIp, initPersistentVaultOnBoot } from './server/studioBackendEngine.mjs';
+import { handleStudioApiRequest, IP_BLACKLIST, getTrustedClientIp, initPersistentVaultOnBoot, resolveDataDir, runDueScheduledPublishes } from './server/studioBackendEngine.mjs';
 import { flushPgVaultMirrorQueue, getPgVaultStatus } from './server/dbVaultStore.mjs';
+import { logStructured, createRequestId } from './server/middleware/logger.mjs';
+import { pruneExpiredDataFiles } from './server/middleware/logRetention.mjs';
+
+const gzipAsync = promisify(zlib.gzip);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -56,8 +61,39 @@ const COMPRESSIBLE_EXTS = new Set([
   '.map',
 ]);
 
-// High-speed in-memory buffer cache for static assets (< 5MB)
+// High-speed in-memory buffer cache for static assets (< 5MB per file, bounded to 64MB total RAM)
 const fileCache = new Map();
+const MAX_FILE_CACHE_BYTES = 64 * 1024 * 1024;
+const MAX_FILE_CACHE_ENTRIES = 200;
+let fileCacheTotalBytes = 0;
+
+function evictFileCacheForBudget(incomingBytes) {
+  while (
+    fileCache.size >= MAX_FILE_CACHE_ENTRIES ||
+    (fileCacheTotalBytes + incomingBytes > MAX_FILE_CACHE_BYTES && fileCache.size > 0)
+  ) {
+    const oldestKey = fileCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = fileCache.get(oldestKey);
+    fileCache.delete(oldestKey);
+    if (evicted?.totalBytes) {
+      fileCacheTotalBytes = Math.max(0, fileCacheTotalBytes - evicted.totalBytes);
+    }
+  }
+}
+
+function storeInFileCache(cacheKey, item) {
+  const existing = fileCache.get(cacheKey);
+  if (existing?.totalBytes) {
+    fileCacheTotalBytes = Math.max(0, fileCacheTotalBytes - existing.totalBytes);
+    fileCache.delete(cacheKey);
+  }
+  evictFileCacheForBudget(item.totalBytes);
+  if (fileCacheTotalBytes + item.totalBytes <= MAX_FILE_CACHE_BYTES) {
+    fileCache.set(cacheKey, item);
+    fileCacheTotalBytes += item.totalBytes;
+  }
+}
 
 function getCachedFile(filePath, ext) {
   try {
@@ -80,16 +116,44 @@ function getCachedFile(filePath, ext) {
         buffer,
         gzipBuffer,
         size: stat.size,
+        totalBytes: buffer.length + (gzipBuffer ? gzipBuffer.length : 0),
         etag,
         mtime: stat.mtimeMs,
       };
-      // Keep cache size bounded
-      while (fileCache.size >= 200) {
-        const oldestKey = fileCache.keys().next().value;
-        if (oldestKey !== undefined) fileCache.delete(oldestKey);
-        else break;
-      }
-      fileCache.set(cacheKey, item);
+      storeInFileCache(cacheKey, item);
+      return item;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function getCachedFileAsync(filePath, ext, stat) {
+  try {
+    const fileStat = stat || (await fs.promises.stat(filePath));
+    const cacheKey = `${filePath}:${fileStat.mtimeMs}`;
+    const cached = fileCache.get(cacheKey);
+    if (cached) {
+      fileCache.delete(cacheKey);
+      fileCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    if (fileStat.size <= 5 * 1024 * 1024) {
+      const buffer = await fs.promises.readFile(filePath);
+      const isCompressible = COMPRESSIBLE_EXTS.has(ext);
+      const gzipBuffer = isCompressible ? await gzipAsync(buffer, { level: 6 }) : null;
+      const etag = `"${fileStat.size.toString(16)}-${Math.floor(fileStat.mtimeMs).toString(16)}"`;
+      const item = {
+        buffer,
+        gzipBuffer,
+        size: fileStat.size,
+        totalBytes: buffer.length + (gzipBuffer ? gzipBuffer.length : 0),
+        etag,
+        mtime: fileStat.mtimeMs,
+      };
+      storeInFileCache(cacheKey, item);
       return item;
     }
     return null;
@@ -314,14 +378,8 @@ function getLockoutHtml(clientIp, bannedUntilIso, cspNonce = '') {
           feedback.style.color = '#4ade80';
           feedback.innerText = '✓ Xác thực thành công! Đang giải phóng IP và tải lại hệ thống...';
 
-          try {
-            localStorage.setItem('synapes_dev_bypass', '1');
-            sessionStorage.setItem('synapes_dev_bypass', '1');
-            if (data.token) localStorage.setItem('synapes_bypass_token', data.token);
-          } catch {}
-
           setTimeout(() => {
-            window.location.href = window.location.origin + window.location.pathname + '?bypass_anti_tamper=1';
+            window.location.href = window.location.origin + window.location.pathname;
           }, 600);
         } else {
           feedback.style.display = 'block';
@@ -438,7 +496,7 @@ const server = http.createServer(async (req, res) => {
   }
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' https://docs.google.com https://*.googleusercontent.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' blob: data: https: wss:; object-src 'self' blob: data:; frame-src 'self' blob: data: https://www.youtube.com https://www.youtube-nocookie.com https://www.tiktok.com https://www.instagram.com https://www.facebook.com https://player.vimeo.com; frame-ancestors 'self';"
+    "default-src 'self'; script-src 'self' https://docs.google.com https://*.googleusercontent.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' blob: data: https://synapes-auto-tool-web-service.onrender.com https://generativelanguage.googleapis.com https://api.openai.com https://api.groq.com https://api.anthropic.com https://api.deepseek.com https://api.x.ai https://api.elevenlabs.io https://www.googleapis.com https://graph.facebook.com https://open.tiktokapis.com https://docs.google.com https://script.google.com https://script.googleusercontent.com https://fonts.googleapis.com https://fonts.gstatic.com https://*.trycloudflare.com; object-src 'self' blob: data:; frame-src 'self' blob: data: https://www.youtube.com https://www.youtube-nocookie.com https://www.tiktok.com https://www.instagram.com https://www.facebook.com https://player.vimeo.com; frame-ancestors 'self';"
   );
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('Keep-Alive', 'timeout=65, max=1000');
@@ -541,6 +599,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Unified Studio Backend API (/api/topic-research, /api/image-search, /api/image-proxy, /api/llm-generate, /api/tts)
+  if (cleanUrl.startsWith('/api/')) {
+    const reqId = createRequestId();
+    const startedAt = Date.now();
+    res.setHeader('X-Request-Id', reqId);
+    res.on('finish', () => {
+      logStructured(res.statusCode >= 500 ? 'error' : 'info', 'api.request', {
+        requestId: reqId,
+        method: req.method,
+        path: cleanUrl,
+        status: res.statusCode,
+        latencyMs: Date.now() - startedAt,
+      });
+    });
+  }
   if (await handleStudioApiRequest(req, res)) {
     return;
   }
@@ -570,10 +642,10 @@ const server = http.createServer(async (req, res) => {
 
   let stat;
   try {
-    stat = fs.statSync(filePath);
+    stat = await fs.promises.stat(filePath);
     if (stat.isDirectory()) {
       filePath = path.join(filePath, 'index.html');
-      stat = fs.statSync(filePath);
+      stat = await fs.promises.stat(filePath);
     }
   } catch {
     // Never mask a missing JS/CSS/image/asset behind index.html (causes MIME module crash)
@@ -588,7 +660,7 @@ const server = http.createServer(async (req, res) => {
 
     filePath = path.join(DIST_DIR, 'index.html');
     try {
-      stat = fs.statSync(filePath);
+      stat = await fs.promises.stat(filePath);
     } catch {
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('500 Build Not Found: Please run `npm run build` before starting web service.');
@@ -619,8 +691,8 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   }
 
-  // High-performance cached serving
-  const cached = getCachedFile(filePath, ext);
+  // High-performance cached serving (async non-blocking)
+  const cached = await getCachedFileAsync(filePath, ext, stat);
   const etag = cached ? cached.etag : `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   res.setHeader('ETag', etag);
 
@@ -710,14 +782,50 @@ await initPersistentVaultOnBoot().catch((err) => {
   console.warn('[SYNAPES Boot Vault] Continuing with local filesystem:', err?.message || err);
 });
 
+async function runStartupLogRetention() {
+  const dataRoot = resolveDataDir();
+  const [incRes, mailRes] = await Promise.all([
+    pruneExpiredDataFiles(path.join(dataRoot, 'incidents'), { maxAgeDays: 30, maxFiles: 150 }),
+    pruneExpiredDataFiles(path.join(dataRoot, 'mail_outbox'), { maxAgeDays: 30, maxFiles: 200 }),
+  ]);
+  if (incRes.deleted > 0 || mailRes.deleted > 0) {
+    logStructured('info', 'log_retention.pruned', {
+      incidentsDeleted: incRes.deleted,
+      mailOutboxDeleted: mailRes.deleted,
+    });
+  }
+}
+
+void runStartupLogRetention();
+setInterval(() => {
+  void runStartupLogRetention();
+}, 6 * 60 * 60 * 1000).unref();
+
+if (process.env.VITEST !== 'true') {
+  setInterval(() => {
+    void runDueScheduledPublishes().catch((err) => {
+      logStructured('warn', 'scheduler.sweep_failed', { error: String(err?.message || err) });
+    });
+  }, 60 * 1000).unref();
+}
+
 server.listen(PORT, HOST, () => {
-  console.log(`[SYNAPES Studio Web Service] running at http://${HOST}:${PORT}`);
-  console.log(`Serving static bundle from: ${DIST_DIR}`);
-  console.log(`Environment: ${process.env.NODE_ENV || 'production'}`);
+  logStructured('info', 'server.listening', {
+    host: HOST,
+    port: PORT,
+    distDir: DIST_DIR,
+    env: process.env.NODE_ENV || 'production',
+  });
 });
 
 process.on('uncaughtException', (err) => {
-  console.error('[SYNAPES Server UncaughtException]', err?.stack || err);
+  logStructured('error', 'server.uncaught_exception', {
+    message: String(err?.message || err),
+    stack: String(err?.stack || ''),
+  });
+  if (process.env.VITEST !== 'true') {
+    void handleGracefulShutdown('uncaughtException', 1);
+  }
 });
 
 process.on('unhandledRejection', (reason) => {
@@ -725,10 +833,10 @@ process.on('unhandledRejection', (reason) => {
 });
 
 let isShuttingDown = false;
-async function handleGracefulShutdown(signalName) {
+async function handleGracefulShutdown(signalName, exitCode = 0) {
   if (isShuttingDown) return;
   isShuttingDown = true;
-  console.log(`Received ${signalName}, flushing persistent vault writes & closing Web Service server...`);
+  console.log(`Received ${signalName}, flushing persistent vault writes & closing Web Service server (code=${exitCode})...`);
   try {
     const flushRes = await flushPgVaultMirrorQueue(4500);
     if (flushRes.flushed > 0) {
@@ -737,8 +845,8 @@ async function handleGracefulShutdown(signalName) {
   } catch (err) {
     console.warn('[SYNAPES PG Vault] Shutdown flush warning:', err?.message || err);
   }
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 5000).unref();
+  server.close(() => process.exit(exitCode));
+  setTimeout(() => process.exit(exitCode), 5000).unref();
 }
 
 process.on('SIGTERM', () => {

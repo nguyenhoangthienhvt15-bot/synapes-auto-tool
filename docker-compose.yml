@@ -3,6 +3,7 @@
 
 services:
   redis:
+    profiles: ["cloud-swarm"]
     image: redis:7-alpine
     restart: unless-stopped
     command: redis-server --appendonly yes
@@ -15,6 +16,7 @@ services:
       - synapes_cloud
 
   litellm:
+    profiles: ["cloud-swarm"]
     image: ghcr.io/berriai/litellm:main-stable
     restart: unless-stopped
     volumes:
@@ -32,6 +34,7 @@ services:
       - synapes_cloud
 
   swarm-orchestrator:
+    profiles: ["cloud-swarm"]
     build:
       context: ./services/swarm-agent
       dockerfile: Dockerfile
@@ -63,11 +66,6 @@ services:
       PORT: ${PORT:-10000}
       TRUST_PROXY: "1"
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:4173,http://127.0.0.1:4173}
-      REDIS_URL: redis://redis:6379/0
-      SWARM_AGENT_URL: http://swarm-orchestrator:8000
-      SWARM_INTERNAL_TOKEN: ${SWARM_INTERNAL_TOKEN:?Set SWARM_INTERNAL_TOKEN in .env}
-      LITELLM_GATEWAY_URL: http://litellm:4000
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in .env}
       COMFYUI_WORKER_URL: ${COMFYUI_WORKER_URL:-}
       MASTER_VAULT_KEY: ${MASTER_VAULT_KEY:?Set MASTER_VAULT_KEY in .env}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
@@ -78,11 +76,6 @@ services:
       - synapes_data:/app/data
     expose:
       - "10000"
-    depends_on:
-      redis:
-        condition: service_healthy
-      swarm-orchestrator:
-        condition: service_started
     networks:
       - synapes_cloud
 

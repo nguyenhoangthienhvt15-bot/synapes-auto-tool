@@ -2,9 +2,11 @@
 // Plaintext API keys stay encrypted in chrome.storage.local and never leave the browser unencrypted.
 
 const VAULT_STORAGE_KEY = 'synapes_encrypted_byok_vault_v1';
-const PBKDF2_ITERATIONS = 100000;
+const PBKDF2_ITERATIONS = 600000;
+const LEGACY_PBKDF2_ITERATIONS = 100000;
+const MIN_PASSPHRASE_LENGTH = 12;
 
-async function deriveAesKey(passphrase, saltBytes) {
+async function deriveAesKey(passphrase, saltBytes, iterations = PBKDF2_ITERATIONS) {
   const enc = new TextEncoder();
   const baseKey = await crypto.subtle.importKey(
     'raw',
@@ -17,7 +19,7 @@ async function deriveAesKey(passphrase, saltBytes) {
     {
       name: 'PBKDF2',
       salt: saltBytes,
-      iterations: PBKDF2_ITERATIONS,
+      iterations,
       hash: 'SHA-256',
     },
     baseKey,
@@ -28,18 +30,19 @@ async function deriveAesKey(passphrase, saltBytes) {
 }
 
 export async function saveEncryptedVault(passphrase, payloadObj) {
-  if (!passphrase || passphrase.length < 4) {
-    throw new Error('Passphrase must be at least 4 characters.');
+  if (!passphrase || String(passphrase).length < MIN_PASSPHRASE_LENGTH) {
+    throw new Error('Passphrase must be at least 12 characters.');
   }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const aesKey = await deriveAesKey(passphrase, salt);
+  const aesKey = await deriveAesKey(passphrase, salt, PBKDF2_ITERATIONS);
   const encoded = new TextEncoder().encode(JSON.stringify(payloadObj));
   const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, encoded);
 
   const record = {
     salt: Array.from(salt),
     iv: Array.from(iv),
+    iterations: PBKDF2_ITERATIONS,
     ciphertext: Array.from(new Uint8Array(cipherBuf)),
     updatedAt: Date.now(),
   };
@@ -55,7 +58,8 @@ export async function unlockEncryptedVault(passphrase) {
   const salt = new Uint8Array(record.salt);
   const iv = new Uint8Array(record.iv);
   const cipherBytes = new Uint8Array(record.ciphertext);
-  const aesKey = await deriveAesKey(passphrase, salt);
+  const iterations = Number(record.iterations) >= 100000 ? Number(record.iterations) : LEGACY_PBKDF2_ITERATIONS;
+  const aesKey = await deriveAesKey(passphrase, salt, iterations);
   const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, cipherBytes);
   return JSON.parse(new TextDecoder().decode(plainBuf));
 }

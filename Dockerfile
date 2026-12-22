@@ -7,7 +7,7 @@ WORKDIR /app
 
 # Install build dependencies
 COPY package*.json ./
-RUN npm ci --prefer-offline --no-audit || npm install
+RUN npm ci --include=dev --prefer-offline --no-audit || npm install --include=dev
 
 # Build static assets
 COPY . .
@@ -23,6 +23,8 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=10000
 
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+
 # Copy runtime files
 COPY package*.json ./
 RUN npm ci --omit=dev --prefer-offline --no-audit || npm install --omit=dev
@@ -34,7 +36,9 @@ COPY server.js ./
 COPY server ./server
 COPY google-apps-script ./google-apps-script
 COPY workflows ./workflows
-RUN chown -R node:node /app
+COPY kaggle_workers ./kaggle_workers
+COPY scripts/kaggle_comfyui_worker.py ./scripts/kaggle_comfyui_worker.py
+RUN chown -R node:node /app && chmod -R 775 ./data
 
 USER node
 EXPOSE 10000

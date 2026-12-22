@@ -180,11 +180,11 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Center: Linear-style Studio Segmented Navigation */}
-      <div className="hidden xl:flex items-center min-w-0 flex-1 justify-center px-2 overflow-hidden">
+      <div className="hidden xl:flex items-center min-w-0 flex-1 justify-center px-1.5">
         <nav className="inline-flex items-center p-1 bg-zinc-100/90 rounded-lg border border-zinc-200/80 text-xs gap-0.5 whitespace-nowrap max-w-full overflow-x-auto scrollbar-none">
           <button
             onClick={() => onSelectView('pending-approval')}
-            className={`px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer flex items-center gap-1 whitespace-nowrap flex-shrink-0 ${
+            className={`px-1.5 2xl:px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer flex items-center gap-1 whitespace-nowrap flex-shrink-0 ${
               activeView === 'pending-approval' || activeView === 'review'
                 ? 'bg-white text-zinc-950 shadow-2xs border border-zinc-200/60 font-semibold'
                 : 'text-zinc-600 hover:text-zinc-950 hover:bg-zinc-200/50'

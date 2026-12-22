@@ -41,6 +41,23 @@ const ACTIVE_SESSION_KEY = 'synapes_active_user_session';
 const USER_DATA_PREFIX = 'synapes_user_profile_';
 const CLIENT_VAULT_PREFIX = 'enc:cli:v1:';
 
+// Per-session ephemeral entropy kept strictly in RAM (never written to localStorage/IndexedDB)
+const SESSION_RUNTIME_SALT = (() => {
+  try {
+    if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+      const buf = new Uint8Array(32);
+      globalThis.crypto.getRandomValues(buf);
+      return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {
+    // fallback below
+  }
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`;
+})();
+
+// RAM-only store for decrypted BYOK API keys/tokens during active tab session
+const MEMORY_AI_SECRETS = new Map<string, AIProviderConfig>();
+
 function deriveClientVaultStream(seedStr: string, length: number): Uint8Array {
   const out = new Uint8Array(length);
   let h1 = 0x811c9dc5;
@@ -63,7 +80,10 @@ export function sealClientSecret(plain: string | undefined, userCode: string): s
   const raw = String(plain || '').trim();
   if (!raw || raw.startsWith(CLIENT_VAULT_PREFIX)) return raw;
   const bytes = new TextEncoder().encode(raw);
-  const stream = deriveClientVaultStream(`SYNAPES_CLI_VAULT::${userCode.trim().toUpperCase()}`, bytes.length);
+  const stream = deriveClientVaultStream(
+    `SYNAPES_CLI_VAULT::${SESSION_RUNTIME_SALT}::${userCode.trim().toUpperCase()}`,
+    bytes.length
+  );
   const masked = new Uint8Array(bytes.length);
   for (let i = 0; i < bytes.length; i += 1) {
     masked[i] = bytes[i] ^ stream[i];
@@ -81,7 +101,10 @@ export function unsealClientSecret(stored: string | undefined, userCode: string)
     const bin = atob(b64);
     const masked = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i += 1) masked[i] = bin.charCodeAt(i);
-    const stream = deriveClientVaultStream(`SYNAPES_CLI_VAULT::${userCode.trim().toUpperCase()}`, masked.length);
+    const stream = deriveClientVaultStream(
+      `SYNAPES_CLI_VAULT::${SESSION_RUNTIME_SALT}::${userCode.trim().toUpperCase()}`,
+      masked.length
+    );
     const plain = new Uint8Array(masked.length);
     for (let i = 0; i < masked.length; i += 1) {
       plain[i] = masked[i] ^ stream[i];
@@ -90,6 +113,49 @@ export function unsealClientSecret(stored: string | undefined, userCode: string)
   } catch {
     return '';
   }
+}
+
+function stripAiConfigSecretsForDisk(aiConfig: AIProviderConfig | undefined): AIProviderConfig {
+  const base = aiConfig ? JSON.parse(JSON.stringify(aiConfig)) : { ...EMPTY_AI_CONFIG };
+  for (const [, v] of Object.entries(base)) {
+    if (v && typeof v === 'object') {
+      const rec = v as Record<string, unknown>;
+      if (typeof rec.apiKey === 'string') {
+        rec.apiKey = '';
+      }
+      if (typeof rec.apiToken === 'string') {
+        rec.apiToken = '';
+      }
+    }
+  }
+  return base as AIProviderConfig;
+}
+
+function mergeAiConfigWithMemorySecrets(
+  codeClean: string,
+  aiConfig: AIProviderConfig | undefined
+): AIProviderConfig {
+  const base = aiConfig ? JSON.parse(JSON.stringify(aiConfig)) : { ...EMPTY_AI_CONFIG };
+  const mem = MEMORY_AI_SECRETS.get(codeClean);
+  if (!mem) return base as AIProviderConfig;
+  const baseRec = base as Record<string, unknown>;
+  for (const [k, memVal] of Object.entries(mem)) {
+    if (memVal && typeof memVal === 'object') {
+      const memProvider = memVal as Record<string, unknown>;
+      const target =
+        baseRec[k] && typeof baseRec[k] === 'object'
+          ? (baseRec[k] as Record<string, unknown>)
+          : {};
+      if (typeof memProvider.apiKey === 'string' && memProvider.apiKey.trim()) {
+        target.apiKey = memProvider.apiKey;
+      }
+      if (typeof memProvider.apiToken === 'string' && memProvider.apiToken.trim()) {
+        target.apiToken = memProvider.apiToken;
+      }
+      baseRec[k] = target;
+    }
+  }
+  return base as AIProviderConfig;
 }
 
 function transformAiConfigSecrets(
@@ -288,6 +354,7 @@ export function clearActiveSession(): void {
       const codeUp = active.code.trim().toUpperCase();
       sessionStorage.removeItem(`synapes_auth_token_${codeUp}`);
       localStorage.removeItem(`synapes_auth_token_${codeUp}`);
+      MEMORY_AI_SECRETS.delete(codeUp);
     }
   } catch (err) {
     console.warn('Could not clear active session', err);
@@ -350,7 +417,10 @@ export function getUserProfile(
         code: codeClean,
         name: parsed.name || fallbackName,
         email: parsed.email || fallbackEmail,
-        aiConfig: transformAiConfigSecrets(sanitizedAiConfig, codeClean, unsealClientSecret),
+        aiConfig: mergeAiConfigWithMemorySecrets(
+          codeClean,
+          transformAiConfigSecrets(sanitizedAiConfig, codeClean, unsealClientSecret)
+        ),
         channels: sanitizedChannels,
         driveEmail: parsed.driveConnected ? (parsed.driveEmail || '') : '',
         driveConnected: !!parsed.driveConnected,
@@ -463,6 +533,8 @@ function ensureUnloadFlushHooks(): void {
   }
 }
 
+const inFlightProfileSyncControllers = new Map<string, AbortController>();
+
 export async function syncUserProfileToServer(
   code: string,
   explicitData?: UserProfileData,
@@ -472,11 +544,25 @@ export async function syncUserProfileToServer(
   if (!codeClean) return { success: false, error: 'Missing user code' };
   const payload = explicitData || getUserProfile(codeClean);
   pendingSyncPayloads.delete(codeClean);
+
+  const prevController = inFlightProfileSyncControllers.get(codeClean);
+  if (prevController && !opts?.keepalive) {
+    prevController.abort();
+  }
+  const controller = new AbortController();
+  if (!opts?.keepalive) {
+    inFlightProfileSyncControllers.set(codeClean, controller);
+  }
+  const timeoutId =
+    !opts?.keepalive && typeof setTimeout === 'function'
+      ? setTimeout(() => controller.abort(), 15000)
+      : null;
+
   try {
     const resp = await fetch('/api/user/profile-backup', {
       method: 'POST',
       credentials: 'include',
-      ...(opts?.keepalive ? { keepalive: true } : {}),
+      ...(opts?.keepalive ? { keepalive: true } : { signal: controller.signal }),
       headers: {
         'Content-Type': 'application/json',
         ...getAuthHeaders(codeClean),
@@ -509,6 +595,11 @@ export async function syncUserProfileToServer(
     return { success: false, error: data?.error || `HTTP ${resp.status}` };
   } catch (err) {
     return { success: false, error: String(err) };
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (inFlightProfileSyncControllers.get(codeClean) === controller) {
+      inFlightProfileSyncControllers.delete(codeClean);
+    }
   }
 }
 
@@ -682,13 +773,14 @@ export async function restoreUserProfileFromServer(
           lastBackupChecksum: data.sha256Checksum,
         },
       };
-      const sealedForStorage: UserProfileData = {
+      MEMORY_AI_SECRETS.set(codeClean, JSON.parse(JSON.stringify(merged.aiConfig)));
+      const diskSafeForStorage: UserProfileData = {
         ...merged,
-        aiConfig: transformAiConfigSecrets(merged.aiConfig, codeClean, sealClientSecret),
+        aiConfig: stripAiConfigSecretsForDisk(merged.aiConfig),
       };
-      void saveAccountProfileToIdb(codeClean, sealedForStorage);
+      void saveAccountProfileToIdb(codeClean, diskSafeForStorage);
       try {
-        localStorage.setItem(storageKey, JSON.stringify(sealedForStorage));
+        localStorage.setItem(storageKey, JSON.stringify(diskSafeForStorage));
       } catch {
         // IndexedDB holds the full unpruned copy; ignore localStorage 5MB limit on restore
       }
@@ -768,7 +860,10 @@ export function saveUserProfile(
         existing = {
           ...existing,
           ...parsed,
-          aiConfig: transformAiConfigSecrets(parsed.aiConfig, codeClean, unsealClientSecret),
+          aiConfig: mergeAiConfigWithMemorySecrets(
+            codeClean,
+            transformAiConfigSecrets(parsed.aiConfig, codeClean, unsealClientSecret)
+          ),
         };
       }
     }
@@ -781,16 +876,17 @@ export function saveUserProfile(
     ...data,
     code: codeClean,
   };
-  const sealedUpdated: UserProfileData = {
+  MEMORY_AI_SECRETS.set(codeClean, JSON.parse(JSON.stringify(updated.aiConfig || EMPTY_AI_CONFIG)));
+  const diskSafeUpdated: UserProfileData = {
     ...updated,
-    aiConfig: transformAiConfigSecrets(updated.aiConfig, codeClean, sealClientSecret),
+    aiConfig: stripAiConfigSecretsForDisk(updated.aiConfig),
   };
 
-  // Luôn lưu bản đầy đủ (không cắt media) vào IndexedDB dung lượng lớn miễn phí theo từng tài khoản
-  void saveAccountProfileToIdb(codeClean, sealedUpdated);
+  // Lưu bản đã làm sạch khóa API (zero client-side secret on disk) vào IndexedDB & localStorage; khóa thật đồng bộ lên Vault server AES-256-GCM
+  void saveAccountProfileToIdb(codeClean, diskSafeUpdated);
 
   try {
-    localStorage.setItem(storageKey, JSON.stringify(sealedUpdated));
+    localStorage.setItem(storageKey, JSON.stringify(diskSafeUpdated));
   } catch (err) {
     console.warn(`LocalStorage quota exceeded for ${codeClean}, keeping full media in IndexedDB & pruning localStorage mirror`, err);
     const pruneTransientMedia = (p: Project): Project => ({
@@ -804,14 +900,14 @@ export function saveUserProfile(
       })),
     });
     try {
-      const prunedOlderProjects = (sealedUpdated.projects || []).map((p, idx) =>
+      const prunedOlderProjects = (diskSafeUpdated.projects || []).map((p, idx) =>
         idx > 5 ? pruneTransientMedia(p) : p
       );
-      localStorage.setItem(storageKey, JSON.stringify({ ...sealedUpdated, projects: prunedOlderProjects }));
+      localStorage.setItem(storageKey, JSON.stringify({ ...diskSafeUpdated, projects: prunedOlderProjects }));
     } catch {
       try {
-        const prunedAllProjects = (sealedUpdated.projects || []).map(pruneTransientMedia);
-        localStorage.setItem(storageKey, JSON.stringify({ ...sealedUpdated, projects: prunedAllProjects }));
+        const prunedAllProjects = (diskSafeUpdated.projects || []).map(pruneTransientMedia);
+        localStorage.setItem(storageKey, JSON.stringify({ ...diskSafeUpdated, projects: prunedAllProjects }));
       } catch {
         // IndexedDB & server sync already hold the complete profile
       }
@@ -884,7 +980,10 @@ export async function hydrateFullAccountProfileFromLocalVault(
     }
     mergedProjects = Array.from(byId.values());
     if (idbProfile.aiConfig) {
-      mergedAiConfig = transformAiConfigSecrets(idbProfile.aiConfig, codeClean, unsealClientSecret);
+      mergedAiConfig = mergeAiConfigWithMemorySecrets(
+        codeClean,
+        transformAiConfigSecrets(idbProfile.aiConfig, codeClean, unsealClientSecret)
+      );
     }
   }
 

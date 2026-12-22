@@ -45,10 +45,14 @@ public/reports/
 !dist/**/*.webm
 !src/assets/*.png
 scratch/
+_local_artifacts/
 Nghiem_Thu_VoiceStudio/
 __pycache__/
 *.pyc
+playwright-report/
+test-results/
+read.md
 
 
-# GitHub Actions workflows (current PAT lacks workflow scope)
-.github/workflows/
+# NOTE: .github/workflows/ is tracked in Git so CI Quality Gate runs automatically.
+# (If pushing with a PAT lacking `workflow` scope, grant `workflow` scope to the token.)

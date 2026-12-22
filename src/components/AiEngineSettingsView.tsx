@@ -16,6 +16,7 @@ import {
   VIDEO_AI_ENGINE_PRESETS,
 } from '../services/aiModelDiscoveryService';
 import { ProviderBrandLogo, AiModelDropdown } from './AiProviderDropdown';
+import { getAuthHeaders } from '../services/userProfileService';
 
 interface AiEngineSettingsViewProps {
   currentUser?: UserAccount | null;
@@ -134,6 +135,44 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
   const [showKey, setShowKey] = useState<Record<string, boolean>>({});
   const [testResult, setTestResult] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState(false);
+  const [isCheckingComfyHealth, setIsCheckingComfyHealth] = useState(false);
+  const [comfyHealthReport, setComfyHealthReport] = useState<{
+    ok: boolean;
+    error?: string;
+    gpus?: Array<{ name: string; vramTotalGb: number; vramFreeGb: number }>;
+    nodeCapabilities?: Array<{ node: string; installed: boolean }>;
+  } | null>(null);
+
+  const handleCheckComfyUiHealth = async () => {
+    const urlClean = videoAiWorkerUrl.trim();
+    if (!urlClean || isCheckingComfyHealth) return;
+    setIsCheckingComfyHealth(true);
+    setComfyHealthReport(null);
+    try {
+      const resp = await fetch('/api/video-ai/comfyui-health', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({ workerUrl: urlClean }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || json?.ok === false) {
+        setComfyHealthReport({
+          ok: false,
+          error: json?.error || `ComfyUI Worker trả lỗi HTTP ${resp.status}`,
+        });
+      } else {
+        setComfyHealthReport(json);
+      }
+    } catch (err) {
+      setComfyHealthReport({ ok: false, error: String((err as Error)?.message || err) });
+    } finally {
+      setIsCheckingComfyHealth(false);
+    }
+  };
 
   const threeDProvider = currentDraft.threeDProvider;
   const setThreeDProvider = (v: Byok3DEngineProvider) => updateDraft((d) => ({ ...d, threeDProvider: v }));
@@ -701,7 +740,7 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                       <span className="w-2 h-2 rounded-full bg-emerald-500 flex-shrink-0" title="Động cơ mặc định" />
                     )}
                   </div>
-                  <div className="text-[10px] text-zinc-500 font-mono truncate">
+                  <div className="text-[10px] text-zinc-500 font-mono line-clamp-2 leading-snug">
                     {prov.vendor}
                   </div>
                   <div className="mt-2 pt-1 border-t border-black/5 flex items-center justify-between text-[9px] font-mono">
@@ -1434,6 +1473,16 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                     )}
 
                     <div className="md:col-span-3 flex items-center justify-end gap-2">
+                      {videoAiProvider === 'comfyui-kaggle-gpu' && (
+                        <button
+                          type="button"
+                          disabled={isCheckingComfyHealth || !videoAiWorkerUrl.trim()}
+                          onClick={() => void handleCheckComfyUiHealth()}
+                          className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-zinc-100 disabled:opacity-40 border border-black/15 text-zinc-800 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          {isCheckingComfyHealth ? 'Đang quét...' : 'Kiểm tra Node'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={handleSaveVideoAiEngineOnly}
@@ -1443,6 +1492,66 @@ export const AiEngineSettingsView: React.FC<AiEngineSettingsViewProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {videoAiProvider === 'comfyui-kaggle-gpu' && (
+                    <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/[0.08] space-y-2 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-zinc-900">
+                          Bộ Khởi Động Nhanh 100% Miễn Phí ($0 Kaggle Dual-T4 30h/tuần):
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <a
+                            href="/api/video-ai/free-kit/kaggle-notebook"
+                            download="SYNAPES_Free_Pixar3D_FLF2V_MMAudio_2xT4.ipynb"
+                            className="px-2 py-0.5 rounded bg-white hover:bg-zinc-100 border border-black/10 text-zinc-800 font-medium"
+                          >
+                            Tải Notebook (.ipynb)
+                          </a>
+                          <a
+                            href="/api/video-ai/free-kit/workflow"
+                            download="comfyui_pixar_3d_flf2v_mmaudio_free.json"
+                            className="px-2 py-0.5 rounded bg-white hover:bg-zinc-100 border border-black/10 text-zinc-800 font-medium"
+                          >
+                            Tải Workflow FLF2V (.json)
+                          </a>
+                          <a
+                            href="/api/video-ai/free-kit/worker-script"
+                            download="kaggle_comfyui_worker.py"
+                            className="px-2 py-0.5 rounded bg-white hover:bg-zinc-100 border border-black/10 text-zinc-800 font-medium"
+                          >
+                            Script Python
+                          </a>
+                        </div>
+                      </div>
+                      {comfyHealthReport && (
+                        <div className="text-[10.5px] font-mono bg-white p-2 rounded border border-black/[0.06] space-y-1">
+                          {comfyHealthReport.ok ? (
+                            <>
+                              <div className="text-emerald-700 font-semibold">
+                                ComfyUI Online ✓ {comfyHealthReport.gpus?.map((g) => `${g.name} (${g.vramTotalGb}GB)`).join(' • ')}
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {(comfyHealthReport.nodeCapabilities || []).map((nc) => (
+                                  <span
+                                    key={nc.node}
+                                    className={`px-1.5 py-0.2 rounded border ${
+                                      nc.installed
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                    }`}
+                                  >
+                                    {nc.node}: {nc.installed ? '✓' : 'Thiếu'}
+                                  </span>
+                                ))}
+                              </div>
+                            </>
+                          ) : (
+                            <div className="text-rose-700">{comfyHealthReport.error}</div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })()}

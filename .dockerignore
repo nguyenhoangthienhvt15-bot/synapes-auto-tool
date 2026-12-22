@@ -4,4 +4,8 @@ dist
 .vscode
 *.log
 .env*
+data
+playwright-report
+test-results
+read.md
 

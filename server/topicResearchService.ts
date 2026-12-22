@@ -1,7 +1,10 @@
 import { z } from 'zod';
 
 /**
- * Schema ràng buộc nguồn gốc dữ liệu Internet (Strict Data Provenance - chống tráo nhãn)
+ * Schema ràng buộc nguồn gốc dữ liệu Internet (Strict Data Provenance - chống tráo nhãn).
+ * Lưu ý kiến trúc: Module chuẩn hóa TypeScript + Zod đang được kiểm chứng qua Vitest
+ * (`anti-fake-activity.test.ts`, `reality-audit-remediation.test.ts`, `security-hardening-session2.test.ts`);
+ * runtime `.mjs` hiện xử lý trực tiếp tại `server/studioBackendEngine.mjs`.
  */
 export const VerifiedNewsItemSchema = z.object({
   title: z.string(),

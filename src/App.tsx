@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, Suspense } from 'react';
+import { useState, useEffect, useRef, Suspense } from 'react';
 import {
   Project, UserAccount, EngineerSheetRow, Skill, AIProviderConfig, AIProviderId, ConnectedChannelAccount
 } from './types';
@@ -205,6 +205,7 @@ export function App() {
 
   // Modals
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [preselectedSkillId, setPreselectedSkillId] = useState<string | null>(null);
   const [policyModalType, setPolicyModalType] = useState<string | null>(null);
   const [toastNotification, setToastNotification] = useState<string | null>(null);
 
@@ -763,7 +764,7 @@ export function App() {
     showToast('🗑️ Đã xóa dự án video khỏi danh sách lưu trữ.');
   };
 
-  const handleUpdateAiConfig = (newConfig: AIProviderConfig) => {
+  const handleUpdateAiConfig = (newConfig: AIProviderConfig, silent = false) => {
     setAiConfig(newConfig);
     if (newConfig.activeProvider) {
       setSelectedAiProvider(newConfig.activeProvider);
@@ -777,7 +778,9 @@ export function App() {
         driveConnected: isDriveConnected,
       });
     }
-    showToast('Cài đặt API Keys AI đã được lưu an toàn.');
+    if (!silent) {
+      showToast('Cài đặt API Keys AI đã được lưu an toàn.');
+    }
   };
 
   const handleUpdateChannels = (newChannels: ConnectedChannelAccount[], silent = false) => {
@@ -960,7 +963,7 @@ export function App() {
                 isCollapsed={false}
                 onSelectAiProvider={(prov) => {
                   setSelectedAiProvider(prov);
-                  handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as AIProviderId });
+                  handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as AIProviderId }, true);
                 }}
                 onSelectView={handleNavigateView}
                 onOpenCreateModal={() => {
@@ -990,7 +993,7 @@ export function App() {
           onToggleCollapse={handleToggleSidebar}
           onSelectAiProvider={(prov) => {
             setSelectedAiProvider(prov);
-            handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as AIProviderId });
+            handleUpdateAiConfig({ ...aiConfig, activeProvider: prov as AIProviderId }, true);
           }}
           onSelectView={handleNavigateView}
           onOpenCreateModal={() => {
@@ -1024,8 +1027,11 @@ export function App() {
                   activeView === 'review') ? (
                 <ProjectReviewWorkspace
                   project={selectedProject}
+                  allProjects={projects}
                   aiConfig={aiConfig}
+                  onUpdateAiConfig={handleUpdateAiConfig}
                   onUpdateProject={handleUpdateProject}
+                  onCreateNextLinkedEpisode={handleCreateProject}
                   onDeleteProject={handleDeleteProject}
                   onOpenStitcherStudio={(p) => setStitcherProject(p)}
                   onBackToList={() => setActiveView('in-progress')}
@@ -1123,6 +1129,15 @@ export function App() {
               <SkillsManagerView
                 skills={skills}
                 onBack={() => setActiveView('pending-approval')}
+                onApplySkill={(skillId) => {
+                  setPreselectedSkillId(skillId);
+                  if (!currentUser || !currentUser.isLoggedIn) {
+                    showToast('⚠️ Vui lòng đăng nhập tài khoản để tạo dự án video với Skill này.');
+                    setIsAuthModalOpen(true);
+                    return;
+                  }
+                  setIsCreateModalOpen(true);
+                }}
                 onAddSkill={(s) => {
                   setSkills([...skills, s]);
                   showToast(`Đã thêm skill [${s.name}].`);
@@ -1272,6 +1287,7 @@ export function App() {
         <Suspense fallback={null}>
           <MultiClipStitcherStudio
             project={stitcherProject}
+            allProjects={projects}
             onClose={() => setStitcherProject(null)}
             onFinishStitching={handleFinishStitching}
           />
@@ -1284,9 +1300,14 @@ export function App() {
           <CreateProjectModal
             skills={skills}
             aiConfig={aiConfig}
+            existingProjects={projects}
+            initialSkillId={preselectedSkillId || undefined}
             userPlanTier={effectivePlanTier}
             onUpdateAiConfig={handleUpdateAiConfig}
-            onClose={() => setIsCreateModalOpen(false)}
+            onClose={() => {
+              setIsCreateModalOpen(false);
+              setPreselectedSkillId(null);
+            }}
             onCreateProject={handleCreateProject}
             onAddSkill={(newSkill) => {
               setSkills((prev) => [newSkill, ...prev.filter((item) => item.id !== newSkill.id)]);

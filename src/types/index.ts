@@ -90,7 +90,7 @@ export type VfxOverlayType = 'film-grain' | 'light-leak' | 'vignette' | 'anamorp
 export type SubtitleStyle = 'hormozi' | 'capcut' | 'netflix' | 'cyberpunk' | 'apple-minimal' | 'off';
 export type SubtitlePosition = 'bottom' | 'center' | 'top';
 export type VideoGenre = 'news-broadcast' | 'documentary' | 'apple-keynote' | 'finance-analysis' | 'viral-social' | '3d-animation';
-export type EditSkillPresetId = 'cinema-doc' | 'broadcast-24h' | 'viral-retention' | 'apple-keynote' | 'storytelling-3d';
+export type EditSkillPresetId = 'cinema-doc' | 'broadcast-24h' | 'viral-retention' | 'apple-keynote' | 'storytelling-3d' | 'slapstick-pantomime-3d';
 export type CameraDialogueAngle = 'master-shot' | 'shot-reverse-shot' | 'over-the-shoulder' | 'close-up-speaker' | 'two-shot';
 
 export interface CharacterActor {
@@ -170,6 +170,128 @@ export interface StoryboardScene {
   videoJobId?: string;
   videoJobStatus?: 'idle' | 'queued' | 'processing' | 'rate_limited' | 'completed' | 'failed';
   videoProvider?: string;
+  referenceImageUrls?: string[];
+  endFrameImageUrl?: string;
+  characterIds?: string[];
+  takes?: SceneTakeVariant[];
+  activeTakeId?: string;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  playbackRate?: number;
+  foleyCues?: FoleySfxCue[];
+  generateNativeAudio?: boolean;
+  keyframeProvider?: FreeImageKeyframeProvider;
+  negativePrompt?: string;
+  continuitySeed?: number;
+  multiAi3dSpec?: MultiAi3dDetailProfile;
+}
+
+export type MultiAi3dDetailTier = 'standard-3d' | 'cinema-pbr-3d' | 'ultra-micro-3d';
+
+export type CameraMotionVector =
+  | 'dolly-in'
+  | 'dolly-out'
+  | 'orbit'
+  | 'pan-right'
+  | 'pan-left'
+  | 'crane-up'
+  | 'fpv-zoom';
+
+export interface MultiAi3dDetailProfile {
+  detailTier: MultiAi3dDetailTier;
+  geometryLock: string;
+  pbrMaterialSpec: string;
+  lightingSpec: string;
+  opticalLensSpec: string;
+  physicsMotionSpec: string;
+  negativePrompt: string;
+  providerAdapter: string;
+  compiledPrompt: string;
+  continuitySeed: number;
+  detailScore: number;
+}
+
+export interface VideoContinuityBible {
+  seriesId: string;
+  seriesTitle: string;
+  episodeIndex: number;
+  parentProjectId?: string;
+  sealedDurationSec: number;
+  seedBase: number;
+  environmentAnchor: string;
+  colorPaletteAnchor: string;
+  lightingMood: 'volumetric' | 'cyberpunk' | 'rembrandt' | 'studio-clean' | 'golden-hour';
+  framingMode: '16:9' | '9:16' | '4:5' | '4:3-pillarbox';
+  model3dStyle?: Model3DStyleId;
+  pantomimeMode?: boolean;
+  cameraExitVector: CameraMotionVector;
+  recommendedEntryVector: CameraMotionVector;
+  terminalFrameUrl?: string;
+  terminalNarrativeBeat: string;
+  nextEpisodeHook: string;
+  audioMotif?: string;
+  characterNames: string[];
+  updatedAt: string;
+}
+
+export interface ContinuityCheckCriterion {
+  id: string;
+  label: string;
+  score: number;
+  maxScore: number;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ContinuityCompatibilityReport {
+  totalScore: number;
+  grade: 'seamless' | 'good' | 'partial' | 'mismatch';
+  criteria: ContinuityCheckCriterion[];
+  recommendations: string[];
+}
+
+export type FreeImageKeyframeProvider =
+  | 'pollinations-flux'
+  | 'huggingface-flux'
+  | 'gemini-free-image'
+  | 'comfyui-kaggle-gpu';
+
+export interface CharacterSheetEntry {
+  id: string;
+  name: string;
+  visualAnchor: string;
+  referenceImageUrl: string;
+  provider?: FreeImageKeyframeProvider;
+  createdAt?: string;
+}
+
+export interface SceneTakeVariant {
+  id: string;
+  takeIndex: number;
+  seed: number;
+  provider: string;
+  videoUrl: string;
+  jobId?: string;
+  createdAt: string;
+}
+
+export type FoleySfxType =
+  | 'water_splash'
+  | 'boing_stretch'
+  | 'whoosh_launch'
+  | 'mud_slide'
+  | 'frog_croak'
+  | 'bonk_impact'
+  | 'creak_tension'
+  | 'sparkle_victory'
+  | 'suspense_sting';
+
+export interface FoleySfxCue {
+  id: string;
+  type: FoleySfxType;
+  label: string;
+  offsetSec: number;
+  volume?: number;
 }
 
 export interface ProjectMetadata {
@@ -223,7 +345,13 @@ export interface Project {
   model3dStyle?: Model3DStyleId;
   multiViewReferences?: MultiViewReferenceImage[];
   character3dAssets?: Asset3DManifest[];
+  characterSheets?: CharacterSheetEntry[];
+  pantomimeMode?: boolean;
+  framingMode?: '16:9' | '9:16' | '4:5' | '4:3-pillarbox';
   lockWikimediaSearch?: boolean;
+  sealedDurationSec?: number;
+  continuityBible?: VideoContinuityBible;
+  multiAi3dDetailTier?: MultiAi3dDetailTier;
   storyboard: StoryboardScene[];
   metadata: ProjectMetadata;
   aiSource: {
@@ -670,6 +798,7 @@ export interface VideoAiEngineConfig {
   outputMapping?: string;
   modelId: string;
   durationSec?: number;
+  generateAudio?: boolean;
   verifiedAt?: string;
 }
 

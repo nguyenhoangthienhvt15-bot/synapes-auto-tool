@@ -322,6 +322,44 @@ function extractWebhookUrlFromRawText(rawText: string): string | null {
 // Bộ nhớ cache URL Webhook tự động khám phá trong phiên chạy để loại bỏ độ trễ (0ms delay)
 let cachedDiscoveredWebhookUrl: string | null = null;
 let lastDiscoveryTimestamp = 0;
+const GVIZ_RESTRICTED_TTL_MS = 30 * 60 * 1000;
+const restrictedSheetCache = new Map<string, number>();
+let inFlightWebhookDiscoveryPromise: Promise<string | null> | null = null;
+
+function isSheetMarkedRestricted(sheetId: string): boolean {
+  const now = Date.now();
+  const memTs = restrictedSheetCache.get(sheetId);
+  if (typeof memTs === 'number') {
+    if (now - memTs < GVIZ_RESTRICTED_TTL_MS) return true;
+    restrictedSheetCache.delete(sheetId);
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = sessionStorage.getItem(`synapes_gviz_restricted_${sheetId}`);
+      const ts = Number(raw || '0');
+      if (ts > 0 && now - ts < GVIZ_RESTRICTED_TTL_MS) {
+        restrictedSheetCache.set(sheetId, ts);
+        return true;
+      }
+      if (raw) sessionStorage.removeItem(`synapes_gviz_restricted_${sheetId}`);
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return false;
+}
+
+function markSheetRestricted(sheetId: string): void {
+  const now = Date.now();
+  restrictedSheetCache.set(sheetId, now);
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(`synapes_gviz_restricted_${sheetId}`, String(now));
+    }
+  } catch {
+    // ignore
+  }
+}
 
 /**
  * Gửi dữ liệu tới Google Sheet bằng 2 cơ chế:
@@ -364,7 +402,10 @@ export async function callAppsScriptWebhook(payload: WebhookPayload): Promise<{
   // Tự động khám phá Webhook URL trong nền (HOÀN TOÀN KHÔNG CHẶN LUỒNG - NON-BLOCKING)
   // để thao tác "Ký Hợp Đồng" phản hồi ngay lập tức cho người dùng
   const now = Date.now();
-  if (!webhookUrl || (webhookUrl === DEFAULT_FORM_BRIDGE_URL && now - lastDiscoveryTimestamp > 60000)) {
+  if (
+    (!webhookUrl || (webhookUrl === DEFAULT_FORM_BRIDGE_URL && now - lastDiscoveryTimestamp > 60000)) &&
+    !isSheetMarkedRestricted(GOOGLE_SHEET_ID)
+  ) {
     lastDiscoveryTimestamp = now;
     discoverWebhookUrlFromSheet().then((discovered) => {
       if (discovered) {
@@ -590,26 +631,53 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
  * Tự động dò tìm URL Webhook được lưu trên Google Sheet (ở cả 2 tab)
  */
 export async function discoverWebhookUrlFromSheet(sheetId: string = GOOGLE_SHEET_ID): Promise<string | null> {
-  const gids = [GOOGLE_SHEET_GID_USERS, GOOGLE_SHEET_GID_ACCOUNTS];
-  for (const gid of gids) {
-    try {
-      const url = `/api/sheet-gviz?sheetId=${encodeURIComponent(sheetId)}&gid=${encodeURIComponent(gid)}&_t=${Date.now()}`;
-      const res = await fetchWithTimeout(url, { method: 'GET', cache: 'no-store' }, 2500);
-      if (res.ok) {
-        const payload = await res.json();
-        if (payload?.ok && typeof payload.text === 'string' && payload.text) {
-          const found = extractWebhookUrlFromRawText(payload.text);
-          if (found) {
-            flushPendingWebhookQueue(found).catch(() => { });
-            return found;
+  const configured = getAppsScriptWebhookUrl();
+  if (configured && configured !== DEFAULT_FORM_BRIDGE_URL) {
+    return configured;
+  }
+  if (cachedDiscoveredWebhookUrl) {
+    return cachedDiscoveredWebhookUrl;
+  }
+  if (isSheetMarkedRestricted(sheetId)) {
+    return null;
+  }
+  if (inFlightWebhookDiscoveryPromise) {
+    return inFlightWebhookDiscoveryPromise;
+  }
+
+  inFlightWebhookDiscoveryPromise = (async () => {
+    const gids = [GOOGLE_SHEET_GID_USERS, GOOGLE_SHEET_GID_ACCOUNTS];
+    for (const gid of gids) {
+      try {
+        const url = `/api/sheet-gviz?sheetId=${encodeURIComponent(sheetId)}&gid=${encodeURIComponent(gid)}&_t=${Date.now()}`;
+        const res = await fetchWithTimeout(url, { method: 'GET', cache: 'no-store' }, 5000);
+        if (res.ok) {
+          const payload = await res.json();
+          if (payload?.restricted) {
+            markSheetRestricted(sheetId);
+            break;
+          }
+          if (payload?.ok && typeof payload.text === 'string' && payload.text) {
+            const found = extractWebhookUrlFromRawText(payload.text);
+            if (found) {
+              cachedDiscoveredWebhookUrl = found;
+              flushPendingWebhookQueue(found).catch(() => { });
+              return found;
+            }
           }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
+    return null;
+  })();
+
+  try {
+    return await inFlightWebhookDiscoveryPromise;
+  } finally {
+    inFlightWebhookDiscoveryPromise = null;
   }
-  return null;
 }
 
 /**
@@ -674,14 +742,24 @@ export async function saveUserRegistration(
 
     if (normalizedData.signatureImage && typeof window !== 'undefined') {
       try {
-        localStorage.setItem(`synapes_user_signature_${normalizedData.email.toLowerCase()}`, normalizedData.signatureImage);
+        sessionStorage.setItem(`synapes_user_signature_${normalizedData.email.toLowerCase()}`, normalizedData.signatureImage);
+        localStorage.removeItem(`synapes_user_signature_${normalizedData.email.toLowerCase()}`);
         localStorage.removeItem('synapes_user_signature_latest');
       } catch {
         /* ignore storage error */
       }
     }
 
-    localStorage.setItem(REGISTRATION_STORAGE_KEY, JSON.stringify(current));
+    const sanitizedLocalRegistrations = current.map((item) => {
+      const rawId = String(item.idCardNumber || '').trim();
+      const maskedId = rawId.length > 4 ? `****${rawId.slice(-4)}` : rawId ? '****' : '';
+      return {
+        ...item,
+        idCardNumber: maskedId,
+        signatureImage: undefined,
+      };
+    });
+    localStorage.setItem(REGISTRATION_STORAGE_KEY, JSON.stringify(sanitizedLocalRegistrations));
 
     if (options?.localOnly) {
       return {
@@ -926,7 +1004,10 @@ export function approveStoredRegistration(id: string, stage: 1 | 2 = 1): {
  */
 export function getCustomPasswords(): Record<string, string> {
   try {
-    const raw = localStorage.getItem(CUSTOM_PASSWORDS_KEY);
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(CUSTOM_PASSWORDS_KEY)) {
+      localStorage.removeItem(CUSTOM_PASSWORDS_KEY);
+    }
+    const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(CUSTOM_PASSWORDS_KEY) : null;
     return raw ? JSON.parse(raw) : {};
   } catch {
     return {};
@@ -935,7 +1016,10 @@ export function getCustomPasswords(): Record<string, string> {
 
 export function getTempResetPasswords(): Record<string, string> {
   try {
-    const raw = localStorage.getItem(TEMP_RESET_PASSWORDS_KEY);
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(TEMP_RESET_PASSWORDS_KEY)) {
+      localStorage.removeItem(TEMP_RESET_PASSWORDS_KEY);
+    }
+    const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(TEMP_RESET_PASSWORDS_KEY) : null;
     return raw ? JSON.parse(raw) : {};
   } catch {
     return {};
@@ -1257,16 +1341,26 @@ export function saveCustomPassword(
   try {
     const current = getCustomPasswords();
     current[codeClean] = passwordHash;
-    localStorage.setItem(CUSTOM_PASSWORDS_KEY, JSON.stringify(current));
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(CUSTOM_PASSWORDS_KEY, JSON.stringify(current));
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(CUSTOM_PASSWORDS_KEY);
+    }
 
     // Xóa mật khẩu tạm cấp lại trước đó (nếu có) vì người dùng đã chính thức đổi mật khẩu mới
     const tempMap = getTempResetPasswords();
     if (tempMap[codeClean]) {
       delete tempMap[codeClean];
-      localStorage.setItem(TEMP_RESET_PASSWORDS_KEY, JSON.stringify(tempMap));
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(TEMP_RESET_PASSWORDS_KEY, JSON.stringify(tempMap));
+      }
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(TEMP_RESET_PASSWORDS_KEY);
     }
 
-    // Cập nhật trong danh sách hồ sơ đăng ký cục bộ để ẩn mật khẩu mặc định cũ
+    // Cập nhật trong danh sách hồ sơ đăng ký cục bộ (ẩn mật khẩu, chữ ký & CCCD nhạy cảm)
     const regs = getStoredRegistrations();
     let updatedRegs = false;
     for (const r of regs) {
@@ -1274,14 +1368,18 @@ export function saveCustomPassword(
         (r.assignedCode && r.assignedCode.toUpperCase() === codeClean) ||
         (email && r.email && r.email.toLowerCase() === email.toLowerCase())
       ) {
-        r.assignedPassword = `Đã đổi mật khẩu [🔒 ${passwordHash}]`;
+        r.assignedPassword = 'Đã đổi mật khẩu (xác thực qua máy chủ)';
         r.notes = 'Đã ký hợp đồng | 🟢 Đã đổi mật khẩu';
+        if (r.idCardNumber && !r.idCardNumber.startsWith('****')) {
+          r.idCardNumber = `****${r.idCardNumber.slice(-4)}`;
+        }
+        r.signatureImage = undefined;
         if (!email) email = r.email;
         if (!fullName) fullName = r.fullName;
         updatedRegs = true;
       }
     }
-    if (updatedRegs) {
+    if (updatedRegs && typeof localStorage !== 'undefined') {
       localStorage.setItem(REGISTRATION_STORAGE_KEY, JSON.stringify(regs));
     }
   } catch (e) {
@@ -1351,12 +1449,22 @@ export function resetToTempPassword(code: string, tempPass: string): void {
     const customMap = getCustomPasswords();
     if (customMap[codeClean]) {
       delete customMap[codeClean];
-      localStorage.setItem(CUSTOM_PASSWORDS_KEY, JSON.stringify(customMap));
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(CUSTOM_PASSWORDS_KEY, JSON.stringify(customMap));
+      }
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(CUSTOM_PASSWORDS_KEY);
     }
 
     const tempMap = getTempResetPasswords();
     tempMap[codeClean] = tempPass.trim();
-    localStorage.setItem(TEMP_RESET_PASSWORDS_KEY, JSON.stringify(tempMap));
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(TEMP_RESET_PASSWORDS_KEY, JSON.stringify(tempMap));
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(TEMP_RESET_PASSWORDS_KEY);
+    }
   } catch (e) {
     console.warn('Failed to reset to temp password', e);
   }
@@ -1871,13 +1979,20 @@ function extractGvizJson(rawText: string): GvizResponse | null {
  * Tải dữ liệu GViz của một tab cụ thể (hỗ trợ cả Fetch trực tiếp và JSONP Fallback)
  */
 async function fetchGvizByGid(sheetId: string, gid: string): Promise<GvizResponse | null> {
+  if (isSheetMarkedRestricted(sheetId)) {
+    return null;
+  }
   const timestamp = Date.now();
   try {
     const url = `/api/sheet-gviz?sheetId=${encodeURIComponent(sheetId)}&gid=${encodeURIComponent(gid)}&_t=${timestamp}`;
-    const res = await fetchWithTimeout(url, { method: 'GET', cache: 'no-store' }, 4000);
+    const res = await fetchWithTimeout(url, { method: 'GET', cache: 'no-store' }, 5000);
     if (res.ok) {
       const payload = await res.json();
-      if (payload?.restricted || !payload?.ok || !payload?.text) {
+      if (payload?.restricted) {
+        markSheetRestricted(sheetId);
+        return null;
+      }
+      if (!payload?.ok || !payload?.text) {
         // Bảng tính đặt quyền Hạn chế (Chỉ mình tôi) — bỏ qua gọi trực tiếp từ trình duyệt để không gây lỗi CORS/CSP
         return null;
       }

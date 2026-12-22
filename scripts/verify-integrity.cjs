@@ -34,15 +34,17 @@ console.log('============================================================\n');
 console.log('--- 1. Kiểm tra Con Dấu Đỏ Tròn & Hợp Đồng PDF ---');
 
 const gasPath = path.join(ROOT, 'google-apps-script', 'Code.js');
-const compGasPath = path.join(ROOT, 'src', 'components', 'Code.js');
 const appsScriptTsPath = path.join(ROOT, 'src', 'data', 'appsScriptCode.ts');
 const contractPdfGenPath = path.join(ROOT, 'src', 'utils', 'contractPdfGenerator.ts');
 const stampPngPath = path.join(ROOT, 'public', 'con_dau_do_tron_ks_nguyen_hoang_thien.png');
 const stampLegacyPath = path.join(ROOT, 'public', 'stamp-truong-ban.png');
 
 assert(fs.existsSync(gasPath), 'File google-apps-script/Code.js tồn tại');
-assert(fs.existsSync(compGasPath), 'File src/components/Code.js tồn tại');
 assert(fs.existsSync(appsScriptTsPath), 'File src/data/appsScriptCode.ts tồn tại');
+assert(
+  fs.existsSync(appsScriptTsPath) && fs.readFileSync(appsScriptTsPath, 'utf8').includes('APPS_SCRIPT_CANONICAL_SOURCE'),
+  'src/data/appsScriptCode.ts trỏ tới nguồn chuẩn google-apps-script/Code.js'
+);
 assert(fs.existsSync(contractPdfGenPath), 'File src/utils/contractPdfGenerator.ts tồn tại');
 assert(fs.existsSync(stampPngPath), 'File public/con_dau_do_tron_ks_nguyen_hoang_thien.png tồn tại');
 assert(fs.existsSync(stampLegacyPath), 'File public/stamp-truong-ban.png tồn tại');
@@ -473,12 +475,15 @@ for (const guardedPath of [gasPath, contractPdfGenPath, registerModalPath]) {
 // -----------------------------------------------------------------------------
 console.log('\n--- [NHÓM 14] KIỂM ĐỊNH OAUTH ĐA NỀN TẢNG, CHỐNG LỖI COOP & STATE BLOAT ---');
 const socialRoutesPath = path.join(ROOT, 'server', 'routes', 'socialDriveRoutes.mjs');
+const socialHelpersPath = path.join(ROOT, 'server', 'routes', 'social', 'oauthHelpers.mjs');
 const socialViewPath = path.join(ROOT, 'src', 'components', 'SocialChannelsView.tsx');
 const safeHttpPath = path.join(ROOT, 'server', 'safeHttpClient.mjs');
 const oauthServerJsPath = path.join(ROOT, 'server.js');
 
 if (fs.existsSync(socialRoutesPath)) {
-  const srContent = fs.readFileSync(socialRoutesPath, 'utf8');
+  const srContent =
+    fs.readFileSync(socialRoutesPath, 'utf8') +
+    (fs.existsSync(socialHelpersPath) ? '\n' + fs.readFileSync(socialHelpersPath, 'utf8') : '');
   assert(
     srContent.includes("BroadcastChannel('synapes_oauth_channel')") &&
       srContent.includes('/api/oauth/flow-status') &&

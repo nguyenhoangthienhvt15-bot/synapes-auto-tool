@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Project, StoryboardScene } from '../types';
+import { FoleySfxCue, FoleySfxType, Project, StoryboardScene } from '../types';
 import {
   Layers,
   Sparkles,
@@ -12,24 +12,49 @@ import {
   Upload,
   Trash2,
   Download,
+  Volume2,
+  Scissors,
   X
 } from 'lucide-react';
 import { downloadCapCutDraftFile } from '../services/capcutDraftExporter';
 import { getAuthHeaders, getActiveSession } from '../services/userProfileService';
 import { saveProjectVideoBlobToIdb } from '../services/localAccountVaultIdb';
 import { isWebCodecsExportSupported, exportCanvasWithMediabunnyMp4 } from '../utils/webCodecsMp4Exporter';
+import {
+  FOLEY_SFX_CATALOG,
+  inferFoleyCuesFromScene,
+  mixFoleyCuesToAudioBuffer,
+  previewFoleyCue,
+} from '../utils/foleySfxEngine';
+import {
+  collectOrderedSeriesChain,
+  evaluateContinuityCompatibility,
+} from '../services/videoContinuityChainService';
 
 interface LocalStitcherClip {
   id: string;
   name: string;
   thumbnailUrl: string;
   videoUrl: string;
+  sourceDurationSec: number;
+  trimStartSec: number;
+  trimEndSec: number;
+  playbackRate: number;
   durationSec: number;
   transition?: string;
+  foleyCues?: FoleySfxCue[];
+}
+
+function computeClipEffectiveDuration(clip: Pick<LocalStitcherClip, 'trimStartSec' | 'trimEndSec' | 'playbackRate' | 'sourceDurationSec'>): number {
+  const start = Math.max(0, Number(clip.trimStartSec) || 0);
+  const end = Math.max(start + 0.4, Number(clip.trimEndSec) || Number(clip.sourceDurationSec) || 4);
+  const rate = Math.max(0.5, Math.min(2.0, Number(clip.playbackRate) || 1));
+  return Number(((end - start) / rate).toFixed(2));
 }
 
 interface MultiClipStitcherStudioProps {
   project: Project;
+  allProjects?: Project[];
   onClose: () => void;
   onFinishStitching: (
     finalDurationSec: number,
@@ -40,20 +65,43 @@ interface MultiClipStitcherStudioProps {
 
 export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = ({
   project,
+  allProjects = [],
   onClose,
   onFinishStitching,
 }) => {
   // Chuyển đổi storyboard thực tế của dự án thành danh sách clip trên Timeline (không chèn clip Unsplash giả)
-  const initialClips: LocalStitcherClip[] = (project.storyboard || []).map((sc: StoryboardScene, idx: number) => ({
-    id: `clip-${sc.id || idx}`,
-    name: `Phân cảnh ${sc.sceneNumber || idx + 1}`,
-    thumbnailUrl: project.thumbnailUrl || '',
-    videoUrl: sc.clipUrl || project.videoUrl || '',
-    durationSec: sc.endSec && sc.startSec ? Math.max(1, sc.endSec - sc.startSec) : 10,
-    transition: sc.transition || 'cut',
-  }));
+  const initialClips: LocalStitcherClip[] = (project.storyboard || []).map((sc: StoryboardScene, idx: number) => {
+    const rawDur = sc.endSec && sc.startSec !== undefined ? Math.max(1, sc.endSec - sc.startSec) : 5;
+    const trimStart = Math.max(0, Number(sc.trimStartSec) || 0);
+    const trimEnd = Math.max(trimStart + 0.4, Number(sc.trimEndSec) || rawDur);
+    const rate = Math.max(0.5, Math.min(2.0, Number(sc.playbackRate) || 1));
+    return {
+      id: `clip-${sc.id || idx}`,
+      name: `Phân cảnh ${sc.sceneNumber || idx + 1}`,
+      thumbnailUrl: sc.imageUrl || project.thumbnailUrl || '',
+      videoUrl: sc.clipUrl || project.videoUrl || '',
+      sourceDurationSec: rawDur,
+      trimStartSec: trimStart,
+      trimEndSec: trimEnd,
+      playbackRate: rate,
+      durationSec: computeClipEffectiveDuration({
+        sourceDurationSec: rawDur,
+        trimStartSec: trimStart,
+        trimEndSec: trimEnd,
+        playbackRate: rate,
+      }),
+      transition: sc.transition || 'cut',
+      foleyCues: sc.foleyCues && sc.foleyCues.length > 0 ? sc.foleyCues : inferFoleyCuesFromScene(sc.visualPrompt, sc.sfx),
+    };
+  });
 
   const [clips, setClips] = useState<LocalStitcherClip[]>(initialClips);
+  const [selectedClipId, setSelectedClipId] = useState<string>(initialClips[0]?.id || '');
+  const [pantomimeMode, setPantomimeMode] = useState<boolean>(Boolean(project.pantomimeMode));
+  const [framingMode, setFramingMode] = useState<'default' | '4:3-pillarbox'>(
+    project.framingMode === '4:3-pillarbox' ? '4:3-pillarbox' : 'default'
+  );
+  const [selectedFoleyToAdd, setSelectedFoleyToAdd] = useState<FoleySfxType>('boing_stretch');
   const [stitchedVideoUrl, setStitchedVideoUrl] = useState<string>(project.videoUrl || '');
   const ownedTempBlobUrlsRef = React.useRef<Set<string>>(new Set());
   const handedOffBlobUrlsRef = React.useRef<Set<string>>(new Set());
@@ -76,7 +124,74 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
   }, []);
   const [selectedBgm, setSelectedBgm] = useState<string>('Cyberpunk Ambient Synth (10min Commercial)');
   const [bgmVolume, setBgmVolume] = useState<number>(18);
-  const [voiceTrackActive, setVoiceTrackActive] = useState<boolean>(true);
+  const [seriesLoadedBanner, setSeriesLoadedBanner] = useState<string>('');
+
+  const orderedSeriesChain = React.useMemo(
+    () => collectOrderedSeriesChain(allProjects, project),
+    [allProjects, project]
+  );
+
+  const seriesPairScores = React.useMemo(() => {
+    const scores: Array<{ fromEp: number; toEp: number; score: number; grade: string }> = [];
+    for (let i = 0; i + 1 < orderedSeriesChain.length; i += 1) {
+      const a = orderedSeriesChain[i];
+      const b = orderedSeriesChain[i + 1];
+      const rep = evaluateContinuityCompatibility(a, b);
+      scores.push({
+        fromEp: a.continuityBible?.episodeIndex || i + 1,
+        toEp: b.continuityBible?.episodeIndex || i + 2,
+        score: rep.totalScore,
+        grade: rep.grade,
+      });
+    }
+    return scores;
+  }, [orderedSeriesChain]);
+
+  const handleLoadSeriesChainToTimeline = () => {
+    if (orderedSeriesChain.length < 2) return;
+    const mergedClips: LocalStitcherClip[] = [];
+    orderedSeriesChain.forEach((ep, epIdx) => {
+      const epNum = ep.continuityBible?.episodeIndex || epIdx + 1;
+      const epScenes = ep.storyboard || [];
+      epScenes.forEach((sc, scIdx) => {
+        const rawDur =
+          sc.endSec && sc.startSec !== undefined ? Math.max(1, sc.endSec - sc.startSec) : 2.5;
+        const trimStart = Math.max(0, Number(sc.trimStartSec) || 0);
+        const trimEnd = Math.max(trimStart + 0.4, Number(sc.trimEndSec) || rawDur);
+        const rate = Math.max(0.5, Math.min(2.0, Number(sc.playbackRate) || 1));
+        mergedClips.push({
+          id: `series-ep${epNum}-sc${sc.id || scIdx}-${mergedClips.length}`,
+          name: `Tập ${epNum} • Cảnh ${sc.sceneNumber || scIdx + 1}`,
+          thumbnailUrl: sc.imageUrl || ep.thumbnailUrl || '',
+          videoUrl: sc.clipUrl || ep.videoUrl || '',
+          sourceDurationSec: rawDur,
+          trimStartSec: trimStart,
+          trimEndSec: trimEnd,
+          playbackRate: rate,
+          durationSec: computeClipEffectiveDuration({
+            sourceDurationSec: rawDur,
+            trimStartSec: trimStart,
+            trimEndSec: trimEnd,
+            playbackRate: rate,
+          }),
+          transition: scIdx === 0 && epIdx > 0 ? 'cut' : sc.transition || 'crossfade',
+          foleyCues:
+            sc.foleyCues && sc.foleyCues.length > 0
+              ? sc.foleyCues
+              : inferFoleyCuesFromScene(sc.visualPrompt, sc.sfx),
+        });
+      });
+    });
+    if (mergedClips.length > 0) {
+      setClips(mergedClips);
+      setSelectedClipId(mergedClips[0].id);
+      const totalSec = mergedClips.reduce((acc, c) => acc + c.durationSec, 0);
+      setSeriesLoadedBanner(
+        `Đã nạp chuỗi liên kết ${orderedSeriesChain.length} tập (${mergedClips.length} phân cảnh • tổng ${totalSec.toFixed(1)}s) vào Timeline.`
+      );
+    }
+  };
+  const [voiceTrackActive, setVoiceTrackActive] = useState<boolean>(!project.pantomimeMode);
 
   // Modal dán URL ngoài
   const [showAddModal, setShowAddModal] = useState(false);
@@ -89,7 +204,24 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
   const [processPercent, setProcessPercent] = useState(0);
 
   // Tính tổng thời lượng
-  const totalDurationSec = clips.reduce((acc, c) => acc + c.durationSec, 0);
+  const totalDurationSec = Number(clips.reduce((acc, c) => acc + c.durationSec, 0).toFixed(1));
+  const selectedClip = clips.find((c) => c.id === selectedClipId) || clips[0] || null;
+
+  const updateClipNlePatch = (
+    clipId: string,
+    patch: Partial<Pick<LocalStitcherClip, 'trimStartSec' | 'trimEndSec' | 'playbackRate' | 'foleyCues'>>
+  ) => {
+    setClips((prev) =>
+      prev.map((c) => {
+        if (c.id !== clipId) return c;
+        const merged = { ...c, ...patch };
+        return {
+          ...merged,
+          durationSec: computeClipEffectiveDuration(merged),
+        };
+      })
+    );
+  };
 
   // Quy chuẩn YouTube 5 - 10 phút
   const isTooShort = totalDurationSec < 300; // < 5 phút
@@ -207,8 +339,13 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
         name: file.name.replace(/\.[^.]+$/, '') || `Clip cục bộ`,
         thumbnailUrl: thumb,
         videoUrl: objectUrl,
+        sourceDurationSec: durationSec,
+        trimStartSec: 0,
+        trimEndSec: durationSec,
+        playbackRate: 1,
         durationSec,
         transition: 'cut',
+        foleyCues: inferFoleyCuesFromScene(file.name),
       });
     }
     if (loadedClips.length > 0) {
@@ -220,13 +357,19 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
     e.preventDefault();
     if (!customClipUrl.trim()) return;
 
+    const dur = Math.max(1, Number(customClipDuration) || 4);
     const newClip: LocalStitcherClip = {
       id: `clip-custom-${Date.now()}`,
       name: `Clip URL #${clips.length + 1}`,
       thumbnailUrl: project.thumbnailUrl || '',
       videoUrl: customClipUrl.trim(),
-      durationSec: Number(customClipDuration) || 10,
+      sourceDurationSec: dur,
+      trimStartSec: 0,
+      trimEndSec: dur,
+      playbackRate: 1,
+      durationSec: dur,
       transition: 'cut',
+      foleyCues: inferFoleyCuesFromScene(customClipUrl),
     };
 
     setClips([...clips, newClip]);
@@ -237,133 +380,35 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
   const handleStartStitching = async () => {
     setIsProcessing(true);
     setProcessPercent(10);
-    setProcessStep('Đang chuẩn bị trình kết xuất tuần tự trên trình duyệt (WebCodecs / Canvas)...');
+    setProcessStep('Đang kiểm tra kết xuất FFmpeg trên máy chủ hoặc WebCodecs trên trình duyệt...');
 
     const updatedScenes: StoryboardScene[] = clips.map((c, i) => {
-      const start = clips.slice(0, i).reduce((sum, item) => sum + item.durationSec, 0);
-      const end = clips.slice(0, i + 1).reduce((sum, item) => sum + item.durationSec, 0);
+      const start = Number(clips.slice(0, i).reduce((sum, item) => sum + item.durationSec, 0).toFixed(2));
+      const end = Number(clips.slice(0, i + 1).reduce((sum, item) => sum + item.durationSec, 0).toFixed(2));
+      const origScene = project.storyboard?.[i];
       return {
-        id: i + 1,
+        ...(origScene || {}),
+        id: origScene?.id || i + 1,
         sceneNumber: i + 1,
         timeRange: `${start}s - ${end}s`,
         headline: c.name,
-        voiceover: c.name,
-        visualPrompt: c.name,
+        voiceover: pantomimeMode ? '' : origScene?.voiceover ?? c.name,
+        visualPrompt: origScene?.visualPrompt || c.name,
         startSec: start,
         endSec: end,
+        trimStartSec: c.trimStartSec,
+        trimEndSec: c.trimEndSec,
+        playbackRate: c.playbackRate,
+        foleyCues: c.foleyCues,
         clipUrl: c.videoUrl,
         transition: c.transition || 'cut',
       };
     });
 
-    const isVertical = project.aspectRatio === '9:16';
-    const canvas = document.createElement('canvas');
-    canvas.width = isVertical ? 720 : project.aspectRatio === '4:5' ? 720 : 1280;
-    canvas.height = isVertical ? 1280 : project.aspectRatio === '4:5' ? 900 : 720;
-    const ctx = canvas.getContext('2d');
-
-    const loadedVideos = new Map<string, HTMLVideoElement>();
-    const safeClips = clips.slice(0, 40);
-    for (const clip of safeClips) {
-      if (!clip.videoUrl || loadedVideos.has(clip.videoUrl)) continue;
-      if (clip.videoUrl.startsWith('blob:') || clip.videoUrl.startsWith('data:')) {
-        try {
-          const vid = document.createElement('video');
-          vid.muted = true;
-          vid.playsInline = true;
-          vid.crossOrigin = 'anonymous';
-          vid.src = clip.videoUrl;
-          await new Promise<void>((res) => {
-            const done = () => res();
-            vid.onloadeddata = done;
-            vid.onerror = done;
-            setTimeout(done, 1500);
-          });
-          if (vid.readyState >= 2) loadedVideos.set(clip.videoUrl, vid);
-        } catch {
-          // fallback to title card rendering for clip
-        }
-      }
-    }
-
-    const renderDurationSec = Math.min(Math.max(2, totalDurationSec), 600);
-    const renderStitchFrameAt = async (timestampSec: number) => {
-      if (!ctx) return;
-      ctx.fillStyle = '#09090b';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      let acc = 0;
-      let activeClip = safeClips[0];
-      let localTime = 0;
-      const scaleFactor = totalDurationSec > renderDurationSec ? totalDurationSec / renderDurationSec : 1;
-      const timelineT = timestampSec * scaleFactor;
-      for (const c of safeClips) {
-        if (timelineT <= acc + c.durationSec || c === safeClips[safeClips.length - 1]) {
-          activeClip = c;
-          localTime = Math.max(0, timelineT - acc);
-          break;
-        }
-        acc += c.durationSec;
-      }
-
-      const vid = activeClip?.videoUrl ? loadedVideos.get(activeClip.videoUrl) : undefined;
-      if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
-        try {
-          const targetT = vid.duration > 0 ? localTime % vid.duration : 0;
-          if (Math.abs(vid.currentTime - targetT) > 0.15) {
-            vid.currentTime = targetT;
-          }
-          ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-        } catch {
-          ctx.fillStyle = '#18181b';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-      } else {
-        ctx.fillStyle = '#18181b';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.fillStyle = '#f4f4f5';
-        ctx.font = 'bold 34px system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(activeClip?.name || project.title, canvas.width / 2, canvas.height / 2);
-      }
-    };
-
     let masterVideoUrl = project.videoUrl || '';
     let stitchFeedback = `Đã liên kết ${clips.length} phân cảnh vào Timeline Master.`;
-    if (ctx && safeClips.length > 0 && isWebCodecsExportSupported()) {
-      try {
-        const resMp4 = await exportCanvasWithMediabunnyMp4({
-          canvas,
-          durationSec: renderDurationSec,
-          fps: 24,
-          filename: `${project.id}_stitched_master.mp4`,
-          preferFileSystemPicker: totalDurationSec > 120,
-          onRenderFrame: async (_frameIdx, ts) => {
-            await renderStitchFrameAt(ts);
-          },
-          onProgress: (pct, msg) => {
-            setProcessPercent(Math.min(90, Math.max(15, pct)));
-            setProcessStep(msg);
-          },
-        });
-        const sizeMbText = (resMp4.byteLength / (1024 * 1024)).toFixed(2);
-        if (resMp4.blob) {
-          const activeUser = getActiveSession();
-          if (activeUser?.code && project?.id) {
-            void saveProjectVideoBlobToIdb(activeUser.code, project.id, resMp4.blob);
-          }
-          masterVideoUrl = URL.createObjectURL(resMp4.blob);
-          ownedTempBlobUrlsRef.current.add(masterVideoUrl);
-          setStitchedVideoUrl(masterVideoUrl);
-        }
-        stitchFeedback = `Đã ghép & kết xuất MP4 (${sizeMbText} MB, WebCodecs) cho ${clips.length} phân cảnh.`;
-      } catch {
-        // Graceful fallback to timeline manifest persistence if browser lacks encoder codecs
-      }
-    }
+    let serverRenderedMp4 = false;
 
-    setProcessPercent(92);
-    setProcessStep('Đang lưu cấu trúc Timeline Master về máy chủ...');
     try {
       const resp = await fetch('/api/video-stitch', {
         method: 'POST',
@@ -374,17 +419,295 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
         },
         body: JSON.stringify({
           projectId: project.id,
+          aspectRatio: project.aspectRatio,
           clips,
           totalDurationSec,
           audioTrack: project.musicTrack,
         }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data?.success && !masterVideoUrl.startsWith('blob:')) {
-        stitchFeedback = data.message || stitchFeedback;
+      if (resp.ok && data?.success) {
+        if (data.videoRendered && data.videoUrl) {
+          serverRenderedMp4 = true;
+          masterVideoUrl = String(data.videoUrl);
+          setStitchedVideoUrl(masterVideoUrl);
+          stitchFeedback =
+            data.message || `Đã ghép & kết xuất MP4 hoàn chỉnh trên máy chủ (${clips.length} phân cảnh).`;
+        } else {
+          stitchFeedback = data.message || stitchFeedback;
+        }
       }
     } catch {
-      // keep client rendered state
+      // Fallback gracefully to client WebCodecs render
+    }
+
+    if (!serverRenderedMp4) {
+      const isVertical = project.aspectRatio === '9:16';
+      const canvas = document.createElement('canvas');
+      canvas.width = isVertical ? 720 : project.aspectRatio === '4:5' ? 720 : 1280;
+      canvas.height = isVertical ? 1280 : project.aspectRatio === '4:5' ? 900 : 720;
+      const ctx = canvas.getContext('2d');
+
+      const safeClips = clips.slice(0, 40);
+      const loadedVideos = new Map<string, HTMLVideoElement>();
+      const playableObjectUrls = new Map<string, string>();
+
+      const resolvePlayableUrl = async (rawSrc: string): Promise<string> => {
+        const trimmed = String(rawSrc || '').trim();
+        if (!trimmed) return '';
+        if (playableObjectUrls.has(trimmed)) return playableObjectUrls.get(trimmed)!;
+        if (trimmed.startsWith('blob:') || trimmed.startsWith('data:')) {
+          playableObjectUrls.set(trimmed, trimmed);
+          return trimmed;
+        }
+        try {
+          const fetchTarget =
+            /^https:\/\//i.test(trimmed) && !trimmed.startsWith(window.location.origin)
+              ? `/api/video-proxy?url=${encodeURIComponent(trimmed)}`
+              : trimmed;
+          const res = await fetch(fetchTarget, {
+            credentials: 'include',
+            headers: fetchTarget.startsWith('/api/') ? { ...getAuthHeaders() } : undefined,
+          });
+          if (res.ok) {
+            const blob = await res.blob();
+            if (blob.size > 128) {
+              const objUrl = URL.createObjectURL(blob);
+              ownedTempBlobUrlsRef.current.add(objUrl);
+              playableObjectUrls.set(trimmed, objUrl);
+              return objUrl;
+            }
+          }
+        } catch {
+          // fallback to raw URL if direct fetch fails
+        }
+        playableObjectUrls.set(trimmed, trimmed);
+        return trimmed;
+      };
+
+      setProcessPercent(18);
+      setProcessStep('Đang nạp toàn bộ phân cảnh video (Server / HTTPS / Cục bộ)...');
+      for (const clip of safeClips) {
+        if (!clip.videoUrl || loadedVideos.has(clip.videoUrl)) continue;
+        try {
+          const playableUrl = await resolvePlayableUrl(clip.videoUrl);
+          if (!playableUrl) continue;
+          const vid = document.createElement('video');
+          vid.muted = true;
+          vid.playsInline = true;
+          vid.crossOrigin = 'anonymous';
+          vid.preload = 'auto';
+          vid.src = playableUrl;
+          await new Promise<void>((res) => {
+            let doneFlag = false;
+            const done = () => {
+              if (!doneFlag) {
+                doneFlag = true;
+                res();
+              }
+            };
+            vid.onloadeddata = done;
+            vid.onerror = done;
+            setTimeout(done, 4500);
+          });
+          if (vid.readyState >= 2 && vid.videoWidth > 0) {
+            loadedVideos.set(clip.videoUrl, vid);
+          }
+        } catch {
+          // fallback to title card rendering for unreadable clip
+        }
+      }
+
+      const renderDurationSec = Math.min(Math.max(2, totalDurationSec), 600);
+      const awaitSeeked = (vid: HTMLVideoElement, targetT: number) =>
+        new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (!settled) {
+              settled = true;
+              vid.removeEventListener('seeked', finish);
+              resolve();
+            }
+          };
+          vid.addEventListener('seeked', finish, { once: true });
+          setTimeout(finish, 450);
+          vid.currentTime = targetT;
+        });
+
+      const renderStitchFrameAt = async (timestampSec: number) => {
+        if (!ctx) return;
+        ctx.fillStyle = '#09090b';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        let acc = 0;
+        let activeClip = safeClips[0];
+        let localTime = 0;
+        const scaleFactor = totalDurationSec > renderDurationSec ? totalDurationSec / renderDurationSec : 1;
+        const timelineT = timestampSec * scaleFactor;
+        for (const c of safeClips) {
+          if (timelineT <= acc + c.durationSec || c === safeClips[safeClips.length - 1]) {
+            activeClip = c;
+            localTime = Math.max(0, timelineT - acc);
+            break;
+          }
+          acc += c.durationSec;
+        }
+
+        const vid = activeClip?.videoUrl ? loadedVideos.get(activeClip.videoUrl) : undefined;
+        const clipTrimStart = Math.max(0, activeClip?.trimStartSec || 0);
+        const clipRate = Math.max(0.5, Math.min(2.0, activeClip?.playbackRate || 1));
+        const sourceSeekSec = clipTrimStart + localTime * clipRate;
+        const usePillarbox43 = framingMode === '4:3-pillarbox' && !isVertical;
+        const drawW = usePillarbox43 ? Math.round((canvas.height * 4) / 3) : canvas.width;
+        const drawX = usePillarbox43 ? Math.round((canvas.width - drawW) / 2) : 0;
+
+        if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
+          try {
+            const targetT = vid.duration > 0 ? sourceSeekSec % vid.duration : 0;
+            if (Math.abs(vid.currentTime - targetT) > 0.03) {
+              await awaitSeeked(vid, targetT);
+            }
+            ctx.drawImage(vid, drawX, 0, drawW, canvas.height);
+          } catch {
+            ctx.fillStyle = '#18181b';
+            ctx.fillRect(drawX, 0, drawW, canvas.height);
+          }
+        } else {
+          ctx.fillStyle = '#18181b';
+          ctx.fillRect(drawX, 0, drawW, canvas.height);
+          ctx.fillStyle = '#f4f4f5';
+          ctx.font = 'bold 34px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(activeClip?.name || project.title, canvas.width / 2, canvas.height / 2);
+        }
+      };
+
+      if (ctx && safeClips.length > 0 && isWebCodecsExportSupported()) {
+        try {
+          setProcessStep('Đang hòa âm Giọng đọc + BGM + Âm thanh clip & kết xuất MP4...');
+          const foleyBuf = await mixFoleyCuesToAudioBuffer({
+            totalDurationSec: renderDurationSec,
+            clips: safeClips,
+          });
+
+          let masterAudioBuffer: AudioBuffer | null = foleyBuf;
+          const OfflineCtx =
+            typeof window !== 'undefined'
+              ? window.OfflineAudioContext ||
+                (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+                  .webkitOfflineAudioContext
+              : undefined;
+          if (OfflineCtx) {
+            const sr = 48000;
+            const offline = new OfflineCtx(2, Math.max(4800, Math.ceil(renderDurationSec * sr)), sr);
+            let hasAudio = false;
+            const decodeUrl = async (url: string): Promise<AudioBuffer | null> => {
+              if (!url) return null;
+              try {
+                const resolved = await resolvePlayableUrl(url);
+                const r = await fetch(resolved, {
+                  credentials: 'include',
+                  headers: resolved.startsWith('/api/') ? { ...getAuthHeaders() } : undefined,
+                });
+                if (!r.ok) return null;
+                return await offline.decodeAudioData(await r.arrayBuffer());
+              } catch {
+                return null;
+              }
+            };
+
+            if (foleyBuf) {
+              const src = offline.createBufferSource();
+              src.buffer = foleyBuf;
+              src.connect(offline.destination);
+              src.start(0);
+              hasAudio = true;
+            }
+            if (project.customAudioUrl) {
+              const vBuf = await decodeUrl(project.customAudioUrl);
+              if (vBuf) {
+                const vSrc = offline.createBufferSource();
+                vSrc.buffer = vBuf;
+                vSrc.connect(offline.destination);
+                vSrc.start(0, 0, Math.min(renderDurationSec, vBuf.duration));
+                hasAudio = true;
+              }
+            }
+            if (project.musicTrack?.customBgmUrl) {
+              const bgmBuf = await decodeUrl(project.musicTrack.customBgmUrl);
+              if (bgmBuf && bgmBuf.duration > 0.1) {
+                const bSrc = offline.createBufferSource();
+                bSrc.buffer = bgmBuf;
+                bSrc.loop = true;
+                const bGain = offline.createGain();
+                bGain.gain.value = Math.max(0.05, Math.min(0.85, (bgmVolume || 18) / 100));
+                bSrc.connect(bGain);
+                bGain.connect(offline.destination);
+                bSrc.start(0);
+                hasAudio = true;
+              }
+            }
+            let clipCursor = 0;
+            for (const clip of safeClips) {
+              if (clip.videoUrl && clipCursor < renderDurationSec) {
+                const cBuf = await decodeUrl(clip.videoUrl);
+                if (cBuf && cBuf.duration > 0.1) {
+                  const cSrc = offline.createBufferSource();
+                  cSrc.buffer = cBuf;
+                  const cGain = offline.createGain();
+                  cGain.gain.value = 0.8;
+                  cSrc.connect(cGain);
+                  cGain.connect(offline.destination);
+                  const offset = Math.max(0, Number(clip.trimStartSec) || 0) % cBuf.duration;
+                  cSrc.start(
+                    clipCursor,
+                    offset,
+                    Math.min(clip.durationSec, Math.max(0.05, cBuf.duration - offset))
+                  );
+                  hasAudio = true;
+                }
+              }
+              clipCursor += clip.durationSec;
+            }
+            if (hasAudio) {
+              try {
+                masterAudioBuffer = await offline.startRendering();
+              } catch {
+                masterAudioBuffer = foleyBuf;
+              }
+            }
+          }
+
+          const resMp4 = await exportCanvasWithMediabunnyMp4({
+            canvas,
+            durationSec: renderDurationSec,
+            fps: 24,
+            audioBuffer: masterAudioBuffer,
+            filename: `${project.id}_stitched_master.mp4`,
+            preferFileSystemPicker: totalDurationSec > 120,
+            onRenderFrame: async (_frameIdx, ts) => {
+              await renderStitchFrameAt(ts);
+            },
+            onProgress: (pct, msg) => {
+              setProcessPercent(Math.min(95, Math.max(25, pct)));
+              setProcessStep(msg);
+            },
+          });
+          const sizeMbText = (resMp4.byteLength / (1024 * 1024)).toFixed(2);
+          if (resMp4.blob) {
+            const activeUser = getActiveSession();
+            if (activeUser?.code && project?.id) {
+              void saveProjectVideoBlobToIdb(activeUser.code, project.id, resMp4.blob);
+            }
+            masterVideoUrl = URL.createObjectURL(resMp4.blob);
+            ownedTempBlobUrlsRef.current.add(masterVideoUrl);
+            setStitchedVideoUrl(masterVideoUrl);
+          }
+          stitchFeedback = `Đã ghép & kết xuất MP4 (${sizeMbText} MB, WebCodecs) cho ${clips.length} phân cảnh.`;
+        } catch {
+          // Graceful fallback to timeline manifest persistence if browser lacks encoder codecs
+        }
+      }
     }
 
     setProcessPercent(100);
@@ -453,6 +776,55 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
           </button>
         </div>
       </div>
+
+      {/* Series 10s Continuity Chain Bar */}
+      {orderedSeriesChain.length >= 2 && (
+        <div className="px-5 py-2 bg-emerald-50/70 border-b border-emerald-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] flex-shrink-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="font-bold text-emerald-950 inline-flex items-center gap-1">
+              <Link2 className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Chuỗi Video 10s Liên Kết ({orderedSeriesChain.length} tập):</span>
+            </span>
+            {orderedSeriesChain.map((ep, idx) => {
+              const epNum = ep.continuityBible?.episodeIndex || idx + 1;
+              const epDur =
+                ep.storyboard?.reduce((acc, s) => Math.max(acc, s.endSec || 0), 0) || ep.duration || 10;
+              const pair = seriesPairScores[idx];
+              return (
+                <React.Fragment key={ep.id}>
+                  <span className="px-2 py-0.5 rounded bg-white border border-emerald-200 text-zinc-900 font-semibold">
+                    Tập {epNum} ({epDur.toFixed(1)}s)
+                  </span>
+                  {pair && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                        pair.score >= 85
+                          ? 'bg-emerald-700 text-white'
+                          : pair.score >= 65
+                            ? 'bg-amber-100 text-amber-900'
+                            : 'bg-rose-100 text-rose-800'
+                      }`}
+                    >
+                      ⇄ {pair.score}/100
+                    </span>
+                  )}
+                </React.Fragment>
+              );
+            })}
+            {seriesLoadedBanner && (
+              <span className="text-[10.5px] font-medium text-emerald-800">{seriesLoadedBanner}</span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleLoadSeriesChainToTimeline}
+            className="px-3 py-1 rounded-lg bg-zinc-900 hover:bg-black text-white text-[11px] font-semibold cursor-pointer inline-flex items-center gap-1.5"
+          >
+            <Layers className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Nạp Toàn Bộ Chuỗi ({orderedSeriesChain.length} Tập) Vào Timeline</span>
+          </button>
+        </div>
+      )}
 
       {/* Main Workspace (Preview + Inspector) */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 p-4 overflow-y-auto">
@@ -568,12 +940,171 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
               </div>
             </div>
 
-            {/* MASTER AUDIO */}
+            {/* MASTER AUDIO & PANTOMIME MINI-NLE */}
             <div className="space-y-3 pt-3 border-t border-black/[0.06] text-xs">
               <span className="font-semibold text-zinc-900 flex items-center gap-1.5">
                 <Music className="w-3.5 h-3.5 text-zinc-600" />
-                Âm thanh Master:
+                Âm thanh Master & Nhịp cắt NLE ($0):
               </span>
+
+              <div className="p-2.5 rounded-lg bg-amber-50/70 border border-amber-200 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-zinc-900 font-semibold">Chế độ Kịch câm (Pantomime)</div>
+                  <div className="text-[10px] text-zinc-600">Tắt lời thoại TTS, giữ Foley SFX + BGM</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={pantomimeMode}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setPantomimeMode(checked);
+                    if (checked) setVoiceTrackActive(false);
+                  }}
+                  className="rounded text-zinc-900 w-4 h-4 cursor-pointer"
+                />
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-zinc-50 border border-black/[0.05] flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-zinc-900 font-medium">Khung hình 4:3 Hoạt hình Cổ điển</div>
+                  <div className="text-[10px] text-zinc-500">Pillarbox đen trong khung 16:9</div>
+                </div>
+                <select
+                  value={framingMode}
+                  onChange={(e) => setFramingMode(e.target.value === '4:3-pillarbox' ? '4:3-pillarbox' : 'default')}
+                  className="bg-white border border-black/[0.1] rounded px-2 py-1 text-[11px] font-mono text-zinc-800"
+                >
+                  <option value="default">16:9 / 9:16 Gốc</option>
+                  <option value="4:3-pillarbox">4:3 Pillarbox</option>
+                </select>
+              </div>
+
+              {selectedClip && (
+                <div className="p-3 rounded-lg bg-zinc-50 border border-black/[0.08] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-zinc-900 flex items-center gap-1.5">
+                      <Scissors className="w-3.5 h-3.5 text-zinc-600" />
+                      Mini-NLE: {selectedClip.name}
+                    </span>
+                    <span className="font-mono text-[10px] text-emerald-700 font-semibold">
+                      Out: {selectedClip.durationSec}s
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="block">
+                      <span className="text-[10px] text-zinc-500 block">In (s)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max={Math.max(0.5, selectedClip.trimEndSec - 0.4)}
+                        value={selectedClip.trimStartSec}
+                        onChange={(e) =>
+                          updateClipNlePatch(selectedClip.id, { trimStartSec: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                        className="w-full bg-white border border-black/[0.1] rounded px-2 py-1 text-[11px] font-mono"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] text-zinc-500 block">Out (s)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min={selectedClip.trimStartSec + 0.4}
+                        max={Math.max(10, selectedClip.sourceDurationSec)}
+                        value={selectedClip.trimEndSec}
+                        onChange={(e) =>
+                          updateClipNlePatch(selectedClip.id, {
+                            trimEndSec: Math.max(selectedClip.trimStartSec + 0.4, Number(e.target.value) || 1.5),
+                          })
+                        }
+                        className="w-full bg-white border border-black/[0.1] rounded px-2 py-1 text-[11px] font-mono"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] text-zinc-500 block">Tốc độ</span>
+                      <select
+                        value={selectedClip.playbackRate}
+                        onChange={(e) =>
+                          updateClipNlePatch(selectedClip.id, { playbackRate: Number(e.target.value) || 1 })
+                        }
+                        className="w-full bg-white border border-black/[0.1] rounded px-1.5 py-1 text-[11px] font-mono"
+                      >
+                        <option value={0.75}>0.75x</option>
+                        <option value={1}>1.0x</option>
+                        <option value={1.25}>1.25x</option>
+                        <option value={1.5}>1.5x</option>
+                        <option value={2}>2.0x</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="pt-1 border-t border-black/[0.06] space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <select
+                        value={selectedFoleyToAdd}
+                        onChange={(e) => setSelectedFoleyToAdd(e.target.value as FoleySfxType)}
+                        className="flex-1 bg-white border border-black/[0.1] rounded px-2 py-1 text-[10px]"
+                      >
+                        {FOLEY_SFX_CATALOG.map((item) => (
+                          <option key={item.type} value={item.type}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const meta = FOLEY_SFX_CATALOG.find((x) => x.type === selectedFoleyToAdd);
+                          if (!meta) return;
+                          const nextCue: FoleySfxCue = {
+                            id: `foley_${meta.type}_${Date.now()}`,
+                            type: meta.type,
+                            label: meta.label,
+                            offsetSec: 0.2,
+                            volume: 0.8,
+                          };
+                          updateClipNlePatch(selectedClip.id, {
+                            foleyCues: [...(selectedClip.foleyCues || []), nextCue],
+                          });
+                        }}
+                        className="px-2 py-1 rounded bg-zinc-900 text-white text-[10px] font-semibold cursor-pointer"
+                      >
+                        + Foley $0
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {(selectedClip.foleyCues || []).map((cue) => (
+                        <span
+                          key={cue.id}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-black/[0.08] text-[10px]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void previewFoleyCue(cue)}
+                            className="inline-flex items-center gap-1 text-zinc-800 hover:text-emerald-700 cursor-pointer"
+                            title="Nghe thử Foley SFX ($0)"
+                          >
+                            <Volume2 className="w-2.5 h-2.5" />
+                            <span>{cue.label}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateClipNlePatch(selectedClip.id, {
+                                foleyCues: (selectedClip.foleyCues || []).filter((f) => f.id !== cue.id),
+                              })
+                            }
+                            className="text-zinc-400 hover:text-red-600 cursor-pointer"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="p-3 rounded-lg bg-zinc-50 border border-black/[0.05] flex items-center justify-between">
                 <div>
@@ -582,9 +1113,10 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
                 </div>
                 <input
                   type="checkbox"
-                  checked={voiceTrackActive}
+                  checked={voiceTrackActive && !pantomimeMode}
+                  disabled={pantomimeMode}
                   onChange={(e) => setVoiceTrackActive(e.target.checked)}
-                  className="rounded text-zinc-900 w-4 h-4 cursor-pointer"
+                  className="rounded text-zinc-900 w-4 h-4 cursor-pointer disabled:opacity-40"
                 />
               </div>
 
@@ -637,10 +1169,16 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
                 name: `Clip mới`,
                 thumbnailUrl: project.thumbnailUrl || '',
                 videoUrl: project.videoUrl || '',
-                durationSec: 10,
+                sourceDurationSec: 4,
+                trimStartSec: 0,
+                trimEndSec: 4,
+                playbackRate: 1,
+                durationSec: 4,
                 transition: 'cut',
+                foleyCues: inferFoleyCuesFromScene('Slapstick transition'),
               };
               setClips([...clips, newC]);
+              setSelectedClipId(newC.id);
             }}
             className="btn-secondary cursor-pointer"
           >
@@ -653,7 +1191,12 @@ export const MultiClipStitcherStudio: React.FC<MultiClipStitcherStudioProps> = (
           {clips.map((clip, index) => (
             <div
               key={clip.id}
-              className="relative flex-shrink-0 w-30 bg-zinc-50 border border-black/[0.08] rounded-lg overflow-hidden group hover:border-black/20 transition"
+              onClick={() => setSelectedClipId(clip.id)}
+              className={`relative flex-shrink-0 w-30 bg-zinc-50 border rounded-lg overflow-hidden group transition cursor-pointer ${
+                selectedClip?.id === clip.id
+                  ? 'border-zinc-900 ring-1 ring-zinc-900'
+                  : 'border-black/[0.08] hover:border-black/20'
+              }`}
             >
               <div className="h-16 w-full relative bg-zinc-950 flex items-center justify-center">
                 {clip.thumbnailUrl ? (

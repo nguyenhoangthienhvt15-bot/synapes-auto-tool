@@ -18,7 +18,7 @@ interface DriveBackupViewProps {
   projects: Project[];
   driveEmail?: string;
   isConnected?: boolean;
-  onUpdateDrive?: (email: string, isConnected: boolean) => void;
+  onUpdateDrive?: (email: string, isConnected: boolean, silent?: boolean) => void;
   onRestoreProfileBackup?: (profile: UserProfileData) => void;
   onOpenLogin?: () => void;
   onBack?: () => void;
@@ -269,7 +269,7 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
         setIsConnected(Boolean(d.connected));
         if (d.email) setDriveEmail(String(d.email));
         if (d.folderUrl) setDriveFolderUrl(String(d.folderUrl));
-        onUpdateDrive?.(String(d.email || ''), Boolean(d.connected));
+        onUpdateDrive?.(String(d.email || ''), Boolean(d.connected), true);
       })
       .catch(() => {});
     return () => {
@@ -577,7 +577,7 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
           <Folder className="w-4 h-4 text-zinc-700 flex-shrink-0" />
           <div className="truncate">
             <span className="text-zinc-500">Đường dẫn đồng bộ mặc định: </span>
-            <span className="font-mono text-zinc-900 font-medium">My Drive / Du_An_Video / 2026 / 11 /</span>
+            <span className="font-mono text-zinc-900 font-medium">{driveFolderUrl || 'My Drive (Thư mục gốc)'}</span>
           </div>
         </div>
 
@@ -735,7 +735,8 @@ export const DriveBackupView: React.FC<DriveBackupViewProps> = ({
                         <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-50 text-emerald-700 border border-emerald-200 w-fit">
                           <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                           <span>
-                            {syncMetaMap[proj.id]?.storageMode === 'google_drive_oauth_and_server_aes256'
+                            {syncMetaMap[proj.id]?.storageMode === 'google_drive_api_v3' ||
+                            syncMetaMap[proj.id]?.storageMode === 'google_drive_oauth_and_server_aes256'
                               ? 'DRIVE API V3 + AES-256-GCM'
                               : 'MÁY CHỦ AES-256-GCM'}
                           </span>

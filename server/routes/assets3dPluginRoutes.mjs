@@ -18,6 +18,11 @@ import {
   extractCommonVideoUrl,
   buildKlingJwtToken,
 } from '../videoAiOrchestrator.mjs';
+import {
+  FREE_IMAGE_KEYFRAME_CATALOG,
+  generateFreeKeyframeImageServer,
+} from '../imageKeyframeService.mjs';
+import { checkComfyUiWorkerHealthServer } from '../comfyuiGraphBuilder.mjs';
 
 export async function handleAssets3dPluginRoutes(ctx) {
   const {
@@ -88,9 +93,114 @@ export async function handleAssets3dPluginRoutes(ctx) {
   }
   const RENDER_JOBS_MAP = globalThis.__SYNAPES_RENDER_JOBS;
 
+  if (cleanUrl === '/api/image-keyframe/providers' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ success: true, providers: FREE_IMAGE_KEYFRAME_CATALOG }));
+    return true;
+  }
+
+  if (cleanUrl === '/api/image-keyframe/generate' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    try {
+      const body = sanitizePayloadValue((await readJsonBody(req, 8 * 1024 * 1024)) || {}) || {};
+      const outcome = await generateFreeKeyframeImageServer({
+        provider: body.provider,
+        prompt: body.prompt,
+        aspectRatio: body.aspectRatio,
+        seed: body.seed,
+        characterAnchors: body.characterAnchors,
+        referenceImageUrls: body.referenceImageUrls,
+        cameraAngle: body.cameraAngle,
+        lightingStyle: body.lightingStyle,
+        isCharacterSheet: Boolean(body.isCharacterSheet),
+        apiKey: body.apiKey,
+        workerUrl: body.workerUrl,
+        resolveAndValidateSafeUrl,
+        safeOutboundFetch,
+      });
+      if (!outcome.ok) {
+        res.writeHead(outcome.httpStatus || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: outcome.code || 'KEYFRAME_GENERATE_ERROR',
+            error: outcome.error || 'Không thể tạo ảnh keyframe.',
+          })
+        );
+        return true;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, ...outcome }));
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      const status = msg.includes('Payload Too Large') ? 413 : 500;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: msg }));
+      return true;
+    }
+  }
+
   if (cleanUrl === '/api/video-ai/providers' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ success: true, providers: VIDEO_AI_PROVIDER_CATALOG }));
+    return true;
+  }
+
+  if (cleanUrl === '/api/video-ai/comfyui-health' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    try {
+      const body = sanitizePayloadValue((await readJsonBody(req, 1024 * 64)) || {}) || {};
+      const report = await checkComfyUiWorkerHealthServer({
+        workerUrl: body.workerUrl,
+        workerToken: body.workerToken,
+        resolveAndValidateSafeUrl,
+        safeOutboundFetch,
+      });
+      res.writeHead(report.httpStatus || (report.ok ? 200 : 400), {
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify({ success: Boolean(report.ok), ...report }));
+      return true;
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: String(err?.message || err) }));
+      return true;
+    }
+  }
+
+  if (cleanUrl.startsWith('/api/video-ai/free-kit/') && req.method === 'GET') {
+    const kitTargetMap = {
+      '/api/video-ai/free-kit/workflow': {
+        file: path.resolve(process.cwd(), 'workflows', 'comfyui_pixar_3d_flf2v_mmaudio_free.json'),
+        downloadName: 'comfyui_pixar_3d_flf2v_mmaudio_free.json',
+        contentType: 'application/json; charset=utf-8',
+      },
+      '/api/video-ai/free-kit/kaggle-notebook': {
+        file: path.resolve(process.cwd(), 'kaggle_workers', 'SYNAPES_Free_Pixar3D_FLF2V_MMAudio_2xT4.ipynb'),
+        downloadName: 'SYNAPES_Free_Pixar3D_FLF2V_MMAudio_2xT4.ipynb',
+        contentType: 'application/json; charset=utf-8',
+      },
+      '/api/video-ai/free-kit/worker-script': {
+        file: path.resolve(process.cwd(), 'scripts', 'kaggle_comfyui_worker.py'),
+        downloadName: 'kaggle_comfyui_worker.py',
+        contentType: 'text/x-python; charset=utf-8',
+      },
+    };
+    const kitEntry = kitTargetMap[cleanUrl];
+    if (!kitEntry || !fs.existsSync(kitEntry.file)) {
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: 'Không tìm thấy tệp Free Cinema Kit.' }));
+      return true;
+    }
+    const content = fs.readFileSync(kitEntry.file, 'utf8');
+    res.writeHead(200, {
+      'Content-Type': kitEntry.contentType,
+      'Content-Disposition': `attachment; filename="${kitEntry.downloadName}"`,
+    });
+    res.end(content);
     return true;
   }
 
@@ -103,13 +213,27 @@ export async function handleAssets3dPluginRoutes(ctx) {
         provider: body.provider,
         modelId: body.modelId,
         prompt: body.prompt,
+        negativePrompt: body.negativePrompt,
         imageUrl: body.imageUrl,
+        referenceImageUrls: Array.isArray(body.referenceImageUrls) ? body.referenceImageUrls : undefined,
+        endFrameImageUrl: body.endFrameImageUrl,
+        generateAudio: Boolean(body.generateAudio),
+        seed: body.seed,
+        takeIndex: body.takeIndex,
         aspectRatio: body.aspectRatio,
         durationSec: body.durationSec,
+        continuityLinkId: body.continuityLinkId,
+        seriesId: body.seriesId,
+        episodeIndex: body.episodeIndex,
+        sealedDurationSec: body.sealedDurationSec,
+        multiAi3dDetailTier: body.multiAi3dDetailTier,
         apiKey: body.apiKey,
         workerUrl: body.workerUrl,
         workerToken: body.workerToken,
         endpointUrl: body.endpointUrl,
+        pollUrl: body.pollUrl,
+        pollMethod: body.pollMethod,
+        authHeaderName: body.authHeaderName,
         inputMapping: body.inputMapping,
         outputMapping: body.outputMapping,
         workflow: body.workflow,
@@ -273,6 +397,116 @@ export async function handleAssets3dPluginRoutes(ctx) {
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ success: false, error: `Lỗi đọc video đã lưu: ${String(err?.message || err)}` }));
+      return true;
+    }
+  }
+
+  if (cleanUrl === '/api/render-jobs/upload-local' && req.method === 'POST') {
+    const auth = requireUserAuth(req, res, '', rawUrl);
+    if (!auth) return true;
+    try {
+      const maxUploadBytes = 48 * 1024 * 1024;
+      const contentLen = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(contentLen) && contentLen > maxUploadBytes) {
+        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'UPLOAD_TOO_LARGE', error: 'Tệp video vượt quá giới hạn 48MB.' }));
+        return true;
+      }
+
+      const rawCt = String(req.headers['content-type'] || 'video/mp4').split(';')[0].trim().toLowerCase();
+      if (!/^video\/(mp4|webm|quicktime|x-matroska|ogg)$/i.test(rawCt)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'INVALID_MIME_TYPE', error: 'Chỉ chấp nhận tệp video nhị phân (MP4, WebM, MOV).' }));
+        return true;
+      }
+
+      const rawBuffer = await new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        let settled = false;
+        req.on('data', (chunk) => {
+          if (settled) return;
+          total += chunk.length;
+          if (total > maxUploadBytes) {
+            settled = true;
+            reject(new Error('PAYLOAD_TOO_LARGE'));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        req.on('end', () => {
+          if (!settled) {
+            settled = true;
+            resolve(Buffer.concat(chunks));
+          }
+        });
+        req.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      });
+
+      if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length < 256) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: false, code: 'EMPTY_VIDEO_UPLOAD', error: 'Dữ liệu video tải lên rỗng hoặc không hợp lệ.' }));
+        return true;
+      }
+
+      const isWebm = rawCt.includes('webm');
+      const ext = isWebm ? '.webm' : '.mp4';
+      const userDirName =
+        String(auth.userCode || 'PUBLIC')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Za-z0-9_-]/g, '_') || 'PUBLIC';
+      const userVideosDir = path.join(dataDir, 'rendered_videos', userDirName);
+      fs.mkdirSync(userVideosDir, { recursive: true });
+      const uploadJobId = `upload_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      const savedFilePath = path.join(userVideosDir, `${uploadJobId}${ext}`);
+      fs.writeFileSync(savedFilePath, rawBuffer);
+
+      const now = new Date().toISOString();
+      const videoUrl = `/api/render-jobs/saved?jobId=${encodeURIComponent(uploadJobId)}`;
+      const uploadRecord = {
+        jobId: uploadJobId,
+        ownerUserCode: auth.userCode,
+        status: 'completed',
+        provider: 'local-binary-upload',
+        modelId: 'browser-export',
+        savedFilePath,
+        savedContentType: isWebm ? 'video/webm' : 'video/mp4',
+        savedBytes: rawBuffer.length,
+        videoUrl,
+        createdAt: now,
+        updatedAt: now,
+      };
+      while (RENDER_JOBS_MAP.size >= 300) {
+        const oldest = RENDER_JOBS_MAP.keys().next().value;
+        if (oldest !== undefined) RENDER_JOBS_MAP.delete(oldest);
+        else break;
+      }
+      RENDER_JOBS_MAP.set(uploadJobId, uploadRecord);
+      await persistRenderJobsToDisk(RENDER_JOBS_MAP);
+
+      res.writeHead(201, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          jobId: uploadJobId,
+          videoUrl,
+          savedBytes: rawBuffer.length,
+          contentType: uploadRecord.savedContentType,
+        })
+      );
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      const status = msg.includes('PAYLOAD_TOO_LARGE') ? 413 : 500;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: false, error: status === 413 ? 'Tệp video vượt quá 48MB.' : msg }));
       return true;
     }
   }
@@ -620,6 +854,22 @@ export async function handleAssets3dPluginRoutes(ctx) {
       const provider = String(body.provider || 'kling').trim().toLowerCase();
       const endpoint = String(body.endpoint || '').trim();
       const apiKey = String(body.apiKey || '').trim();
+
+      const isPlaceholderUrl =
+        !endpoint ||
+        endpoint.includes('your-custom-api.com') ||
+        endpoint.includes('your-comfyui-worker.trycloudflare.com');
+      if (isPlaceholderUrl) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            code: 'PLACEHOLDER_ENDPOINT_URL',
+            error: 'Vui lòng nhập URL endpoint HTTPS thực tế (không dùng URL mẫu).',
+          })
+        );
+        return true;
+      }
 
       const endpointSafety = await resolveAndValidateSafeUrl(endpoint);
       if (!endpointSafety.ok || !/^https:\/\//i.test(endpoint)) {

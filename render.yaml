@@ -4,7 +4,7 @@ services:
     runtime: node
     plan: free
     region: singapore
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: node server.js
     healthCheckPath: /healthz
     envVars:
@@ -29,6 +29,8 @@ services:
       - key: SWARM_INTERNAL_TOKEN
         generateValue: true
       - key: LITELLM_MASTER_KEY
+        generateValue: true
+      - key: SYNAPES_3D_WORKER_TOKEN
         generateValue: true
       # Persistent Storage (optional Postgres mirror or Render Disk)
       - key: DATABASE_URL

@@ -273,10 +273,17 @@ export const MiniPeakHoursAreaChart: React.FC<MiniPeakHoursAreaChartProps> = ({
       <div className="flex items-center justify-between gap-1">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className={`w-2 h-2 rounded-full flex-shrink-0 ${connectedCount > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-zinc-300'}`} />
-          <span className="text-[10.5px] font-bold text-[#141413] tracking-tight truncate">
+          <span
+            title={
+              connectedCount > 0
+                ? `${traffic.geo?.countryName || 'Việt Nam'} • Quét kênh mỗi 180p`
+                : 'Chưa kết nối kênh (0 lượt xem)'
+            }
+            className="text-[10.5px] font-bold text-[#141413] tracking-tight truncate"
+          >
             {connectedCount > 0
               ? `${traffic.geo?.countryName || 'Việt Nam'} • Quét kênh mỗi 180p`
-              : 'Chưa kết nối kênh (0 lượt xem)'}
+              : '0 kênh kết nối'}
           </span>
         </div>
         <span className="text-[9px] font-mono font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 rounded flex-shrink-0">

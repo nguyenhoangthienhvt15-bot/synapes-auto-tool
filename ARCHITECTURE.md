@@ -1,6 +1,13 @@
 # Synapes Auto Video Studio — Production Architecture v7.0
 
-Kiến trúc phân tách hoàn toàn **Zero-Local-RAM Compute** dành cho máy phát triển 8GB RAM (Acer Aspire A514-54), kết hợp **3-Tier Anti-Fake Guardrails**, **Multi-Agent Writers' Room**, **Chrome/Edge Extension MV3**, và **Cloud Railway + Kaggle Dual-T4 ComfyUI GPU Worker**.
+Kiến trúc phân tách **Zero-Local-RAM Compute** dành cho máy phát triển 8GB RAM, kết hợp **3-Tier Anti-Fake Guardrails**, **Multi-Agent Writers' Room**, **Chrome/Edge Extension MV3**, và **Cloud Railway/Render + Kaggle ComfyUI GPU Worker**.
+
+## Active Production Runtime vs. Optional Cloud-Swarm Profile
+- **Active Production Runtime (mặc định khi chạy `docker compose up`):**
+  - `frontend-web`: React 19 + Vite + Three.js + Wawa-Lipsync + Mediabunny WebCodecs (`src/features/`, `src/shared/`).
+  - `backend-worker`: Node.js ESM HTTP server (`server.js`, `server/studioBackendEngine.mjs`, `server/middleware/`, `server/routes/`) lưu trữ bằng Atomic JSON Store + PostgreSQL KV Mirror (`server/dbVaultStore.mjs`), kết nối trực tiếp tới `COMFYUI_WORKER_URL` qua `server/videoAiOrchestrator.mjs`.
+- **Optional Cloud-Swarm Profile (`docker compose --profile cloud-swarm up`):**
+  - `redis`, `litellm`, `swarm-orchestrator` (`services/swarm-agent/main.py`): Các dịch vụ mở rộng tùy chọn; hiện tại Node Backend **chưa gọi trực tiếp** sang `SWARM_AGENT_URL`, `LITELLM_GATEWAY_URL` hay `REDIS_URL`.
 
 ```mermaid
 flowchart TB
@@ -13,14 +20,18 @@ flowchart TB
     Ext --> UI
   end
 
-  subgraph Railway["Railway Cloud Platform (Node.js + Python FastAPI Swarm + LiteLLM)"]
-    API["Node Backend\nstudioBackendEngine.mjs\ntopicResearchService.ts (Zod Verified)"]
-    Swarm["FastAPI Swarm Orchestrator\nStory / Cinema / Critic / Foley"]
-    LLM["LiteLLM Gateway\nGemini / OpenAI / Claude / DeepSeek Fallback"]
-    Redis["Redis Queue & Job Status"]
-    API <--> Swarm
+  subgraph CoreCloud["Active Cloud Runtime (Node.js + PostgreSQL KV)"]
+    API["Node Backend\nstudioBackendEngine.mjs + middleware + routes"]
+    Vault["Atomic JSON + PostgreSQL KV Mirror"]
+    API <--> Vault
+  end
+
+  subgraph OptionalSwarm["Optional Profile: cloud-swarm (Chưa nối dây vào Node)"]
+    Swarm["FastAPI Swarm Orchestrator"]
+    LLM["LiteLLM Gateway"]
+    Redis["Redis Queue"]
     Swarm <--> LLM
-    API <--> Redis
+    Swarm <--> Redis
   end
 
   subgraph Kaggle["Kaggle Dual-T4 30GB VRAM / Cloudflared Tunnel"]
@@ -29,8 +40,8 @@ flowchart TB
     Comfy --> Wan
   end
 
-  Client <--> Railway
-  Railway -- "/api/render-jobs/submit -> COMFYUI_WORKER_URL" --> Kaggle
+  Client <--> CoreCloud
+  CoreCloud -- "/api/render-jobs/submit -> COMFYUI_WORKER_URL" --> Kaggle
 ```
 
 ## Các thành phần nâng cấp trọng tâm

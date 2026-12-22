@@ -6,11 +6,12 @@ import {
   AIProviderId,
   StoryboardScene,
   SocialPlatformFormatId,
-  PlatformFormatPreset,
   ContractCategory,
   Model3DStyleId,
   MultiViewReferenceImage,
   Asset3DManifest,
+  CharacterSheetEntry,
+  MultiAi3dDetailTier,
 } from '../types';
 import {
   Sparkles,
@@ -53,6 +54,7 @@ import {
   GeneratedScriptResult,
   fetchRealtimeTopicResearch,
   TopicResearchPayload,
+  buildPantomimeSlapstickStoryboard,
 } from '../services/aiScriptGeneratorService';
 import { getSavedClonedVoiceProfiles } from '../services/voiceStudioService';
 import { dispatchScriptToPluginEngine } from '../services/pluginWebhookService';
@@ -62,10 +64,27 @@ import { runMultiAgentWritersRoom, WritersRoomSessionResult } from '../services/
 import { AiProviderDropdown, AiModelDropdown, ProviderBrandLogo } from './AiProviderDropdown';
 import { MultiView3DBuilderSection } from './MultiView3DBuilderSection';
 import { getDefault3DStyleForTier } from '../services/multiView3dService';
+import {
+  SEALED_SEGMENT_DURATION_SEC,
+  buildNextLinked10sEpisodeProject,
+  extractProjectContinuityBible,
+  normalizeStoryboardToSealedDuration,
+} from '../services/videoContinuityChainService';
+import { compileMultiAi3dSceneSpec } from '../services/multiAi3dPromptOptimizer';
+import {
+  MAX_VIDEO_DURATION_SEC,
+  PLATFORM_FORMAT_PRESETS,
+  STUDIO_VOICE_OPTIONS,
+  CAMERA_MOTION_OPTIONS,
+  compressImageToDataUrl,
+  recalculatePreviewTimeline,
+} from '../features/projects/projectPresets';
 
 interface CreateProjectModalProps {
   skills: Skill[];
   aiConfig: AIProviderConfig;
+  existingProjects?: Project[];
+  initialSkillId?: string;
   userPlanTier?: ContractCategory;
   onClose: () => void;
   onCreateProject: (project: Project) => void;
@@ -74,121 +93,11 @@ interface CreateProjectModalProps {
   onAddSkill?: (newSkill: Skill) => void;
 }
 
-const PLATFORM_FORMAT_PRESETS: PlatformFormatPreset[] = [
-  {
-    id: 'youtube-long-16-9',
-    platform: 'youtube',
-    platformLabel: '16:9 Ngang',
-    title: 'Khung Ngang Full HD • 16:9',
-    aspectRatio: '16:9',
-    displayRatio: '16:9',
-    resolution: '1920x1080 (16:9)',
-    recommendedMinutes: 2,
-    description: 'Khung hình ngang chuẩn Full HD 1920x1080 (16:9) cho video chuyên sâu & trình chiếu',
-    promptStyleHint: '16:9 ngang 1920x1080, kể chuyện có chiều sâu và giữ chân người xem',
-  },
-  {
-    id: 'tiktok-viral-9-16',
-    platform: 'tiktok',
-    platformLabel: '9:16 Dọc',
-    title: 'Khung Dọc Full HD • 9:16',
-    aspectRatio: '9:16',
-    displayRatio: '9:16',
-    resolution: '1080x1920 (9:16)',
-    recommendedMinutes: 1,
-    description: 'Khung hình dọc chuẩn Full HD 1080x1920 (9:16) tối ưu video ngắn nhịp cắt nhanh',
-    promptStyleHint: '9:16 dọc 1080x1920 nhịp cắt nhanh, hook 3 giây đầu gây tò mò',
-  },
-  {
-    id: 'instagram-feed-4-5',
-    platform: 'instagram',
-    platformLabel: '4:5 Chân Dung',
-    title: 'Khung Chân Dung HD • 4:5',
-    aspectRatio: '4:5',
-    displayRatio: '4:5',
-    resolution: '1080x1350 (4:5)',
-    recommendedMinutes: 1,
-    description: 'Khung hình chân dung 1080x1350 (4:5) tối ưu hiển thị toàn màn hình di động',
-    promptStyleHint: '4:5 1080x1350 nổi bật giữa bảng tin di động',
-  },
-];
-
-async function compressImageToDataUrl(file: File): Promise<string> {
-  const rawDataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Không thể đọc tệp hình ảnh đã chọn.'));
-    reader.readAsDataURL(file);
-  });
-
-  return await new Promise<string>((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const maxDim = 1280;
-      const w = img.naturalWidth || img.width || 1;
-      const h = img.naturalHeight || img.height || 1;
-      const scale = Math.min(1, maxDim / Math.max(w, h));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(w * scale));
-      canvas.height = Math.max(1, Math.round(h * scale));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve(rawDataUrl);
-        return;
-      }
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      resolve(canvas.toDataURL('image/jpeg', 0.85));
-    };
-    img.onerror = () => resolve(rawDataUrl);
-    img.src = rawDataUrl;
-  });
-}
-
-const MAX_VIDEO_DURATION_SEC = 120;
-
-const STUDIO_VOICE_OPTIONS = [
-  { id: '', label: 'Tự động theo thể loại Video' },
-  { id: 'vi-sg-male-1', label: 'Anh Nam Minh (Sài Gòn — Năng động)' },
-  { id: 'vi-sg-female-1', label: 'Chị Diệu Thảo (Sài Gòn — Truyền cảm)' },
-  { id: 'vi-dn-male-1', label: 'Anh Văn Quang (Thời sự 24h — Dõng dạc)' },
-  { id: 'vi-hn-male-1', label: 'Anh Hoàng (Hà Nội — Trầm Phóng sự)' },
-  { id: 'vi-hn-female-1', label: 'Chị Hoài My (Hà Nội — Chuẩn Mực)' },
-  { id: 'vi-apple-keynote-male', label: 'Anh Tuấn Kiệt (Keynote Điện Ảnh)' },
-];
-
-const CAMERA_MOTION_OPTIONS: { id: StoryboardScene['cameraMotion']; label: string }[] = [
-  { id: 'dolly-in', label: 'Dolly-In (Đẩy cận)' },
-  { id: 'pan-right', label: 'Pan-Right (Lia phải)' },
-  { id: 'orbit', label: 'Orbit (Quay vòng 3D)' },
-  { id: 'crane-up', label: 'Crane-Up (Nâng góc cao)' },
-  { id: 'pan-left', label: 'Pan-Left (Lia trái)' },
-  { id: 'dolly-out', label: 'Dolly-Out (Lùi toàn cảnh)' },
-];
-
-function recalculatePreviewTimeline(scenes: StoryboardScene[]): StoryboardScene[] {
-  let acc = 0;
-  const fmt = (sec: number) =>
-    `${Math.floor(sec / 60)
-      .toString()
-      .padStart(2, '0')}:${(sec % 60).toString().padStart(2, '0')}`;
-  return scenes.map((s, idx) => {
-    const dur = Math.max(2, Math.min(120, Math.round((s.endSec || 0) - (s.startSec || 0)) || 6));
-    const startSec = acc;
-    const endSec = startSec + dur;
-    acc = endSec;
-    return {
-      ...s,
-      sceneNumber: idx + 1,
-      startSec,
-      endSec,
-      timeRange: `${fmt(startSec)} - ${fmt(endSec)}`,
-    };
-  });
-}
-
 export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   skills: initialSkills,
   aiConfig,
+  existingProjects = [],
+  initialSkillId,
   userPlanTier = 'personal',
   onClose,
   onCreateProject,
@@ -204,7 +113,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     ...customSkills,
     ...initialSkills.filter((s) => !customSkills.some((c) => c.id === s.id)),
   ];
-  const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+  const [selectedSkillId, setSelectedSkillId] = useState<string | null>(() => initialSkillId || null);
   const [hoveredSkill, setHoveredSkill] = useState<Skill | null>(null);
   const [promptText, setPromptText] = useState('');
   const [durationMinutes, setDurationMinutes] = useState<number>(1);
@@ -226,6 +135,36 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   );
   const [multiViewReferences, setMultiViewReferences] = useState<MultiViewReferenceImage[]>([]);
   const [character3dAssets, setCharacter3dAssets] = useState<Asset3DManifest[]>([]);
+  const [enablePantomime3d, setEnablePantomime3d] = useState<boolean>(false);
+  const [enablePillarbox43, setEnablePillarbox43] = useState<boolean>(false);
+  const [sealed10sMode, setSealed10sMode] = useState<boolean>(true);
+  const [linkedParentProjectId, setLinkedParentProjectId] = useState<string>('');
+  const [multiAi3dDetailTier, setMultiAi3dDetailTier] =
+    useState<MultiAi3dDetailTier>('ultra-micro-3d');
+  const [pantomimeCharacterLines, setPantomimeCharacterLines] = useState<string>(
+    'Ếch Xanh: plump olive green frog, cream belly, huge orange eyes, 3 small yellow cheek warts\nCò Trắng: tall white egret with long orange beak and layered wing feathers\nRắn Đốm: orange-brown spotted python with expressive yellow eyes'
+  );
+
+  const parseQuickCharacterSheets = (rawLines: string): CharacterSheetEntry[] =>
+    String(rawLines || '')
+      .split(/\r?\n/)
+      .map((line, idx): CharacterSheetEntry | null => {
+        const clean = line.trim();
+        if (!clean) return null;
+        const colonIdx = clean.indexOf(':');
+        const name = (colonIdx > 0 ? clean.slice(0, colonIdx) : `Nhân vật ${idx + 1}`).trim();
+        const visualAnchor = (colonIdx > 0 ? clean.slice(colonIdx + 1) : clean).trim();
+        if (!visualAnchor) return null;
+        return {
+          id: `char_init_${idx + 1}`,
+          name,
+          visualAnchor,
+          referenceImageUrl: '',
+          createdAt: new Date().toISOString(),
+        };
+      })
+      .filter((item): item is CharacterSheetEntry => item !== null)
+      .slice(0, 4);
 
   useEffect(() => {
     if (has3DToggledManually) return;
@@ -374,8 +313,17 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     is3DBuilderExpanded ||
     multiViewReferences.length > 0 ||
     character3dAssets.length > 0 ||
+    selectedSkillId === 'skill-3d-character' ||
+    selectedSkillId === 'skill-3d-presenter' ||
     /\b3d\b|hoạt hình 3d|pixar|isometric|claymation|low-poly|cel-shading|stylized/i.test(promptText);
-  const canStartWorkflow = isPluginConnected || (isPure3DWorkflow && (hasActiveLlmKey || has3DByokConfig));
+  const [studioRenderMode, setStudioRenderMode] = useState<'internal-3d-studio' | 'cloud-byok'>(() =>
+    isPluginConnected || hasActiveLlmKey || has3DByokConfig ? 'cloud-byok' : 'internal-3d-studio'
+  );
+  const isInternal3dMode = isPure3DWorkflow && studioRenderMode === 'internal-3d-studio';
+  const canStartWorkflow =
+    isPluginConnected ||
+    isInternal3dMode ||
+    (isPure3DWorkflow && (hasActiveLlmKey || has3DByokConfig));
 
   const [pluginModelsList, setPluginModelsList] = useState<DiscoveredModel[]>(() =>
     getProviderModels('plugin', aiConfig)
@@ -799,8 +747,30 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       });
 
       if (!isMountedRef.current || controller.signal.aborted) return;
-      setSuggestedScript(generated);
-      setPreviewScenes(generated.storyboard);
+      const linkedParentForPreview = existingProjects.find((p) => p.id === linkedParentProjectId);
+      const linkedBibleForPreview = linkedParentForPreview
+        ? extractProjectContinuityBible(linkedParentForPreview)
+        : undefined;
+      const baseGeneratedStoryboard = enablePantomime3d
+        ? buildPantomimeSlapstickStoryboard({
+            storyConcept: finalPrompt,
+            characterAnchors: parseQuickCharacterSheets(pantomimeCharacterLines).map(
+              (c) => `${c.name}: ${c.visualAnchor}`
+            ),
+            sealedDurationSec: sealed10sMode ? SEALED_SEGMENT_DURATION_SEC : undefined,
+            continuityEntryMotion: linkedBibleForPreview?.recommendedEntryVector,
+            continuityLighting: linkedBibleForPreview?.lightingMood,
+            terminalBridgeFrameUrl: linkedBibleForPreview?.terminalFrameUrl,
+          })
+        : generated.storyboard;
+      const finalGenerated = {
+        ...generated,
+        storyboard: sealed10sMode
+          ? normalizeStoryboardToSealedDuration(baseGeneratedStoryboard, SEALED_SEGMENT_DURATION_SEC)
+          : baseGeneratedStoryboard,
+      };
+      setSuggestedScript(finalGenerated);
+      setPreviewScenes(finalGenerated.storyboard);
       setWorkflowStep('script_preview');
       setIsGenerating(false);
     } catch (err: unknown) {
@@ -1030,9 +1000,57 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
             }
           : {};
 
-      const enrichedProject: Project = {
+      const linkedParentProject = existingProjects.find((p) => p.id === linkedParentProjectId);
+      if (linkedParentProject) {
+        const chainedEpisode = buildNextLinked10sEpisodeProject({
+          parentProject: linkedParentProject,
+          nextBeatConcept: finalPrompt,
+          detailTier: multiAi3dDetailTier,
+        });
+        onCreateProject({
+          ...chainedEpisode,
+          ...customBgmPatch,
+        });
+        setIsGenerating(false);
+        onClose();
+        return;
+      }
+
+      const quickCharacterSheets = parseQuickCharacterSheets(pantomimeCharacterLines);
+      const pantomimeStoryboard = enablePantomime3d
+        ? buildPantomimeSlapstickStoryboard({
+            storyConcept: finalPrompt,
+            characterAnchors: quickCharacterSheets.map((c) => `${c.name}: ${c.visualAnchor}`),
+            sealedDurationSec: sealed10sMode ? SEALED_SEGMENT_DURATION_SEC : undefined,
+          })
+        : null;
+      const rawStoryboard = pantomimeStoryboard || result.project.storyboard;
+      const finalStoryboard = sealed10sMode
+        ? normalizeStoryboardToSealedDuration(rawStoryboard, SEALED_SEGMENT_DURATION_SEC)
+        : rawStoryboard;
+      const computedDuration = sealed10sMode
+        ? SEALED_SEGMENT_DURATION_SEC
+        : finalStoryboard.reduce((sum, s) => sum + Math.max(1, s.endSec - s.startSec), 0) ||
+          result.project.duration;
+
+      const baseEnrichedProject: Project = {
         ...result.project,
+        storyboard: finalStoryboard,
+        duration: computedDuration,
+        ...(sealed10sMode ? { sealedDurationSec: SEALED_SEGMENT_DURATION_SEC } : {}),
+        multiAi3dDetailTier,
+        ...(enablePantomime3d ? { videoUrl: '', thumbnailUrl: '' } : {}),
         ...customBgmPatch,
+        ...(quickCharacterSheets.length > 0 ? { characterSheets: quickCharacterSheets } : {}),
+        ...(enablePantomime3d
+          ? {
+              pantomimeMode: true,
+              editSkillPreset: 'slapstick-pantomime-3d' as const,
+              framingMode: enablePillarbox43 ? ('4:3-pillarbox' as const) : aspectRatio,
+            }
+          : enablePillarbox43
+            ? { framingMode: '4:3-pillarbox' as const }
+            : {}),
         ...(isPure3DWorkflow
           ? {
               videoGenre: '3d-animation' as const,
@@ -1042,6 +1060,27 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
               character3dAssets,
             }
           : {}),
+      };
+      const initBible = extractProjectContinuityBible(baseEnrichedProject);
+      const enrichedProject: Project = {
+        ...baseEnrichedProject,
+        continuityBible: initBible,
+        storyboard: baseEnrichedProject.storyboard.map((sc, idx) => {
+          const spec = compileMultiAi3dSceneSpec({
+            scene: sc,
+            project: baseEnrichedProject,
+            provider: aiConfig.videoAiEngine?.provider || 'comfyui-kaggle-gpu',
+            detailTier: multiAi3dDetailTier,
+            continuityBible: initBible,
+            prevScene: idx > 0 ? baseEnrichedProject.storyboard[idx - 1] : undefined,
+          });
+          return {
+            ...sc,
+            negativePrompt: spec.negativePrompt,
+            continuitySeed: spec.continuitySeed,
+            multiAi3dSpec: spec,
+          };
+        }),
       };
       onCreateProject(enrichedProject);
       setIsGenerating(false);
@@ -2228,6 +2267,148 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
               }
             />
 
+            {/* NÂNG CẤP HOẠT HÌNH 3D KỊCH CÂM PIXAR + FOLEY $0 */}
+            <div className="p-3 rounded-xl border border-amber-200/90 bg-amber-50/40 space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-bold text-zinc-950">
+                    Chế độ Hoạt Hình 3D Kịch Câm (Pixar Pantomime + Foley $0)
+                  </span>
+                  <div className="text-[10px] text-zinc-600">
+                    Cắt nhịp nhanh 2–4s, tắt lời đọc TTS &amp; phụ đề, tự gắn Foley SFX &amp; khóa tối đa 4 nhân vật
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSealed10sMode(true);
+                      setDurationMinutes(0);
+                      setDurationSeconds(10);
+                      setEnablePantomime3d(true);
+                      setEnablePillarbox43(true);
+                      setMultiAi3dDetailTier('ultra-micro-3d');
+                      setStudioRenderMode('internal-3d-studio');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-black text-white text-[10px] font-semibold cursor-pointer shadow-2xs"
+                  >
+                    Chọn Nhanh 3D Miễn Phí ($0 • 4:3 + Foley) • 10s Multi-AI
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-zinc-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={enablePantomime3d}
+                      onChange={(e) => setEnablePantomime3d(e.target.checked)}
+                      className="rounded text-zinc-900 w-4 h-4"
+                    />
+                    <span>Bật Kịch Câm 3D</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* NIÊM PHONG 10 GIÂY, LIÊN KẾT CHUỖI TẬP & CHI TIẾT 3D MULTI-AI */}
+              <div className="pt-2 border-t border-amber-200/80 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="p-2 rounded-lg bg-white/85 border border-black/[0.08] space-y-1.5">
+                  <label className="inline-flex items-center gap-1.5 text-[10.5px] font-bold text-zinc-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sealed10sMode}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setSealed10sMode(checked);
+                        if (checked) {
+                          setDurationMinutes(0);
+                          setDurationSeconds(10);
+                        }
+                      }}
+                      className="rounded text-zinc-900 w-3.5 h-3.5"
+                    />
+                    <span>Niêm phong thời lượng đúng 10.0 giây (Micro-Episode)</span>
+                  </label>
+                  <div className="text-[9.5px] text-zinc-600">
+                    Đóng gói đúng 4 beat × 2.5s = 10.0s, tối ưu render nhanh &amp; dễ ghép chuỗi liên tiếp.
+                  </div>
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <span className="text-[9.5px] font-semibold text-zinc-700 whitespace-nowrap">
+                      Chi tiết 3D Multi-AI:
+                    </span>
+                    <select
+                      value={multiAi3dDetailTier}
+                      onChange={(e) => setMultiAi3dDetailTier(e.target.value as MultiAi3dDetailTier)}
+                      className="flex-1 bg-zinc-50 border border-black/[0.1] rounded px-1.5 py-0.5 text-[10px] font-medium text-zinc-900"
+                    >
+                      <option value="ultra-micro-3d">Siêu chi tiết PBR + Physics (6 tầng)</option>
+                      <option value="cinema-pbr-3d">Điện ảnh PBR 3D (Cân bằng)</option>
+                      <option value="standard-3d">Tiêu chuẩn 3D Nhanh</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="p-2 rounded-lg bg-white/85 border border-black/[0.08] space-y-1">
+                  <label className="text-[10px] font-bold text-zinc-900 block">
+                    Liên kết tiếp nối từ dự án trước (Tập N → Tập N+1):
+                  </label>
+                  <select
+                    value={linkedParentProjectId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setLinkedParentProjectId(nextId);
+                      const matched = existingProjects.find((p) => p.id === nextId);
+                      if (matched) {
+                        setSealed10sMode(true);
+                        setDurationMinutes(0);
+                        setDurationSeconds(10);
+                        if (matched.pantomimeMode) setEnablePantomime3d(true);
+                        if (matched.framingMode === '4:3-pillarbox') setEnablePillarbox43(true);
+                      }
+                    }}
+                    className="w-full bg-zinc-50 border border-black/[0.1] rounded px-2 py-1 text-[10px] text-zinc-900"
+                  >
+                    <option value="">-- Tạo Tập 1 mới (Khởi tạo chuỗi Continuity mới) --</option>
+                    {existingProjects.map((p) => {
+                      const ep = p.continuityBible?.episodeIndex || 1;
+                      const dur = p.sealedDurationSec || p.duration || 10;
+                      return (
+                        <option key={p.id} value={p.id}>
+                          Nối tiếp sau: {p.title.slice(0, 42)} (Tập {ep} • {dur}s)
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {linkedParentProjectId && (
+                    <div className="text-[9.5px] font-medium text-emerald-700">
+                      ✓ Tự kế thừa Series ID, nhân vật, khung hình, ánh sáng, seed &amp; khung cuối làm Start-Frame Tập mới!
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {enablePantomime3d && (
+                <div className="space-y-2 pt-1 border-t border-amber-200/70">
+                  <label className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-zinc-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={enablePillarbox43}
+                      onChange={(e) => setEnablePillarbox43(e.target.checked)}
+                      className="rounded text-zinc-900"
+                    />
+                    <span>Khung hình điện ảnh 4:3 Pillarbox (căn giữa trong 16:9)</span>
+                  </label>
+                  <div>
+                    <label className="text-[10px] font-semibold text-zinc-700 block mb-1">
+                      Khai báo nhanh dàn nhân vật cố định (tối đa 4 dòng: Tên: Mô tả ngoại hình):
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={pantomimeCharacterLines}
+                      onChange={(e) => setPantomimeCharacterLines(e.target.value)}
+                      className="w-full bg-white border border-black/[0.1] rounded-lg px-2.5 py-1.5 text-[10.5px] font-mono text-zinc-900 focus:outline-none focus:border-zinc-900"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* Thanh tiến trình khi đang tạo */}
             {isGenerating && (
               <div className="space-y-1.5 pt-2 border-t border-black/[0.06]">
@@ -2240,6 +2421,43 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                     className="bg-zinc-900 h-full rounded-full transition-all duration-300"
                     style={{ width: `${Math.max(10, Math.min(100, generationPercent))}%` }}
                   />
+                </div>
+              </div>
+            )}
+
+            {isPure3DWorkflow && !isPluginConnected && (
+              <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200/90 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-emerald-950 font-medium">
+                  Chế độ dựng 3D:{' '}
+                  <strong>
+                    {studioRenderMode === 'internal-3d-studio'
+                      ? 'Studio 3D Nội Bộ (Three.js + Lip-Sync — Không cần BYOK Key)'
+                      : 'Cloud GPU / Video AI (BYOK)'}
+                  </strong>
+                </span>
+                <div className="inline-flex rounded-lg bg-white border border-emerald-200 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setStudioRenderMode('internal-3d-studio')}
+                    className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer transition ${
+                      studioRenderMode === 'internal-3d-studio'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    Studio Nội Bộ (Miễn Phí)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStudioRenderMode('cloud-byok')}
+                    className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer transition ${
+                      studioRenderMode === 'cloud-byok'
+                        ? 'bg-zinc-900 text-white'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    Cloud GPU (BYOK)
+                  </button>
                 </div>
               </div>
             )}
@@ -2308,7 +2526,9 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                     {isGenerating
                       ? 'Đang Khởi Tạo...'
                       : isPure3DWorkflow && !isPluginConnected
-                        ? 'Khởi Tạo Phim 3D (BYOK)'
+                        ? studioRenderMode === 'internal-3d-studio' && !hasActiveLlmKey && !has3DByokConfig
+                          ? 'Khởi Tạo Phim 3D Nội Bộ'
+                          : 'Khởi Tạo Phim 3D (BYOK)'
                         : 'Gửi Plugin & Chờ Duyệt'}
                   </span>
                 </button>

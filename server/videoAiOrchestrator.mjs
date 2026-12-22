@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CIRCUIT_BREAKERS } from './incidentReporter.mjs';
+import {
+  uploadImageToComfyUiWorker,
+  buildComfyUiPixarFlf2vGraph,
+  inspectComfyUiCapabilitiesServer,
+} from './comfyuiGraphBuilder.mjs';
 
 /**
  * Multi-tier Video AI Orchestrator (Tầng 1 Miễn phí -> Tầng 3 BYOK Thương mại + ComfyUI Worker).
@@ -478,13 +483,27 @@ export async function submitVideoAiJobServer(options) {
     provider: rawProvider = '',
     modelId: rawModelId = '',
     prompt: rawPrompt = '',
+    negativePrompt: rawNegativePrompt = '',
     imageUrl: rawImageUrl = '',
+    referenceImageUrls: rawReferenceImageUrls = [],
+    endFrameImageUrl: rawEndFrameImageUrl = '',
+    generateAudio = false,
+    seed: rawSeed,
+    takeIndex: rawTakeIndex,
     aspectRatio = '16:9',
     durationSec = 5,
+    continuityLinkId: rawContinuityLinkId = '',
+    seriesId: rawSeriesId = '',
+    episodeIndex: rawEpisodeIndex,
+    sealedDurationSec: rawSealedDurationSec,
+    multiAi3dDetailTier: rawMultiAi3dDetailTier = '',
     apiKey: rawApiKey = '',
     workerUrl: rawWorkerUrl = '',
     workerToken: rawWorkerToken = '',
     endpointUrl: rawEndpointUrl = '',
+    pollUrl: rawPollUrl = '',
+    pollMethod: rawPollMethod = 'GET',
+    authHeaderName: rawAuthHeaderName = 'Authorization',
     inputMapping = '',
     outputMapping = '',
     workflow,
@@ -552,6 +571,27 @@ export async function submitVideoAiJobServer(options) {
     }
   }
 
+  const negativePrompt = String(rawNegativePrompt || '').trim().slice(0, 800);
+  const continuityLinkId = String(rawContinuityLinkId || '').trim().slice(0, 80);
+  const seriesId = String(rawSeriesId || '').trim().slice(0, 64);
+  const safeEpisodeIndex =
+    Number.isFinite(Number(rawEpisodeIndex)) && Number(rawEpisodeIndex) > 0
+      ? Math.round(Number(rawEpisodeIndex))
+      : undefined;
+  const safeSealedDurationSec =
+    Number.isFinite(Number(rawSealedDurationSec)) && Number(rawSealedDurationSec) > 0
+      ? Math.min(10, Math.max(2, Number(rawSealedDurationSec)))
+      : undefined;
+  const multiAi3dDetailTier = String(rawMultiAi3dDetailTier || '').trim().slice(0, 32);
+  const continuityMeta = {
+    ...(continuityLinkId ? { continuityLinkId } : {}),
+    ...(seriesId ? { seriesId } : {}),
+    ...(safeEpisodeIndex ? { episodeIndex: safeEpisodeIndex } : {}),
+    ...(safeSealedDurationSec ? { sealedDurationSec: safeSealedDurationSec } : {}),
+    ...(multiAi3dDetailTier ? { multiAi3dDetailTier } : {}),
+    ...(negativePrompt ? { negativePromptUsed: true } : {}),
+  };
+
   // Legacy/unkeyed async queue compatibility (bảo toàn P0/P2 tests khi chỉ gửi { prompt })
   if (!requireKey && !apiKey && !workerUrl && !(provider === 'custom-plugin-url' && endpointUrl)) {
     const jobRecord = {
@@ -561,6 +601,7 @@ export async function submitVideoAiJobServer(options) {
       provider,
       modelId: rawModelId || '',
       prompt,
+      ...continuityMeta,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       videoUrl: '',
@@ -588,7 +629,23 @@ export async function submitVideoAiJobServer(options) {
 
   const parsedImg = normalizeMediaInputForProvider(rawImageUrl);
   const cleanImg = parsedImg ? parsedImg.raw : '';
-  const safeDuration = Math.min(10, Math.max(5, Number(durationSec) || 5));
+  const parsedEndImg = normalizeMediaInputForProvider(rawEndFrameImageUrl);
+  const cleanEndImg = parsedEndImg ? parsedEndImg.raw : '';
+  const parsedRefs = Array.isArray(rawReferenceImageUrls)
+    ? rawReferenceImageUrls
+        .map((u) => normalizeMediaInputForProvider(u))
+        .filter(Boolean)
+        .slice(0, 4)
+    : [];
+  const cleanRefUrls = parsedRefs.map((r) => r.raw);
+  const safeDuration = Math.min(10, Math.max(2, Number(durationSec) || 4));
+  const safeSeed = Number.isFinite(Number(rawSeed)) && Number(rawSeed) > 0
+    ? Math.round(Number(rawSeed))
+    : undefined;
+  const safeTakeIndex = Number.isFinite(Number(rawTakeIndex)) && Number(rawTakeIndex) > 0
+    ? Math.round(Number(rawTakeIndex))
+    : undefined;
+  const wantAudio = Boolean(generateAudio);
 
   try {
     // ------------------------------------------------------------------------
@@ -607,7 +664,7 @@ export async function submitVideoAiJobServer(options) {
           model: modelId,
           prompt,
           ...(cleanImg ? { image_url: cleanImg } : {}),
-          with_audio: false,
+          with_audio: wantAudio,
         }),
         timeoutMs: 30000,
       });
@@ -681,7 +738,10 @@ export async function submitVideoAiJobServer(options) {
         },
         body: JSON.stringify({
           prompt,
+          ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
           ...(cleanImg ? { image: cleanImg } : {}),
+          ...(cleanEndImg ? { last_image: cleanEndImg } : {}),
+          ...(safeSeed ? { seed: safeSeed } : {}),
           duration: safeDuration,
         }),
         timeoutMs: 30000,
@@ -762,6 +822,8 @@ export async function submitVideoAiJobServer(options) {
           prompt,
           image_size: imageSize,
           ...(cleanImg ? { image: cleanImg } : {}),
+          ...(cleanEndImg ? { last_image: cleanEndImg } : {}),
+          ...(safeSeed ? { seed: safeSeed } : {}),
         }),
         timeoutMs: 30000,
       });
@@ -835,7 +897,11 @@ export async function submitVideoAiJobServer(options) {
         body: JSON.stringify({
           prompt,
           ...(cleanImg ? { image_url: cleanImg } : {}),
-          duration: '5',
+          ...(cleanEndImg ? { tail_image_url: cleanEndImg } : {}),
+          ...(cleanRefUrls.length > 0 ? { reference_image_urls: cleanRefUrls } : {}),
+          ...(wantAudio ? { generate_audio: true } : {}),
+          ...(safeSeed ? { seed: safeSeed } : {}),
+          duration: String(safeDuration),
           aspect_ratio: aspectRatio || '16:9',
         }),
         timeoutMs: 30000,
@@ -914,6 +980,24 @@ export async function submitVideoAiJobServer(options) {
               },
             }
           : {}),
+        ...(parsedEndImg?.kind === 'data'
+          ? {
+              lastFrame: {
+                bytesBase64Encoded: parsedEndImg.base64,
+                mimeType: parsedEndImg.mimeType,
+              },
+            }
+          : {}),
+        ...(parsedRefs.length > 0
+          ? {
+              referenceImages: parsedRefs
+                .filter((r) => r.kind === 'data')
+                .map((r) => ({
+                  image: { bytesBase64Encoded: r.base64, mimeType: r.mimeType },
+                  referenceType: 'ASSET',
+                })),
+            }
+          : {}),
       };
       const upRes = await safeOutboundFetch(targetUrl, {
         method: 'POST',
@@ -925,7 +1009,8 @@ export async function submitVideoAiJobServer(options) {
           instances: [instanceObj],
           parameters: {
             aspectRatio: aspectRatio === '9:16' ? '9:16' : '16:9',
-            durationSeconds: Math.min(8, Math.max(5, Number(durationSec) || 5)),
+            durationSeconds: Math.min(8, Math.max(2, safeDuration)),
+            ...(wantAudio ? { generateAudio: true } : {}),
           },
         }),
         timeoutMs: 30000,
@@ -1102,8 +1187,11 @@ export async function submitVideoAiJobServer(options) {
           body: JSON.stringify({
             model_name: modelId,
             prompt,
+            ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
             ...(cleanImg ? { image: parsedImg?.kind === 'data' ? parsedImg.base64 : cleanImg } : {}),
-            duration: '5',
+            ...(cleanEndImg ? { image_tail: parsedEndImg?.kind === 'data' ? parsedEndImg.base64 : cleanEndImg } : {}),
+            ...(wantAudio ? { sound: 'on' } : {}),
+            duration: safeDuration >= 8 ? '10' : '5',
             aspect_ratio: aspectRatio === '9:16' ? '9:16' : '16:9',
           }),
           timeoutMs: 30000,
@@ -1201,8 +1289,16 @@ export async function submitVideoAiJobServer(options) {
         model: rawModelId || 'custom-video',
       });
 
+      const cleanAuthHeaderName =
+        String(rawAuthHeaderName || 'Authorization')
+          .replace(/[^a-zA-Z0-9-]/g, '')
+          .slice(0, 64) || 'Authorization';
+      const normalizedPollMethod = String(rawPollMethod || 'GET').trim().toUpperCase() === 'POST' ? 'POST' : 'GET';
       const reqHeaders = { 'Content-Type': 'application/json' };
-      if (apiKey) reqHeaders.Authorization = `Bearer ${apiKey}`;
+      if (apiKey) {
+        reqHeaders[cleanAuthHeaderName] =
+          cleanAuthHeaderName.toLowerCase() === 'authorization' ? `Bearer ${apiKey}` : apiKey;
+      }
 
       const upRes = await safeOutboundFetch(targetEndpoint, {
         method: 'POST',
@@ -1262,7 +1358,8 @@ export async function submitVideoAiJobServer(options) {
         json?.jobId || json?.task_id || json?.id || json?.request_id || json?.data?.task_id || json?.data?.id || ''
       ).trim();
       const rawPollCandidate = String(
-        json?.status_url ||
+        rawPollUrl ||
+          json?.status_url ||
           json?.poll_url ||
           json?.urls?.get ||
           json?.data?.status_url ||
@@ -1285,10 +1382,20 @@ export async function submitVideoAiJobServer(options) {
         pollUrl = `${targetEndpoint.replace(/\/+$/, '')}/${encodeURIComponent(upstreamId)}`;
       }
 
+      if (!pollUrl) {
+        return {
+          ok: false,
+          httpStatus: 502,
+          code: 'CUSTOM_PLUGIN_MISSING_OUTPUT',
+          error:
+            'Custom Plugin URL không trả về video_url, status_url/poll_url hoặc task_id để theo dõi tiến độ.',
+        };
+      }
+
       const jobRecord = {
         jobId,
         ownerUserCode,
-        status: pollUrl ? 'processing' : 'queued',
+        status: 'processing',
         provider,
         modelId: rawModelId || 'custom-plugin',
         prompt,
@@ -1299,8 +1406,9 @@ export async function submitVideoAiJobServer(options) {
         _internalAuth: {
           provider,
           apiKey,
+          authHeaderName: cleanAuthHeaderName,
           pollUrl,
-          pollMethod: 'GET',
+          pollMethod: normalizedPollMethod,
           outputMapping,
         },
       };
@@ -1317,7 +1425,13 @@ export async function submitVideoAiJobServer(options) {
       provider,
       modelId: rawModelId || 'wan2.2-i2v-comfyui',
       prompt,
+      ...(safeSeed ? { seed: safeSeed } : {}),
+      ...(safeTakeIndex ? { takeIndex: safeTakeIndex } : {}),
+      ...(cleanEndImg ? { hasEndFrame: true } : {}),
+      ...(cleanRefUrls.length > 0 ? { referenceImageCount: cleanRefUrls.length } : {}),
+      ...continuityMeta,
       workerUrl,
+      ...(workerToken ? { _internalAuth: { provider, apiKey: workerToken, workerToken } } : {}),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       videoUrl: '',
@@ -1325,13 +1439,118 @@ export async function submitVideoAiJobServer(options) {
 
     if (workerUrl && /^https:\/\//i.test(workerUrl)) {
       try {
+        let graphToSend = workflow;
+        const uploadedFiles = [];
+
+        if (!graphToSend) {
+          const capabilities = await inspectComfyUiCapabilitiesServer({
+            workerUrl,
+            workerToken,
+            resolveAndValidateSafeUrl,
+            safeOutboundFetch,
+          }).catch(() => null);
+
+          let startImageName = '';
+          let endImageName = '';
+          const referenceImageNames = [];
+
+          if (cleanImg) {
+            const upStart = await uploadImageToComfyUiWorker({
+              workerUrl,
+              workerToken,
+              imageInput: cleanImg,
+              filenamePrefix: 'synapes_start',
+              resolveAndValidateSafeUrl,
+              safeOutboundFetch,
+            });
+            if (upStart.ok && upStart.name) {
+              startImageName = upStart.name;
+              uploadedFiles.push(upStart.name);
+            } else if (String(upStart.error || '').includes('SSRF_BLOCKED')) {
+              return {
+                ok: false,
+                httpStatus: 403,
+                code: 'SSRF_BLOCKED_WORKER_URL',
+                error: upStart.error,
+              };
+            }
+          }
+
+          if (cleanEndImg) {
+            const upEnd = await uploadImageToComfyUiWorker({
+              workerUrl,
+              workerToken,
+              imageInput: cleanEndImg,
+              filenamePrefix: 'synapes_end',
+              resolveAndValidateSafeUrl,
+              safeOutboundFetch,
+            });
+            if (upEnd.ok && upEnd.name) {
+              endImageName = upEnd.name;
+              uploadedFiles.push(upEnd.name);
+            }
+          }
+
+          for (let rIdx = 0; rIdx < Math.min(2, cleanRefUrls.length); rIdx += 1) {
+            const upRef = await uploadImageToComfyUiWorker({
+              workerUrl,
+              workerToken,
+              imageInput: cleanRefUrls[rIdx],
+              filenamePrefix: `synapes_char${rIdx + 1}`,
+              resolveAndValidateSafeUrl,
+              safeOutboundFetch,
+            });
+            if (upRef.ok && upRef.name) {
+              referenceImageNames.push(upRef.name);
+              uploadedFiles.push(upRef.name);
+            }
+          }
+
+          graphToSend = buildComfyUiPixarFlf2vGraph({
+            prompt,
+            ...(negativePrompt ? { negativePrompt } : {}),
+            startImageName,
+            endImageName,
+            referenceImageNames,
+            durationSec: safeDuration,
+            aspectRatio: aspectRatio || '16:9',
+            seed: safeSeed || 6122026,
+            enableMmaudio: wantAudio,
+            capabilities,
+          });
+          if (capabilities?.discoveredWanModel) {
+            jobRecord.comfyAdaptedModel = capabilities.discoveredWanModel;
+          }
+          if (capabilities) {
+            jobRecord.comfyCapabilitiesUsed = capabilities;
+          }
+        }
+
+        const graphNodeCount =
+          graphToSend && typeof graphToSend === 'object' ? Object.keys(graphToSend).length : 0;
+        jobRecord.comfyUploadedFiles = uploadedFiles;
+        jobRecord.comfyGraphNodesCount = graphNodeCount;
+
         const wRes = await safeOutboundFetch(`${workerUrl.replace(/\/+$/, '')}/prompt`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             ...(workerToken ? { Authorization: `Bearer ${workerToken}` } : {}),
           },
-          body: JSON.stringify({ prompt: workflow || { text: prompt, ...(cleanImg ? { image: cleanImg } : {}) }, client_id: jobId }),
+          body: JSON.stringify({
+            prompt: graphToSend,
+            client_id: jobId,
+            extra_data: {
+              extra_pnginfo: {
+                synapes: {
+                  duration_sec: safeDuration,
+                  enable_mmaudio: wantAudio,
+                  ...(cleanEndImg ? { end_image: cleanEndImg } : {}),
+                  ...(cleanRefUrls.length > 0 ? { reference_images: cleanRefUrls } : {}),
+                },
+              },
+            },
+          }),
           timeoutMs: 30000,
         });
         if (wRes.ok) {
@@ -1398,9 +1617,14 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
   if (record.workerUrl && record.upstreamPromptId && record.status === 'processing' && /^https:\/\//i.test(record.workerUrl)) {
     try {
       await assertSafePollUrl(record.workerUrl, resolveAndValidateSafeUrl);
+      const comfyToken = String(record._internalAuth?.workerToken || record._internalAuth?.apiKey || '').trim();
       const histRes = await safeOutboundFetch(
         `${record.workerUrl.replace(/\/+$/, '')}/history/${encodeURIComponent(record.upstreamPromptId)}`,
-        { method: 'GET', timeoutMs: 5000 }
+        {
+          method: 'GET',
+          ...(comfyToken ? { headers: { Authorization: `Bearer ${comfyToken}` } } : {}),
+          timeoutMs: 5000,
+        }
       );
       if (histRes.ok) {
         const histJson = await histRes.json().catch(() => ({}));
@@ -1430,7 +1654,11 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
 
   const authInfo = record._internalAuth;
   if (!authInfo || !authInfo.pollUrl) {
-    if (record.status === 'processing' && MANAGED_API_PROVIDERS.has(String(record.provider || '').toLowerCase())) {
+    const provLower = String(record.provider || '').toLowerCase();
+    if (
+      record.status === 'processing' &&
+      (MANAGED_API_PROVIDERS.has(provLower) || provLower === 'custom-plugin-url')
+    ) {
       record.status = 'failed';
       record.error =
         'Phiên theo dõi render bị gián đoạn do máy chủ vừa khởi động lại. Vui lòng gửi lại lệnh render cho phân cảnh này.';
@@ -1465,10 +1693,18 @@ export async function pollVideoAiJobServer({ record, resolveAndValidateSafeUrl, 
 
     if (provider === 'custom-plugin-url') {
       const headers = { Accept: 'application/json' };
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const hdrName =
+        String(authInfo.authHeaderName || 'Authorization')
+          .replace(/[^a-zA-Z0-9-]/g, '')
+          .slice(0, 64) || 'Authorization';
+      if (apiKey) {
+        headers[hdrName] = hdrName.toLowerCase() === 'authorization' ? `Bearer ${apiKey}` : apiKey;
+      }
+      const pMethod = String(authInfo.pollMethod || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET';
       const pRes = await safeOutboundFetch(authInfo.pollUrl, {
-        method: 'GET',
+        method: pMethod,
         headers,
+        ...(pMethod === 'POST' && record.upstreamId ? { body: JSON.stringify({ id: record.upstreamId, jobId: record.upstreamId }) } : {}),
         timeoutMs: 12000,
       });
       if (pRes.status === 429) {

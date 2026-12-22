@@ -141,8 +141,15 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
   const detectedVideo: ExtractedVideoInfo | null =
     inputMode === 'url' && videoUrl.trim() ? extractVideoInfo(videoUrl) : null;
 
-  // Quản lý Khóa API BYOK trực tiếp tại màn hình (đồng bộ với Settings nếu config cập nhật)
-  const [customGeminiKeyOverride, setCustomGeminiKeyOverride] = useState<string>(() => localStorage.getItem('synapes_custom_gemini_key') || '');
+  // Quản lý Khóa API BYOK theo phiên (chỉ lưu sessionStorage để tự xóa khi đóng tab, tránh lưu plaintext dài hạn ở localStorage)
+  const [customGeminiKeyOverride, setCustomGeminiKeyOverride] = useState<string>(() => {
+    try {
+      localStorage.removeItem('synapes_custom_gemini_key');
+      return sessionStorage.getItem('synapes_custom_gemini_key') || '';
+    } catch {
+      return '';
+    }
+  });
   const [showKeyInput, setShowKeyInput] = useState<boolean>(false);
   const customGeminiKey = customGeminiKeyOverride || config.gemini?.apiKey || '';
 
@@ -166,7 +173,16 @@ export const VideoClonerView: React.FC<VideoClonerViewProps> = ({
   const handleSaveQuickKey = (key: string) => {
     const trimmed = key.trim();
     setCustomGeminiKeyOverride(trimmed);
-    localStorage.setItem('synapes_custom_gemini_key', trimmed);
+    try {
+      localStorage.removeItem('synapes_custom_gemini_key');
+      if (trimmed) {
+        sessionStorage.setItem('synapes_custom_gemini_key', trimmed);
+      } else {
+        sessionStorage.removeItem('synapes_custom_gemini_key');
+      }
+    } catch {
+      /* ignore sessionStorage error */
+    }
     setShowKeyInput(false);
   };
 

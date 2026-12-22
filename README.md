@@ -1,6 +1,30 @@
+---
+title: SYNAPES AutoVideo AI Studio
+emoji: 🎬
+colorFrom: gray
+colorTo: indigo
+sdk: docker
+app_port: 10000
+---
+
 # AutoVideo AI WebApp - Hệ Thống Đăng Tải Video Đa Nền Tảng (YouTube, TikTok, Facebook)
 
 Hệ thống quản lý sản xuất và xuất bản video tự động hóa bằng AI, kết hợp kiểm duyệt cuối cùng (Human-in-the-loop), ghép nối timeline nhiều clip (5–10 phút), tối ưu khung giờ vàng và sao lưu Google Drive.
+
+## ☁️ Triển Khai Miễn Phí (Render / Hugging Face Spaces 16GB RAM / Koyeb)
+
+Cả 3 nền tảng miễn phí dưới đây đều yêu cầu khai báo **3 khóa bí mật tối thiểu 32 ký tự** (`JWT_SECRET`, `SYNAPES_SYNC_SECRET`, `MASTER_VAULT_KEY`) để server vượt qua chế độ Fail-Closed ở `NODE_ENV=production`:
+
+1. **Render Free Tier (`render.yaml` Blueprint):**
+   - Nút deploy nhanh: `https://render.com/deploy?repo=https://github.com/nguyenhoangthienhvt15-bot/synapes-auto-tool`
+   - `render.yaml` tự động sinh đủ các khóa bí mật (`generateValue: true`), cấu hình `TRUST_PROXY=1` và healthcheck `/healthz`.
+   - Khuyến nghị gắn thêm PostgreSQL miễn phí (Neon / Supabase) qua biến `DATABASE_URL` để không mất dữ liệu token OAuth khi Render ngủ đông hoặc redeploy.
+2. **Hugging Face Spaces Free Docker (Khuyến nghị mạnh: 2 vCPU, 16 GB RAM, tích hợp sẵn `ffmpeg`):**
+   - Tạo Space mới với SDK **Docker** (chế độ **CPU basic • 2 vCPU • 16 GB • FREE**), đẩy/đồng bộ repo (README đã kèm sẵn YAML frontmatter `sdk: docker` & `app_port: 10000`).
+   - Thêm 3 biến Secrets (`JWT_SECRET`, `SYNAPES_SYNC_SECRET`, `MASTER_VAULT_KEY`) và `TRUST_PROXY=1`; server tự nhận `SPACE_HOST` vào CORS allowlist.
+3. **Koyeb Free Tier (`koyeb.yaml` Docker):**
+   - Kết nối repo GitHub, chọn Deploy từ `Dockerfile` (cổng `10000`, healthcheck `/healthz`).
+   - Khai báo `JWT_SECRET`, `SYNAPES_SYNC_SECRET`, `MASTER_VAULT_KEY`; server tự nhận `KOYEB_PUBLIC_DOMAIN` vào CORS allowlist.
 
 ---
 

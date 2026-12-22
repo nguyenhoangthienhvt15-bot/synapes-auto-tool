@@ -423,7 +423,8 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
 
     if (signatureImage && typeof window !== 'undefined') {
       try {
-        localStorage.setItem(`synapes_user_signature_${email.trim().toLowerCase()}`, signatureImage);
+        sessionStorage.setItem(`synapes_user_signature_${email.trim().toLowerCase()}`, signatureImage);
+        localStorage.removeItem(`synapes_user_signature_${email.trim().toLowerCase()}`);
         localStorage.removeItem('synapes_user_signature_latest');
       } catch {
         /* ignore storage error */
